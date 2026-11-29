@@ -1,0 +1,202 @@
+---
+title: TransIP Kubernetes
+description: Create, import and operate TransIP Kubernetes clusters with Ankra - availability zones, node pools, autoscaling, upgrades, and the limits of TransIP's API.
+icon: "cloud"
+tag: "Closed Beta"
+---
+
+import { CliVersion } from "/snippets/cli-version.jsx";
+
+[TransIP Kubernetes](https://www.transip.eu/kubernetes) is TransIP's managed Kubernetes service. TransIP runs the control plane. Ankra creates the cluster and its node pools in your TransIP account, or imports a cluster you already run there, then manages everything on top - node pools, Kubernetes upgrades, add-ons, Stacks and GitOps.
+
+<Warning>
+**Closed beta.** TransIP Kubernetes is in closed beta and enabled per organisation on request. Until it is, **TransIP** is not among the providers under **Add a cluster** or the credential providers, and the TransIP endpoints and commands answer not found. [Contact support](/platform/support) to have it turned on for your organisation.
+</Warning>
+
+This page covers TransIP Kubernetes specifically. For the shared concepts across all managed providers - live options, discovery and import, and day-2 API patterns - see [Managed Kubernetes](/guides/managed-kubernetes).
+
+## What to know about TransIP first
+
+- **The key pair reaches the whole TransIP account.** TransIP cannot limit an API key pair to Kubernetes, to one cluster or to reading. Make it in an account that holds only what Ankra should manage. See [what the key pair reaches](/platform/credentials/transip#what-the-key-pair-reaches).
+- **TransIP marks its Kubernetes API as experimental.** Every Kubernetes method in [TransIP's API documentation](https://api.transip.nl/rest/docs.html) carries the warning "This method is experimental and could be changed". Ankra ignores fields it does not know, and a state it does not recognise shows as unknown, never as ready.
+- **One request limit for the whole account.** TransIP allows 1,000 API requests per user in any 15 minutes. Everything that calls TransIP for the account counts against that window: Ankra, and your own scripts and tools. Ankra keeps to a share of the window and stops while TransIP reports 5% or less of it left. A request that finds no room waits up to two minutes, then answers "The request limit of the TransIP account is used up; try again in a few minutes". A create or delete that is already running asks again on its next check.
+- **No quota check before you create.** TransIP has no call that reads an account's quota, balance or capacity, so the **Checks before creating** cannot test them. TransIP can still refuse an order after every check passes.
+
+## Before you start
+
+- A **TransIP credential**: the login you sign in to the TransIP control panel with, and the private key of an API key pair made there, with the account's API switched on. See [TransIP API Credentials](/platform/credentials/transip). If you have none, the create form shows **Add a TransIP Kubernetes credential first** with an **Add a credential** button.
+- A **payment method** on the organisation. Without one the review step warns "A payment method is required to create this cluster." and the create is refused - see [Billing](/platform/billing).
+- A role with the `clusters.create` permission. Without it **Add a cluster** reads "Your role does not allow creating clusters."
+
+GitOps is optional: connect a repository at creation and Ankra commits the cluster's stack definitions to Git.
+
+## Creating a TransIP Kubernetes cluster
+
+<Tabs>
+  <Tab title="Portal">
+    <Steps>
+      <Step title="Choose TransIP">
+        Open **Clusters → Add a cluster** (`/next/clusters/new`) and choose **TransIP**. TransIP offers only provider-managed Kubernetes, so the form opens at once and reads **Add a TransIP Kubernetes cluster**.
+      </Step>
+      <Step title="Name and purpose">
+        Enter a **Cluster name** and answer **What will this cluster run?**. The answer is required before you can review.
+      </Step>
+      <Step title="Where it runs">
+        Pick the **TransIP Kubernetes credential** and an **Availability zone**, such as `ams0` (Amsterdam) or `rtm0` (Rotterdam). Zones load live from TransIP. With one TransIP credential in the organisation, the form names it instead of asking.
+      </Step>
+      <Step title="Worker nodes">
+        Each node group has a **Group name**, a number of **Nodes** and a **Size for** the group: a TransIP node product, Standard (`node-k...`) or Performance (`node-p...`), with its cores, memory and disk. **Scale this group automatically** sets the **At least** and **At most** bounds. **Add a node group** adds another, and **Placement, labels and taints** holds node labels and taints.
+      </Step>
+      <Step title="Kubernetes and Git">
+        Pick a **Kubernetes version**. The form lists TransIP's releases newest first, says until when TransIP supports each one, and preselects the newest release TransIP still supports. Under **Cluster configuration in Git**, optionally choose a **Git connection**, **Repository** and **Branch**.
+      </Step>
+      <Step title="Review and create">
+        Click **Review cluster** and check the settings and the **Checks before creating**: that TransIP accepts the key pair, that it offers the zone, the version and every node size, and that it accepts the order in its test mode, which checks an order without placing it. Then click **Create cluster**. Ankra orders the cluster, reads the kubeconfig and installs the Ankra agent. The page reads **Your cluster is ready** when it is done.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="CLI">
+
+    <CliVersion since="0.93.0" />
+
+    ```bash
+    ankra cluster managed create \
+      --provider transip \
+      --name my-transip-cluster \
+      --credential-id <transip-credential-id> \
+      --location rtm0 \
+      --kubernetes-version <version> \
+      --node-pool-name workers \
+      --node-pool-size node-k4 \
+      --node-pool-count 3
+    ```
+
+    `--location` is the availability zone. `--zone` puts the initial pool in a zone of its own; without it the pool goes in `--location`. Pass `--kubernetes-version` to choose the release: without it, the order names none and TransIP picks one. The AKS disk and spot flags are refused.
+
+    Node sizes are TransIP's product names, such as `node-k4` or `node-p8`. No CLI command lists them: the portal's node group picker and the API's `options` route list the sizes TransIP offers.
+  </Tab>
+  <Tab title="API">
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/clusters/managed/transip \
+      -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "name": "my-transip-cluster",
+        "credential_id": "<transip-credential-id>",
+        "location": "rtm0",
+        "kubernetes_version": "<version>",
+        "node_pools": [
+          {"name": "workers", "size": "node-k4", "count": 3,
+           "autoscaling": {"enabled": true, "min_count": 3, "max_count": 6}}
+        ]
+      }'
+    ```
+
+    `GET /api/v1/clusters/managed/transip/options?credential_id=<transip-credential-id>` lists the zones, the releases with the date TransIP supports each until, and the node sizes. When TransIP cannot list one of the three, the route answers an error rather than a partial list.
+  </Tab>
+</Tabs>
+
+### TransIP options
+
+TransIP takes no provider-specific option block.
+
+| Field | Description |
+|-------|-------------|
+| `location` | The availability zone. A node pool that names no zone of its own goes here |
+| `node_pools[].zone` | One availability zone for that pool |
+| `node_pools[].size` | A TransIP node product: Standard (`node-k...`) or Performance (`node-p...`) |
+| `node_pools[].count` | TransIP's documentation gives 1 to 16 nodes per pool. The checks before creating warn outside that range and leave the refusal to TransIP |
+| `cni` | Refused: TransIP runs the cluster network and offers no choice |
+
+### What Ankra does at TransIP
+
+TransIP's answer to an order does not name the new cluster. So Ankra orders the cluster with `<cluster name>-ankra-<Ankra cluster id>` as its description, and finds it by that description. Leave the description as it is in the TransIP control panel.
+
+Once TransIP has finished setting the cluster up, Ankra orders the node pools one at a time, each with its name in Ankra as its description, and sets their labels and taints. It waits up to 40 minutes for every pool and node to be active, then reads the kubeconfig and installs the Ankra agent. Each step reads what exists at TransIP first, so a create that is run again carries on where it stopped and never orders a second cluster.
+
+### Cost
+
+Ankra does not read TransIP's prices yet, so the **Estimated monthly cost** panel shows no price for a TransIP cluster. TransIP bills the cluster's nodes, storage and load balancers to your TransIP account at its own prices. See [TransIP's Kubernetes pricing](https://www.transip.eu/kubernetes/pricing).
+
+## Verify
+
+The create progress view follows the order, the node pools, kubeconfig retrieval and the Ankra agent install. The cluster shows **Online** once the agent has connected. Then point `kubectl` at it through Ankra - this needs a [Cluster Access](/guides/cluster-access) grant - and check that every node is `Ready`:
+
+```bash
+ankra cluster kubeconfig add <cluster-name> --use
+kubectl get nodes
+```
+
+See [Accessing Clusters with kubectl](/guides/kubeconfig).
+
+## Day-2 operations
+
+Node pools, autoscaling bounds, upgrades and deletion work from the portal, the CLI or the API. The CLI examples use `--provider transip`:
+
+```bash
+# add a pool in its own zone
+ankra cluster managed node-pool add <cluster_id> --provider transip --name burst --size node-p8 --count 2 --zone ams0
+
+# scale a pool to a fixed count
+ankra cluster managed node-pool scale <cluster_id> workers --provider transip --count 5
+
+# let TransIP autoscale a pool between two bounds
+ankra cluster managed node-pool update <cluster_id> workers --provider transip --autoscaling --autoscaling-min 2 --autoscaling-max 6
+
+# upgrade the cluster
+ankra cluster managed upgrade <cluster_id> --provider transip --version <version>
+
+# delete the cluster at TransIP
+ankra cluster managed delete <cluster_id> --provider transip
+```
+
+- **Pool names.** Ankra knows a pool by its description at TransIP. A pool made in the TransIP control panel shows up in Ankra under its description, or as `pool-` and the first eight characters of its id when it has none. A pool removed there disappears from Ankra.
+- **Adding a pool.** A pool with the name of one the cluster already has is refused before anything is ordered. A pool that names no zone goes in the zone the cluster's pools share; when they are spread over several zones, name one with `--zone`.
+- **Labels and taints on a new pool.** TransIP can stay busy with a pool it has just taken. If it is still busy after 90 seconds, Ankra cannot set the pool's labels and taints and says so. Delete the pool and add it again once TransIP has finished.
+- **Upgrades** go one minor version at a time, to a release TransIP lists for the cluster. TransIP locks the cluster while it works on it, and refuses other changes until it is done. Do not change node pools during an upgrade.
+- **Stop and start** are not offered for TransIP Kubernetes.
+
+In the portal, node pools are under **Clusters → &lt;your cluster&gt; → Kubernetes → Nodes → Manage nodes and groups**, upgrades under **Settings → Upgrades and maintenance**, and disconnect and delete under **Settings → Terminate or remove**. **Settings → Stop, start and schedules** shows **Status at TransIP**: **Being changed by the provider** while TransIP has the cluster locked, and **Blocked by the provider** when TransIP has blocked it.
+
+## Importing an existing TransIP cluster
+
+Already running TransIP Kubernetes? Discovery lists every cluster in the account with its node pools, and import adopts one into Ankra without changing it: Ankra never rewrites an imported cluster's description. A cluster's zone is the zone its node pools share, and is empty when they sit in several. Discovery and import run from the portal (**Clusters → Connect a cluster → Find a managed cluster**), the CLI (`ankra cluster managed discover --provider transip`, then `ankra cluster managed import --provider transip`) or the API - see [Managed Kubernetes - importing existing clusters](/guides/managed-kubernetes#importing-existing-clusters).
+
+TransIP refuses every change to a cluster it has blocked, so Ankra refuses to import one: "TransIP blocked cluster &lt;name&gt; and refuses every change to it; ask TransIP why before importing it".
+
+## Deleting and disconnecting
+
+- **Disconnect from Ankra** removes the cluster from Ankra and leaves it running at TransIP, which keeps billing for it. Use it for a cluster you imported and want to keep.
+- **Delete the TransIP Kubernetes cluster at TransIP** cancels the cluster at TransIP, then removes it from Ankra. The portal offers it only for clusters Ankra created. From the CLI, a cluster you imported needs `--force`; without it the delete answers "Imported managed clusters require explicit force to delete the provider cluster; use disconnect to retain it".
+
+The delete waits up to 15 minutes for TransIP to report the cluster gone. When it is still there, the delete runs again until it is, rather than finishing over a cluster that still bills.
+
+<Warning>
+Deleting cancels the cluster at TransIP - control plane, node pools and workloads.
+</Warning>
+
+## Ankra AI and MCP
+
+Ankra AI and the MCP tools do not offer TransIP Kubernetes yet. Use the portal, the CLI or the API to create and operate a TransIP cluster.
+
+## Troubleshooting
+
+| What you see | What to do |
+|-------|----------|
+| TransIP is not offered, or every TransIP command answers not found | TransIP is not enabled for your organisation. [Contact support](/platform/support) |
+| "TransIP refused the credential: ..." | Check the login, that the key pair still exists in the TransIP control panel, and the IP whitelist. See [TransIP API Credentials](/platform/credentials/transip#connection-test-results) |
+| An error ending "Add &lt;address&gt; to the allowlist of the API key in the TransIP control panel" | The key pair accepts only whitelisted IP addresses. Add that address, or use a key pair without the whitelist - see [the IP whitelist](/platform/credentials/transip#the-ip-whitelist) |
+| "The request limit of the TransIP account is used up; try again in a few minutes" | Something used the account's request window, Ankra or other tooling with a key for the same account. It frees on its own; try again |
+| "TransIP is still working on the cluster and refused the change; try again when it has finished: ..." | Wait until **Status at TransIP** no longer reads **Being changed by the provider**, then try again |
+| **Blocked by the provider**, or "TransIP blocked cluster ..." | Only TransIP can say why a cluster is blocked. Ask TransIP |
+| TransIP refuses the order after the checks passed | The account may lack the balance or capacity for it, which Ankra cannot read. Check the account in the TransIP control panel, or ask TransIP support what it allows |
+| "TransIP clusters ... all carry platform cluster ... in their description" | Someone copied a cluster's description in the control panel. Remove the clusters that should not exist there, then retry |
+| "node pool ... names no availability zone, and TransIP needs one for every node pool" | The cluster's pools sit in several zones. Name the new pool's zone |
+| A node pool has no labels or taints | TransIP was still busy when the pool was added. Delete the pool and add it again |
+| A cluster or pool shows **Not known** | TransIP reported a state Ankra does not recognise. Compare with the TransIP control panel, and [contact support](/platform/support) if it stays |
+
+## Related
+
+- [Managed Kubernetes overview](/guides/managed-kubernetes)
+- [TransIP API Credentials](/platform/credentials/transip)
+- [Cluster settings](/platform/cluster-settings)
