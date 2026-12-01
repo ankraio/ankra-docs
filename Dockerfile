@@ -71,16 +71,26 @@ RUN pnpm exec mint export --output /tmp/docs.zip \
       -exec gzip -9 {} +
 
 ##########
-# alpine-indexes: Alpine's package indexes for ALPINE_BRANCH, as they are at
-# build time. The runner's package upgrade bind-mounts them, so BuildKit keys
-# that layer on their content: it re-runs as soon as Alpine publishes a package
-# (a CVE fix among them) and is served from the layer cache while nothing
-# changed. Nothing from this stage ships.
+# alpine-indexes: Alpine's package indexes for ALPINE_BRANCH and the platform
+# being built, as they are at build time. The runner's package upgrade
+# bind-mounts them, so BuildKit keys that layer on their content: it re-runs as
+# soon as Alpine publishes a package for that architecture (a CVE fix among
+# them) and is served from the layer cache while nothing changed. Nothing from
+# these stages ships. One stage per architecture, named by BuildKit's
+# TARGETARCH and reading Alpine's name for it; a platform with no stage here
+# fails the build rather than keying on another architecture's packages.
 ##########
-FROM scratch AS alpine-indexes
+FROM scratch AS alpine-indexes-amd64
 ARG ALPINE_BRANCH
 ADD https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/x86_64/APKINDEX.tar.gz /main/APKINDEX.tar.gz
 ADD https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/community/x86_64/APKINDEX.tar.gz /community/APKINDEX.tar.gz
+
+FROM scratch AS alpine-indexes-arm64
+ARG ALPINE_BRANCH
+ADD https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/aarch64/APKINDEX.tar.gz /main/APKINDEX.tar.gz
+ADD https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/community/aarch64/APKINDEX.tar.gz /community/APKINDEX.tar.gz
+
+FROM alpine-indexes-${TARGETARCH} AS alpine-indexes
 
 ##########
 # runtime: static file server
