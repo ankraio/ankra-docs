@@ -104,7 +104,7 @@ flowchart LR
 - Only the **first** car merges. It merges once the run that tested it passed and the base branch head, re-read just before the merge, is still the head it was built on. When a batch passes, its cars merge in order, one per pass.
 - **When a batch's run fails**, nothing says which pull request broke it. Every car of the batch goes back to `queued` and the batch is split in two (`batch_split`, `batch_failed`). Each half is tested again, and a half that fails is split again.
 - **When a car tested alone fails**, its pull request leaves the train with the failing run linked. Every car behind it included the failed change, so they are rebuilt without it (`predecessor_changed`).
-- **When a car's run never tested the change**, because a step was never placed on a CI node, the CI cluster could not run a step, the car's commit could not be fetched, or Ankra failed, the car is rebuilt (`run_infrastructure`). A run with any step that failed on its own work did test the change, and counts as a failure. After three such runs, a car tested alone leaves the train as `run_untested`, which says nothing against the pull request, and a batch is split.
+- **When a car's run never tested the change**, because a step was never placed on a CI node, the CI cluster could not run a step, the car's commit could not be fetched, or Ankra failed, the car is rebuilt (`run_infrastructure`). A run with any step that failed on its own work did test the change, and counts as a failure. After three such runs, a car tested alone leaves the train as `run_untested`, which says nothing against the pull request, and a batch is split. With [infrastructure recovery](#infrastructure-recovery) on, such a run never splits a batch, and the car is rebuilt for up to 12 hours before it leaves.
 - **When someone merges around the train**, every built car goes back to `queued` with `base_moved` and is rebuilt on the new head.
 - **When you lower `max_cars`**, cars beyond the new limit are requeued with `train_shortened`.
 
@@ -220,6 +220,7 @@ At `ready` the car's run is the only run that has to pass before the merge. Use 
 
 - **Protected paths** are at most 50 GitHub-style patterns of at most 256 characters; the last matching pattern wins and a leading `!` excludes. The default list is `alembic/**`, `deploy/charts/*/values.yaml` and `deploy/charts/*/values.schema.json`. An empty `--auto-admit-protected-paths` is refused.
 - **Who may set it.** A service account token may put auto-admit on **Trial** or **Off**, and set the criterion `green` or `ready_shadow`. Switching auto-admit **On**, setting `ready`, changing the protected paths or the [exclusions](#leave-a-class-of-pull-requests-to-a-person), or setting [stale green](#a-green-run-older-than-24-hours) to `admit` needs a person.
+- **A declared dependency holds it.** A pull request whose description has a `Depends-on:` line waits until the pull request it names has merged and the checks on that merge commit have passed. Only the checks the merge itself started count: a scheduled workflow, a Dependabot job or a dispatched run that happened to run on that commit reports on the branch as it stood, and holds nothing. `ankra pipeline train list` shows such a pull request as `dependency_held`, naming the check it waits for.
 - **Check:** the **Merge train** section's settings read, for example, "On. Ankra adds a pull request by itself once its own pipeline run has passed." With **Trial**, they read "Trial only. Ankra records which pull requests it would add once their checks pass, and adds none."
 
 ### What keeps a pull request out
@@ -406,6 +407,64 @@ flowchart LR
 - When GitHub says a required status check **is failing**, the car is evicted after **15 minutes**. A failed check does not turn green by waiting, so re-run it and add the pull request again.
 - For any other reason, such as a review that has not arrived yet, the car waits up to **3 hours** before it is evicted.
 
+## Infrastructure recovery
+
+When the CI cluster cannot run the work, a car's run can end without testing anything, and a pull request's own check can time out on a pool that placed nothing. With infrastructure recovery on, the train rides that out by itself instead of taking pull requests out or waiting for a person. It is off by default, and with it off the train behaves as described above.
+
+<CliVersion since="0.92.0" command="pipeline train enable --infrastructure-recovery" />
+
+```bash
+ankra pipeline train enable --infrastructure-recovery on
+```
+
+Run it in the repository's checkout, or name it with `--application <name>` or `--repository <id>`. This needs `pipelines.manage`. Over the API, send `{"enabled": true, "infrastructure_recovery": true}` to `PUT /api/v1/org/pipeline-repositories/{repository_id}/merge-train/settings`. `--infrastructure-recovery off` switches it back, and an entry parked or held by it is then built on the next pass like any queued one.
+
+With it on:
+
+- **A run that gave no verdict never counts against the car.** That is a run that tested nothing, for the reasons under [Several cars at once](#several-cars-at-once), or a run that timed out while the CI pool could not place its other steps and no step failed on its own work. The car is rebuilt, never evicted as failed, and its batch is never split for it. The first three rebuilds are immediate. After them the car stays `testing` until 10 minutes after its last run ended, then is rebuilt. While it waits, the entry reads `run_unplaced` (the run was never placed on a CI node, and Ankra sends a notification) or `run_infrastructure`, with both times in its detail and on the pull request's check. Once such runs have gone on for 12 hours since the first one ended, the car leaves as `run_untested`, with the number of runs and the span in its detail.
+- **The train builds no new car while the CI pool is losing runs.** On every pass, the train reads the organisation's pipeline runs, of every repository, that concluded in the last 15 minutes. When at least 3 of them ended without testing their change, and they are at least half of those runs, it builds no car. The entry next in line stays `queued` and its check reads "Waiting for the CI pool". Cars already testing keep their runs, a passed first car still merges, and building resumes by itself once those runs are more than 15 minutes old or are outnumbered by runs that tested something.
+- **A passed car whose own check gave no verdict steps aside.** When GitHub declines to merge a passed first car because the pull request's own required pipeline check timed out, was cancelled, was never placed on a CI node or was failed by Ankra, the entry is parked (`queued`, `waiting_for_head_check`) and the cars behind it go on merging. Ankra re-runs that check once. When it passes, the pull request returns to its place (`head_check_passed`). When the re-run also ends untested, it leaves as `head_check_untested`. A check that failed on the change takes it out (`head_check_failed`), and a check still running parks it without a re-run.
+- **A car left without a run is tested alone.** A car riding in a batch that has had no run for 15 minutes is rebuilt to be tested on its own (`car_without_run`).
+
+<Note>
+The CI pool signal is the whole organisation's. Runs lost in one repository, for a reason of its own, can hold the train of another repository that has infrastructure recovery on. A hold lasts at most 15 minutes after the last lost run.
+</Note>
+
+## Tree-verified cars
+
+A pipeline can skip a stage on a car when the pull requests in it already passed that stage in their own runs. A car's run reads `ankra.merge_train.members_verified`, and a stage that may be skipped there says so in its `if:`. This stage runs on every run except a car whose pull requests are verified:
+
+```yaml
+stages:
+  - name: integration
+    kind: run
+    if: "${{ !startsWith(ankra.ref, 'refs/heads/ankra-merge-train/') || !ankra.merge_train.members_verified }}"
+    run: ./scripts/integration-tests.sh
+```
+
+By default a car is verified when every pull request it tests passed its own run at the head the train holds, within the last 24 hours, whatever tree that run tested. A pull request's own run tests it merged onto the base branch as the base stood then. A car built on a base that has moved since, and every batch, is a tree no run tested, so the skipped stage never ran on what lands.
+
+With tree-verified cars on, a car is verified only when all of these hold:
+
+- It carries one pull request. A batch's tree is no single pull request's.
+- The commit that pull request's own run checked out has exactly the car's tree.
+- That run came from a committed pipeline definition, and a car run would run under the same [authority](/pipelines/how-it-works#logic-is-open-authority-is-closed).
+
+Every other car, and every batch, reads `false` and runs every stage, once, on the tree that will land. Anything Ankra could not read counts as not verified. The entry's detail and the car's check then name the tree the pull request's own run tested, starting "No pull request run tested exactly this car's tree".
+
+**The trade-off.** A car of one pull request on a base that has not moved since that pull request's run stays as light as before. A car on a moved base, and every batch, runs the stages it used to skip, so those cars take longer. A pipeline that never reads `ankra.merge_train.members_verified` runs the same either way.
+
+It is off by default. Switch it on over the API, with `pipelines.manage`:
+
+```bash
+curl -X PUT https://platform.ankra.app/api/v1/org/pipeline-repositories/<repository-id>/merge-train/settings \
+  -H "Authorization: Bearer <your-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": true, "tree_verified_cars": true}'
+```
+
+`enabled` is required, so send `true` to keep the train on. `"tree_verified_cars": false` switches the setting off. A service account token may switch it on, but only a person may switch it off. A car run already queued keeps the answer it was queued with. `GET /api/v1/org/pipeline-repositories/{repository_id}/merge-train` returns the setting as `tree_verified_cars`.
+
 ## Why a pull request left the train
 
 `ankra pipeline train list` shows what recently left the train and why. The same sentence is on the pull request's check run. A pull request auto-admit never added is not in this table: see [What keeps a pull request out](#what-keeps-a-pull-request-out).
@@ -413,7 +472,9 @@ flowchart LR
 | Reason | Status | What it means and what to do |
 |---|---|---|
 | `run_failed` | evicted | The car's run did not pass. Open the linked run, fix, and add it again |
-| `run_untested` | evicted | Three of its car's runs ended without testing it: a step never got a CI node, the car's commit could not be fetched, or Ankra failed. Nothing failed against the pull request. Add it again |
+| `run_untested` | evicted | Three of its car's runs ended without testing it: a step never got a CI node, the car's commit could not be fetched, or Ankra failed. With [infrastructure recovery](#infrastructure-recovery) on, such runs went on for 12 hours. Nothing failed against the pull request. Add it again |
+| `head_check_failed` | evicted | With [infrastructure recovery](#infrastructure-recovery) on, its car passed but its own required pipeline check failed on the change. Fix it and push, or re-run the check |
+| `head_check_untested` | evicted | With [infrastructure recovery](#infrastructure-recovery) on, its own required pipeline check ended without testing the change, and so did the re-run Ankra started. Add it again |
 | `run_cancelled` | evicted | The car's run was cancelled |
 | `merge_conflict` | evicted | It does not merge cleanly onto the base and the pull requests ahead. Rebase or merge `main` in, then add it again |
 | `head_changed` | evicted | Pushed to after it entered the train. Add it again to test the new head |
@@ -431,7 +492,7 @@ flowchart LR
 | `dequeued` | cancelled | Someone removed it |
 | `train_disabled` | cancelled | The train was switched off |
 
-A car sent back to be rebuilt shows `queued (<reason>)`: `base_moved`, `predecessor_changed`, `train_shortened`, `run_missing`, `run_replaced`, `run_infrastructure`, `batch_failed`, `batch_split` or `batch_broken`. That is normal train motion, not a failure.
+A car sent back to be rebuilt shows `queued (<reason>)`: `base_moved`, `predecessor_changed`, `train_shortened`, `run_missing`, `run_replaced`, `run_infrastructure`, `batch_failed`, `batch_split` or `batch_broken`, and with infrastructure recovery on also `run_unplaced`, `car_without_run`, `waiting_for_head_check` or `head_check_passed`. That is normal train motion, not a failure.
 
 After every merge, the train compares the merge commit's tree with the car's tree. The **TESTED AS MERGED** column of `train list` is that comparison: it is the proof that what merged is what was tested. A car that rode in a batch was tested as part of the last car's tree, with the pull requests behind it on top.
 
