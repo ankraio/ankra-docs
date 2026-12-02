@@ -197,7 +197,7 @@ You do not need a bucket. A `scan` stage's reports, the findings a `gate` reads,
 
     <Tabs>
       <Tab title="Portal">
-        1. Open **Build & delivery → Builds and clusters**. **Pipeline settings waiting for approval** lists every request, with the **Repository** and who asked.
+        1. Open **Build & delivery → Builds and clusters**, on the **Approvals** tab. **Pipeline settings waiting for approval** lists every request, with the **Repository** and who asked.
         2. Press **Review** on the request. The dialog compares each protected setting under **Approved now** and **Asks for**. Above that table, when any of the request can be said in plain words, a list says it: one line for each secret, stage or service it adds, changes or removes, such as "Adds the secret `deploy_token`, read from the organisation variable `DEPLOY_TOKEN`." On the application's **Pipelines** page, the **Configuration** tab shows the newest request waiting for approval with the first three of those lines, or all four when there are four, and says how many more there are. A request that changes one setting is said in one sentence instead. A setting with no plain wording is listed as written, and a value Ankra withholds is never shown.
         3. Press **Approve these settings**, or **Dismiss** with a reason under **Why these settings should not be used**.
 
@@ -427,7 +427,7 @@ stages:
 - **What it refuses.** `ankra pipeline validate` refuses (`pipeline_paths:`) `paths:` on a stage whose outputs another reads, on a `build` another stage needs, on a `checkout`, `gate` or `approval`, and on a scan a gate names in `require_stages`. It warns about an affected-only scan and an affected-only `deploy`, `publish` or `preview` that another stage needs.
 - **When the change cannot be seen** (no change list, or more than 300 files), no stage is left out, and `paths_unverified` says why.
 
-How much time skipping saves is on **Build & delivery → Builds and clusters** under **CI time saved by skipping unchanged work**, and in `ankra pipeline time-saved`. See [Fast CI](/pipelines/fast-ci) for the other ways to shorten a run.
+How much time skipping saves is on **Build & delivery → Builds and clusters**, on the **Results** tab, under **CI time saved by skipping unchanged work**, and in `ankra pipeline time-saved`. See [Fast CI](/pipelines/fast-ci) for the other ways to shorten a run.
 
 ### Affected from the dependency graph: `affected:`
 
@@ -655,6 +655,7 @@ Every pipeline runs under the organisation's CI settings. Every member can read 
 | `ci_cluster_id` | none | **Where pipelines run → Cluster** | The cluster pipeline steps run on. Unset, Ankra falls back as listed in [Before your first run](#before-your-first-run). `ankra org ci-settings pool add` spreads runs over several clusters instead. |
 | `ci_max_parallel_runs` | `16` | **Runs at the same time** | Runs of this organisation in flight at once (1 to 64). |
 | `ci_max_parallel_steps` | `8` | **Steps at the same time, in one run** | Steps of **one run** in flight at once (1 to 256). Not an organisation-wide total. |
+| `ci_run_admission` | `fixed` | | What a queued run waits for: `fixed`, `shadow` or `capacity`. See [Admit runs by capacity](#admit-runs-by-capacity). No portal field: `--run-admission` from the CLI, or the API. |
 | `ci_build_fallback` | `platform_builders` | **Build rules → Build on Ankra when your cluster cannot** | Whether [Ankra platform builders](#ankra-platform-builders) may build when your cluster cannot. `none` refuses the build instead, for source that may not leave your infrastructure. |
 | `platform_builds_enabled` | `true` | | Read-only: whether Ankra allows platform builds for your organisation. A `PUT` naming it is refused. |
 | `ci_image_gate` | `app` | **Build rules → Stop a build on vulnerabilities** | Which image findings block a `publish`: `app` blocks on fixable CRITICAL and HIGH findings in your own dependencies, `all` also on what the base image carries, `off` on nothing. Only the built image is gated; filesystem findings are reported and never block. A `gate` stage's `with:` may only make it stricter. |
@@ -709,6 +710,51 @@ The run limit caps throughput: every run past it waits as `queued`. The step lim
 
 **A step that can never be scheduled fails fast.** If no node the step may use is large enough, and the autoscaler cannot add one, the step fails after about two minutes with the scheduler's reason. Lower the stage's `resources`, add a node group with larger nodes, or let the [CI playground](#when-a-run-does-not-fit-the-ci-playground) take the run. A stage whose `runs_on.arch` no node in the cluster has fails the same way, and the message names the architecture it asks for and the ones the cluster's nodes have.
 
+#### Admit runs by capacity
+
+**Runs at the same time** is a number you choose, and it knows nothing about how busy your CI clusters are. Set low, runs queue while CI slots are free. Set high, Ankra starts runs whose steps then wait for a slot, and every run takes longer. `ci_run_admission` decides what a queued run waits for:
+
+| Value | A queued run starts when |
+|-------|--------------------------|
+| `fixed` (default) | The organisation is under `ci_max_parallel_runs`. |
+| `shadow` | The same as `fixed`. Ankra also counts what `capacity` would have decided, and holds nothing. |
+| `capacity` | The organisation is under `ci_max_parallel_runs`, and its CI clusters have a CI slot left beside the runs already started. |
+
+With `capacity`, the runs already started finish before new ones start. Ankra works it out for each CI cluster that can run steps:
+
+- The cluster's capacity is its CI slots (`ci_worker_count`).
+- A run already started is expected to use as many slots as it has steps left, up to `ci_max_parallel_steps`.
+- A queued run starts while a slot is left that no started run is expected to use and no step that is ready to start is about to take. A started run that has no cluster yet counts against all of them.
+- Once the newest started run is two minutes old, a queued run also starts while a slot is free that no ready step is about to take. Runs whose steps mostly wait for one another therefore leave no slot idle.
+
+`capacity` never holds:
+
+- A push to a repository's default branch, or a merge train car. Only `ci_max_parallel_runs` bounds those.
+- Any run while the organisation has no run in flight.
+- Any run while the capacity cannot be measured: no CI cluster can run steps, or a CI cluster has 0 CI slots. Runs then start as they do under `fixed`.
+
+`ci_max_parallel_runs` stays the ceiling under every value. `capacity` can start fewer runs than it allows, never more.
+
+**Read it.** `ankra org ci-settings get` prints the value on its `Run admission:` line, and `-o json` carries `ci_run_admission`. A run that `capacity` holds is `queued` with the `queue_reason` `waiting_on_run_cap`. Its message names `ci_run_admission` and the number of runs in flight, here 12:
+
+```text
+This organisation admits pipeline runs by capacity (ci_run_admission), and its CI clusters have no step capacity left beside the runs already in flight (12). This run starts when one of them finishes or frees capacity; it is next in the organisation's queue.
+```
+
+Raising **Runs at the same time** does not start such a run. It starts when a started run finishes. To start more runs side by side, add CI slots with `ankra cluster agent ci set --workers N --cluster <name>`, or add a cluster to the CI pool.
+
+**Try it first.** `shadow` starts runs exactly as `fixed` does. Each time Ankra looks for the organisation's next run, it counts what `capacity` would have decided: `admits`, `holds`, or `not_measured` when the capacity could not be measured. The share of `holds` is how often `capacity` would have kept a run queued. The count is the Ankra platform's own metric, `ankra_pipeline_run_capacity_verdicts_total`, with the labels `organisation_id`, `run_admission` and `verdict`. It is not a metric of your cluster, so `ankra cluster metrics query` does not return it.
+
+**Turn it on and off.** Changing it needs an organisation owner or admin. It decides which queued run starts next; runs already in flight are not touched. `fixed` puts back the default.
+
+```bash
+ankra org ci-settings set --run-admission shadow
+ankra org ci-settings set --run-admission capacity
+ankra org ci-settings set --run-admission fixed
+```
+
+An unknown value is refused with the three values named, and nothing is changed.
+
 #### Why a run is waiting
 
 A queued run says which limit it is behind: on the run page under its status, on the `Waiting:` line of `ankra pipeline get`, and as `queue_reason` with a sentence in `queue_reason_message`.
@@ -717,7 +763,7 @@ A queued run says which limit it is behind: on the run page under its status, on
 |----------------|---------------|---------------|
 | `planning` | Ankra has not planned the run's steps yet. Clears within a few seconds | Nothing to do |
 | `waiting_on_concurrency_group` | Another run holds the run's concurrency group, and the message names it | `cancel_in_progress: true` (see [Newest commit wins](#newest-commit-wins)), or wait |
-| `waiting_on_run_cap` | The organisation already has `ci_max_parallel_runs` runs in flight. The message and `queued_ahead` say how many of its runs start before this one, `0` when it is next | Raise **Runs at the same time** |
+| `waiting_on_run_cap` | The organisation already has `ci_max_parallel_runs` runs in flight. Or it admits runs by capacity and its CI clusters have no CI slot left beside the runs already started: the message names `ci_run_admission` then. The message and `queued_ahead` say how many of its runs start before this one, `0` when it is next | Raise **Runs at the same time**. When the message names `ci_run_admission`, see [Admit runs by capacity](#admit-runs-by-capacity) |
 | `waiting_on_step_cap` | The run already has `ci_max_parallel_steps` steps running | Raise **Steps at the same time, in one run** |
 | `waiting_on_ci_workers` | The CI cluster's agent runs no pipeline steps, is offline, or is missing. Or Ankra is still building the cluster and its agent is not up yet | The message names the fix, usually `ankra cluster agent ci set --workers N`. A cluster that is still starting needs nothing: the steps start when its agent is up. When the message says the cluster's setup has stopped and needs a person, open the cluster, see why and retry it |
 | `waiting_on_ci_slots` | Every CI slot on the cluster is taken | Raise `ci_worker_count`, and check the node group can grow to match |
@@ -747,11 +793,11 @@ The other waits get no offer, because one more node of the same kind does not en
 
 #### Seeing and raising capacity
 
-**Build & delivery → Builds and clusters** shows, under **Where pipelines run**, the **CI clusters** table with each cluster's **Build slots**, **CPU on CI nodes** and **Memory on CI nodes**, and **CI usage over time** below it. `ankra org ci-settings get -o json` carries, per pool member, `scale_up_blockers`: what stops the cluster running your waiting steps, as a code from [Diagnosis codes](#diagnosis-codes), with `scale_up_blockers_state` saying whether an empty list means nothing is wrong (`none_observed`) or the events could not be read (`unknown`).
+**Build & delivery → Builds and clusters**, on the **Capacity** tab, shows, under **Where pipelines run**, the **CI clusters** table with each cluster's **Build slots**, **CPU on CI nodes** and **Memory on CI nodes**, and **CI usage over time** below it. `ankra org ci-settings get -o json` carries, per pool member, `scale_up_blockers`: what stops the cluster running your waiting steps, as a code from [Diagnosis codes](#diagnosis-codes), with `scale_up_blockers_state` saying whether an empty list means nothing is wrong (`none_observed`) or the events could not be read (`unknown`).
 
 To raise capacity, change the limit that is full:
 
-- **Runs queue as `waiting_on_run_cap`.** Raise **Runs at the same time** (up to 64).
+- **Runs queue as `waiting_on_run_cap`.** Raise **Runs at the same time** (up to 64). When the message names `ci_run_admission`, that number is not what holds the run: add CI slots or a cluster, as in the next line.
 - **Runs queue as `waiting_on_ci_slots`.** `ankra cluster agent ci set --workers N --cluster <name>` (up to 128 on current agents), or **Add a cluster** to the CI pool.
 - **Steps are slow to start although slots are free.** The cluster has no room for the pods: raise the node group's autoscaling maximum (`ankra cluster node-group autoscaling get` shows it), or use larger nodes.
 
@@ -841,7 +887,7 @@ Every run plans under one trusted authority, resolved in order: the default bran
 - **`unapproved`** - a push to the default branch changed a protected section nobody has approved; the run executes under the last approved authority (or none) until someone does.
 - **`changed_on_head`** - a pull request added a credential, widened its egress, or moved a step onto another node pool. The change is ignored for this run and surfaced.
 
-The check run's summary and the commit status lead with the authority sentence whenever a run is not `approved`, naming what changed and what to do. Approve as in [step 5](#connect-a-repository-push-see-the-run): from **Pipeline settings waiting for approval** on **Build & delivery → Builds and clusters**, from **Review authority for approval** on the run, with **Approve authority** on the GitHub check run, or with `ankra pipeline definitions approve <definition-id>`. On the API it is `POST /api/v1/org/pipelines/definitions/{definition_id}/approve`, and `POST /org/applications/{id}/pipeline/approve-definition` is the same act addressed by the application, with the same checks. Narrowing the image allow-list afterwards does not invalidate an approval, because the policy is applied at plan time and is not part of the hash.
+The check run's summary and the commit status lead with the authority sentence whenever a run is not `approved`, naming what changed and what to do. Approve as in [step 5](#connect-a-repository-push-see-the-run): from **Pipeline settings waiting for approval** on **Build & delivery → Builds and clusters**, on the **Approvals** tab, from **Review authority for approval** on the run, with **Approve authority** on the GitHub check run, or with `ankra pipeline definitions approve <definition-id>`. On the API it is `POST /api/v1/org/pipelines/definitions/{definition_id}/approve`, and `POST /org/applications/{id}/pipeline/approve-definition` is the same act addressed by the application, with the same checks. Narrowing the image allow-list afterwards does not invalidate an approval, because the policy is applied at plan time and is not part of the hash.
 
 ### The scan takes its settings from the platform
 
@@ -897,7 +943,7 @@ Every failed step carries an error class, and the class decides whose failure it
 
 A run's page opens on how the run ended. A failed run's card is titled with the step that stopped it, or with how many did (**3 steps failed**), and says why: a reason several steps share is said once, with each of those steps under it, and clicking a step opens its output. Under that come who started the run, its branch, its commit, when it started, how long it took, and **Re-run**. A run of a repository no application builds from has the same card.
 
-**Resource suggestions**, under the steps, gives each stage one row with its memory and CPU verdicts beside the figures behind them, and the declaration to change for a stage that has a suggestion. The stages with a suggestion come first, and what each label means, such as **Peak at its limit**, is said once under the list.
+**Resource suggestions**, under the steps, gives each stage one row with its memory and CPU verdicts beside the figures behind them, and the declaration to change for a stage that has a suggestion. The stages with a suggestion come first, and a label that needs explaining, such as **Peak at its limit**, is explained once under the list.
 
 ### Diagnosis codes
 
