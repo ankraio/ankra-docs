@@ -24,24 +24,20 @@ Checks (see STYLEGUIDE.md "Changelog"):
   7. Every dated entry carries an rss title matching its headline. Mintlify
      publishes one feed item per <Update> and titles it with the label, so a
      dated entry reaches subscribers as a bare "2026-09-06" without one.
+  8. In a dated entry, '{', '}' and '<' appear only inside inline code. Outside
+     it they are MDX syntax, and one stray brace fails the render of the whole
+     page. A pull request that changes only the changelog does not export the
+     site (.ankra/pipeline.yaml), so this check is what catches it.
 
-An entry is either a block in changelog.mdx or a file of its own under
-changelog/ (one <Update> per .update file, merged into the page at build time
-by scripts/build_changelog.mjs). Both are held to the same rules; an entry file
-is reported under its own path.
-
-Usage: check_changelog.py [path ...]
-       (defaults to changelog.mdx and every changelog/*.update)
+Usage: check_changelog.py [path ...]   (defaults to changelog.mdx)
 """
 
-import glob
 import os
 import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_TARGET = os.path.join(ROOT, "changelog.mdx")
-ENTRY_FILES = os.path.join(ROOT, "changelog", "*.update")
 
 # Month records that predate the one-change-per-Update format. Frozen: a new
 # month-labelled <Update> is a new month record, which is the thing this check
@@ -91,6 +87,8 @@ LINK_RE = re.compile(r"\[[^\]]*\]\([^)]+\)")
 ONLY_LINK_RE = re.compile(r"^\s*" + LINK_RE.pattern + r"\s*$")
 RSS_RE = re.compile(r"\brss=\{\{(.*?)\}\}")
 RSS_TITLE_RE = re.compile(r'\btitle:\s*"([^"]*)"')
+INLINE_CODE_RE = re.compile(r"`[^`]*`")
+MDX_SYNTAX_RE = re.compile(r"[{}<]")
 
 
 def plain(text):
@@ -242,6 +240,16 @@ def check_rss_title(block, rel, failures, expected, what):
         )
 
 
+def check_mdx_syntax(block, rel, failures):
+    for n, line in block.body:
+        if MDX_SYNTAX_RE.search(INLINE_CODE_RE.sub("", line)):
+            failures.append(
+                f"{rel}:{n}: '{{', '}}' or '<' outside inline code. They are "
+                f"MDX syntax there and can fail the render of the whole page; "
+                f"put the text in backticks."
+            )
+
+
 def check_rollup(block, rel, failures):
     check_rss_title(block, rel, failures, block.description or "", "description")
     words = 0
@@ -369,6 +377,7 @@ def check(path, failures):
         if not block.dated:
             continue
         check_tags(block, rel, failures)
+        check_mdx_syntax(block, rel, failures)
         if block.rollup:
             check_rollup(block, rel, failures)
         else:
@@ -378,7 +387,7 @@ def check(path, failures):
 
 
 def main(argv) -> int:
-    targets = argv[1:] or [DEFAULT_TARGET] + sorted(glob.glob(ENTRY_FILES))
+    targets = argv[1:] or [DEFAULT_TARGET]
     failures = []
     total = 0
     for path in targets:

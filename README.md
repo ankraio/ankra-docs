@@ -43,7 +43,6 @@ Prose style is linted with [Vale](https://vale.sh) (`vale .`) using the rules in
 | `integrations/` | CLI overview, Terraform, Git providers, registries |
 | `api-reference/` | API landing page (endpoints render from the live OpenAPI spec) |
 | `changelog.mdx` | Platform changelog |
-| `changelog/` | One `.update` file per new changelog entry, merged into `changelog.mdx` at build (see STYLEGUIDE.md "Changelog") |
 | `scripts/` | CI check scripts |
 | `images/` | Screenshots and static assets |
 

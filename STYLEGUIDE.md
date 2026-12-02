@@ -40,7 +40,7 @@ Rules:
 
 `changelog.mdx` records **one change per `<Update>`**, not one month. A month record forces a month to have a single title, and the only honest title for 109 unrelated changes is a list of 109 things - which is how the September 2026 headline reached 1,614 characters. It is also shared mutable state that every open pull request edits, so two of them collide on one line.
 
-Every new entry is its own file, `changelog/<name>.update`, holding exactly one block:
+Every new entry is its own block, appended at the top of the file:
 
 ```mdx
 <Update label="2026-09-04" tags={["Pipelines"]} rss={{ title: "Stages Ankra cannot run yet are now skipped, not left pending forever" }}>
@@ -52,14 +52,6 @@ A pipeline declaring an unsupported stage kind used to validate cleanly, then ho
 </Update>
 ```
 
-An entry in a file of its own conflicts with nobody. Inserted at the top of `changelog.mdx`, two open pull requests always edit the same lines, and the second to merge is rebased for a change that collides with nothing. `scripts/build_changelog.mjs` puts every entry file into the page where its `label` belongs (newest first, above the archive) in the image build and in Docs CI, so the page a reader gets and every check read one merged changelog.
-
-- **Name the file after the change, not the date**: `cluster-7169-automatic-rerun.update`, the repository, the pull request and two or three words. The date is the `label`, which changes when the change ships later than planned; the file name does not.
-- **One `<Update>` per file.** A second change is a second file. A line for the week's `Also shipped` roll-up is its own roll-up block in its own file; the page shows them under the same date.
-- **`{`, `}` and `<` go in backticks.** Outside inline code they are MDX syntax, and one stray brace fails the export of every page. The merge script refuses them.
-- **A pull request that changes only changelog entries does not export the site.** Its `Ankra pipeline` check reads skipped, which counts as passed, and Docs CI checks the entry. The push to `master` builds and publishes it.
-- **`changelog.mdx` still takes a block written into it by hand**, so a pull request opened before entry files existed keeps working. Entry files are folded into it now and then with `node scripts/build_changelog.mjs --in-place` in a commit of its own; the same command is what the build runs, so never commit its result from a branch that also adds entries.
-
 Rules:
 
 - **`label` is the ship date, `YYYY-MM-DD`.** It renders in the left rail and creates the entry's anchor. Never a month name - a month label is a month record, which is the thing this format removes.
@@ -68,6 +60,7 @@ Rules:
 - **`rss={{ title: ... }}`, repeating the headline.** Mintlify publishes one feed item per `<Update>` and titles it with the `label`, so without this a subscriber sees a bare `2026-09-04` and has to open the page to learn what shipped. A roll-up repeats its `description` instead. Drop the backticks: RSS carries plain Markdown, so inline code and components are stripped from the feed anyway. Add a `description:` alongside the title when the body is mostly a component or a code block, which RSS would otherwise drop.
 - **Body of at most 80 words**, saying what the reader can now do that they could not before. Not how it is implemented.
 - **Exactly one link**, to the canonical docs page, as the last line.
+- **`{`, `}` and `<` go in backticks.** Outside inline code they are MDX syntax, and one stray brace fails the render of the whole page. `check_changelog.py` refuses them, because a pull request that changes only `changelog.mdx` does not export the site: its `Ankra pipeline` check reads skipped, which counts as passed, and the push to `master` builds it.
 - **One tag**, two at most, from: `Pipelines`, `Security`, `Cost`, `Clusters`, `AI`, `GitOps`, `CLI`, `API`, `Fixes`. Mintlify renders these as a filter panel beside the changelog. More tags per entry and the filter stops meaning anything.
 - **The page sets no `mode`.** The tag filter lives in Mintlify's side panel, and `mode: wide` hides that panel - tags then render as inert labels and nothing on the page narrows 284 entries. Mintlify's own changelog sets no mode for the same reason. `check_changelog.py` fails the build if `mode: wide` returns.
 

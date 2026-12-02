@@ -39,11 +39,7 @@ FROM deps AS export
 COPY . .
 
 # Exercise the actual dependency-free runtime before publishing its export.
-RUN node --test scripts/serve.test.mjs scripts/check_flow_parity.test.mjs scripts/build_changelog.test.mjs
-
-# Changelog entries written as one file each under changelog/ go into the page
-# here, so the export publishes one changelog and no entry file is served.
-RUN node scripts/build_changelog.mjs --in-place
+RUN node --test scripts/serve.test.mjs scripts/check_flow_parity.test.mjs
 
 # The export also carries non-page repository files and Mintlify's own
 # local-viewer launchers. Only web assets are kept: an allowlist of extensions
