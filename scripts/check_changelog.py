@@ -25,15 +25,23 @@ Checks (see STYLEGUIDE.md "Changelog"):
      publishes one feed item per <Update> and titles it with the label, so a
      dated entry reaches subscribers as a bare "2026-09-06" without one.
 
-Usage: check_changelog.py [path ...]   (defaults to changelog.mdx)
+An entry is either a block in changelog.mdx or a file of its own under
+changelog/ (one <Update> per .update file, merged into the page at build time
+by scripts/build_changelog.mjs). Both are held to the same rules; an entry file
+is reported under its own path.
+
+Usage: check_changelog.py [path ...]
+       (defaults to changelog.mdx and every changelog/*.update)
 """
 
+import glob
 import os
 import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_TARGET = os.path.join(ROOT, "changelog.mdx")
+ENTRY_FILES = os.path.join(ROOT, "changelog", "*.update")
 
 # Month records that predate the one-change-per-Update format. Frozen: a new
 # month-labelled <Update> is a new month record, which is the thing this check
@@ -370,7 +378,7 @@ def check(path, failures):
 
 
 def main(argv) -> int:
-    targets = argv[1:] or [DEFAULT_TARGET]
+    targets = argv[1:] or [DEFAULT_TARGET] + sorted(glob.glob(ENTRY_FILES))
     failures = []
     total = 0
     for path in targets:
