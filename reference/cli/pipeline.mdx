@@ -33,7 +33,8 @@ wait on or watch it - see 'ankra pipeline get `--help`'.
 its own id and take neither flag - see 'ankra pipeline definitions `--help`'.
 'pipeline authority' and 'pipeline policy' act on the organisation: the
 approvals inbox takes the flags only to narrow its listing, and the policy
-takes neither.
+takes neither. 'pipeline time-saved' and 'pipeline outcomes' read one
+pipeline with either flag and every repository you may see with neither.
 
 ## ankra pipeline artifacts
 
@@ -709,6 +710,54 @@ ankra pipeline logs <run> [flags]
 | `--replay` | `false` | Also show the output a running step produced before this command connected (a concluded step's log is always shown whole) |
 | `--repository` |   | Pipeline repository id to act on (mutually exclusive with `--application`) |
 | `--step` |   | Step key to follow (required when the run has more than one step), or the id of one attempt of it as 'ankra pipeline get' prints for a retried step |
+
+## ankra pipeline outcomes
+
+Show how pipeline runs concluded over the last 24 hours, 7 days or 30 days:
+for one pipeline with `--application` or `--repository`, or for every repository
+you may see with neither (only a project's repositories for a project-scoped
+token).
+
+Runs are counted by outcome: succeeded, failed, timed out, not run by Ankra,
+cancelled and skipped. "Not run by Ankra" (infra_error) is Ankra failing to
+run the pipeline, a platform problem, not your pipeline failing. The
+unsuccessful share is failed, timed out and not run by Ankra over the runs
+that reached a result; cancelled and skipped runs reached none, and when no
+run did the share is not shown rather than printed as 0 %.
+
+The organisation view lists every repository, most unsuccessful runs first,
+with the 95th percentile of how long its runs waited to start and ran ("not
+known" when no run in the window started) and what to look at first when its
+runs show a pattern.
+
+-o json and -o yaml print the platform's answer as it sent it, with a bucket
+per 30 minutes, 3 hours or 12 hours.
+
+```bash
+ankra pipeline outcomes [flags]
+```
+
+**Examples**
+
+```bash
+# Every repository over the last 24 hours
+ankra pipeline outcomes
+
+# One application's pipeline over the last 7 days
+ankra pipeline outcomes --application my-app --window 7d
+
+# The organisation over the last 30 days, as JSON
+ankra pipeline outcomes --window 30d -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--application` |   | Application name or id whose pipeline to act on |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--repository` |   | Pipeline repository id to act on (mutually exclusive with `--application`) |
+| `--window` | `24h` | How far back to count: 24h, 7d or 30d |
 
 ## ankra pipeline policy
 
@@ -1520,6 +1569,11 @@ waits for a pull request's own run to pass, and ready adds it when it is marked
 ready, before that run has passed. 'ankra pipeline train enable `--help`' has the
 details and the protected paths that keep the green rule at ready.
 
+Auto-admit never adds a pull request that changes an excluded path, carries an
+excluded label, or changes more files than the bound a repository set: add it
+yourself with 'ankra pipeline train add'. 'ankra pipeline train enable `--help`'
+lists the flags that set them.
+
 The train merges under the Ankra GitHub App's identity, so adding or removing
 a pull request needs pipelines.operate and, on top of it, one of: you are an
 organisation administrator, you opened the pull request, or you have write
@@ -1582,7 +1636,7 @@ itself. shadow only records which ones it would add.
 
 `--auto-admit-criterion` green|ready_shadow|ready says what auto-admit waits for
 once it is on. Every other auto-admit rule applies under all three: a draft, an
-ankra:hold label or a blocked review keeps a pull request out.
+ankra:hold label, a blocked review or an exclusion keeps a pull request out.
 
 ```text
 green         A pull request enters once its own run has passed. Every
@@ -1612,20 +1666,80 @@ deploy/charts/*/values.yaml and deploy/charts/*/values.schema.json.
 `--auto-admit-protected-paths-none` protects nothing, so migrations and deploy
 values enter at ready too. An empty `--auto-admit-protected-paths` is refused.
 
-A service account token may set green or ready_shadow. It may not set ready or
-change the protected paths: those need a human member, and the platform refuses
-the token with its reason.
+Exclusions are the pull requests auto-admit leaves to a person under every
+criterion. Auto-admit never adds a pull request that changes an excluded path,
+carries an excluded label, or changes more files or lines than a bound; add it
+yourself with 'ankra pipeline train add'. 'ankra pipeline train list' shows it
+as excluded_path, excluded_label or excluded_size, with the reason. A pull
+request whose list of changes could not be read in full is left out the same
+way while a path or the file bound is set, and one whose line count GitHub did
+not answer while the line bound is set. A repository excludes nothing until you
+set an exclusion.
+
+`--auto-admit-excluded-paths` &lt;glob,...&gt; sets the excluded paths: at most 50
+patterns of at most 256 characters, in the syntax of the protected paths.
+`--auto-admit-excluded-labels` &lt;label,...&gt; sets the excluded labels: at most 20
+labels of at most 50 characters, compared without regard to case.
+`--auto-admit-max-changed-files` &lt;n&gt; sets the file bound, from 1 to 100000
+changed files.
+`--auto-admit-max-changed-lines` &lt;n&gt; sets the line bound, from 1 to 10000000
+changed lines: additions plus deletions, as GitHub shows them.
+`--auto-admit-excluded-paths-none`, `--auto-admit-excluded-labels-none`,
+`--auto-admit-max-changed-files-none` and `--auto-admit-max-changed-lines-none`
+each clear one of the four. An empty `--auto-admit-excluded-paths` or
+`--auto-admit-excluded-labels` is refused.
+
+`--auto-admit-stale-green` hold|admit says what auto-admit does with a pull
+request whose own run passed more than 24 hours ago. hold, the default, keeps
+it out as stale_green until a newer run passes. admit adds it anyway when every
+other rule holds, and the train's car tests it merged onto the base branch.
+
+A service account token may set green or ready_shadow. It may not set ready,
+change the protected paths, change an exclusion or set stale green to admit:
+those need a human member, and the platform refuses the token with its reason.
 
 `--infrastructure-recovery` on|off decides whether the train recovers from
-infrastructure outcomes itself. Off by default. On, a car that passed but that
-GitHub will not merge because the pull request's own required check timed out,
-was cancelled or never got a CI node is set aside (queued, reason
-waiting_for_head_check) so the pull requests behind it go on merging. The train
-re-runs that check once and puts the pull request back at its place when the
-check passes. A check that failed on the change takes it out
-(head_check_failed). A car left with no run for 15 minutes is rebuilt
-(car_without_run), and a car whose runs keep ending before a CI node took them
-is rebuilt rather than taken out (run_unplaced).
+infrastructure outcomes itself. Off by default. On:
+
+- A car that passed but that GitHub will not merge because the pull
+  request's own required check timed out, was cancelled or never got a CI
+  node is set aside (queued, reason waiting_for_head_check) so the pull
+  requests behind it go on merging. The train re-runs that check once and
+  puts the pull request back at its place when the check passes. A check
+  that failed on the change takes it out (head_check_failed).
+- A car left with no run for 15 minutes is rebuilt (car_without_run).
+- A car whose run gave no verdict, because it tested nothing or timed out
+  while the CI pool could not place its other steps, is never taken out as
+  failed and never splits its batch. It is rebuilt three times at once, then
+  every 10 minutes (run_unplaced, or run_infrastructure, with both times in
+  the detail), until such runs have gone on for 12 hours, when it leaves as
+  run_untested, which says nothing against the pull request.
+- While at least 3 of the organisation's pipeline runs that concluded in the
+  last 15 minutes, and at least half of them, ended without testing their
+  change, the train builds no new car. The entry it would have built stays
+  queued and its check reads Waiting for the CI pool; cars already being
+  tested keep their runs and a passed first car still merges. It resumes by
+  itself once those runs are older than 15 minutes or outnumbered.
+
+`--trusted-head-run` on|off decides whether the first car may merge on its pull
+request's own run instead of a run of its own. Off by default. On, a car built
+on the base branch head whose tree is exactly its pull request's head, where
+that head's newest pull request run passed in the last 24 hours under the same
+pipeline definition and authority and every other check on the head passed,
+merges on that run: the entry reads passed (head_run_reused) and its run is the
+pull request's. Only the first car can, never one behind another car. Switch
+it on only for a repository whose cars run nothing its pull request runs do
+not. A service account token may switch it off but not on.
+
+`--tree-verified-cars` on|off decides when a car counts on its pull request's own
+run. A pipeline can skip stages on a car whose pull requests already passed them
+(ankra.merge_train.members_verified). Off by default: that holds whenever every
+pull request in the car passed its own run at its head, whatever tree that run
+tested. On, it holds only for a car of one pull request whose own run checked
+out a commit with exactly the car's tree, under the authority a car run would
+get; every batch, and a car whose base branch moved since that run, runs those
+stages in full. The car's check says why. A service account token may switch
+it on but not off.
 
 ```bash
 ankra pipeline train enable [flags]
@@ -1639,7 +1753,16 @@ ankra pipeline train enable --auto-admit on --auto-admit-criterion ready_shadow
 ankra pipeline train enable --auto-admit-criterion ready
 ankra pipeline train enable --auto-admit-protected-paths 'alembic/**,deploy/**'
 ankra pipeline train enable --auto-admit-protected-paths-default
+ankra pipeline train enable --auto-admit-excluded-paths 'src/signIn/**,deploy/**'
+ankra pipeline train enable --auto-admit-excluded-labels security,needs-review
+ankra pipeline train enable --auto-admit-max-changed-files 40
+ankra pipeline train enable --auto-admit-max-changed-files-none
+ankra pipeline train enable --auto-admit-max-changed-lines 1500
+ankra pipeline train enable --auto-admit-max-changed-lines-none
+ankra pipeline train enable --auto-admit-stale-green admit
 ankra pipeline train enable --infrastructure-recovery on
+ankra pipeline train enable --trusted-head-run on
+ankra pipeline train enable --tree-verified-cars on
 ```
 
 **Flags**
@@ -1649,13 +1772,24 @@ ankra pipeline train enable --infrastructure-recovery on
 | `--application` |   | Application name or id whose pipeline to act on |
 | `--auto-admit` |   | Whether the train puts pull requests in by itself: off, shadow (only records what it would admit) or on; omitted keeps the current mode |
 | `--auto-admit-criterion` |   | What auto-admit waits for: green (its own run passed), ready_shadow (green, and records what ready would add) or ready (marked ready, before its own run passed); omitted keeps the current one |
+| `--auto-admit-excluded-labels` | `[]` | Labels, comma-separated, whose pull requests auto-admit never adds; omitted keeps the current list |
+| `--auto-admit-excluded-labels-none` | `false` | Exclude no label from auto-admit |
+| `--auto-admit-excluded-paths` | `[]` | Glob patterns, comma-separated, whose pull requests auto-admit never adds; omitted keeps the current list |
+| `--auto-admit-excluded-paths-none` | `false` | Exclude no path from auto-admit |
+| `--auto-admit-max-changed-files` | `0` | The most files a pull request may change for auto-admit to add it (1-100000); omitted keeps the current bound |
+| `--auto-admit-max-changed-files-none` | `false` | Remove the changed-file bound, so auto-admit takes a pull request of any size |
+| `--auto-admit-max-changed-lines` | `0` | The most lines (additions plus deletions) a pull request may change for auto-admit to add it (1-10000000); omitted keeps the current bound |
+| `--auto-admit-max-changed-lines-none` | `false` | Remove the changed-line bound, so auto-admit takes a pull request of any number of changed lines |
 | `--auto-admit-protected-paths` | `[]` | Glob patterns, comma-separated, that keep the green rule at ready; omitted keeps the current list |
 | `--auto-admit-protected-paths-default` | `false` | Restore the default protected paths |
 | `--auto-admit-protected-paths-none` | `false` | Protect no path, so migrations and deploy values enter at ready too |
-| `--infrastructure-recovery` |   | Whether the train parks a passed car whose own check timed out or was cancelled and re-runs that check: on or off; omitted keeps the current value |
+| `--auto-admit-stale-green` |   | What auto-admit does with a pull request whose own run passed more than 24 hours ago: hold (it waits for a newer run) or admit (it enters and its car tests it); omitted keeps the current rule |
+| `--infrastructure-recovery` |   | Whether the train recovers from CI infrastructure outcomes itself (parks a passed car whose own check did not finish, rebuilds a car whose run gave no verdict, holds new cars while the CI pool loses runs): on or off; omitted keeps the current value |
 | `--max-cars` | `1` | How many pull requests are tested at once (1-8), each stacked on the ones ahead of it |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--repository` |   | Pipeline repository id to act on (mutually exclusive with `--application`) |
+| `--tree-verified-cars` |   | Whether a car counts on its pull request's own run only when that run tested exactly the car's tree: on or off; omitted keeps the current value |
+| `--trusted-head-run` |   | Whether the first car may merge on its pull request's own run when it is exactly that head: on or off; omitted keeps the current value |
 
 ## ankra pipeline train front
 
