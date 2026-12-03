@@ -35,8 +35,8 @@ Creating a credential is deliberately **not** available over MCP or chat. Creati
 | `get_cluster_bastion` | `mcp:read` | Yes | Public IP of the Ankra-managed bastion/gateway host |
 | `list_namespaces` | `mcp:read` | Yes | List namespaces with their status |
 | `get_resource_quotas` | `mcp:read` | Yes | Resource quotas and current usage per namespace |
-| `list_recent_executions` | `mcp:read` | Yes | Recent platform executions (deployments, write operations) |
-| `get_execution_details` | `mcp:read` | Yes | Full details for one execution, including steps and error excerpts |
+| `list_recent_executions` | `mcp:read` | Yes | Recent platform executions (deployments, write operations), each with its `intent` (`cluster_create`, `cluster_delete` or null); a create the provider refused carries `create_refused: true` |
+| `get_execution_details` | `mcp:read` | Yes | Full details for one execution, including steps, error excerpts and its `intent`; a create the provider refused, on the execution or one of its steps, carries `create_refused: true` |
 | `wait_for_execution` | `mcp:read` | Yes | Block up to 50 seconds for an execution to settle, then return its details, or `timed_out: true` with the last observed state |
 | `cluster_query` | `mcp:read` | Yes | Structured lookup against the live cluster resource index |
 | `cluster_search` | `mcp:read` | Yes | Full-text search over the live cluster resource index |
@@ -491,7 +491,8 @@ Create and operate provider-managed control planes - EKS (AWS), AKS (Azure), GKE
 | Tool | Scope | Cluster-scoped | Description |
 | --- | --- | --- | --- |
 | `list_managed_k8s_options` | `mcp:read` | No | Regions, versions, and machine sizes a credential can deploy; per-cluster options and available upgrades |
-| `create_managed_cluster` | `mcp:write` | No | Create a managed Kubernetes cluster with one or more node pools |
+| `create_managed_cluster` | `mcp:write` | No | Create a managed Kubernetes cluster with one or more node pools; for Ankra Cloud, `ankracloud_k8s` takes `control_plane` and `dev_cluster`. The outcome is on the create operation |
+| `change_managed_cluster_control_plane` | `mcp:write` | No | Move an Ankra Cloud Kubernetes cluster between the `production` and `development` control plane in place; a move to development needs confirmation. See [Changing the control plane](/guides/ankra-cloud-kubernetes#changing-the-control-plane) |
 | `list_managed_node_pools` | `mcp:read` | No | Node pools of a managed cluster with counts and autoscaling state |
 | `add_managed_node_pool` | `mcp:write` | No | Add a node pool with size, count, and optional autoscaling |
 | `update_managed_node_pool` | `mcp:write` | No | Update a node pool's count or autoscaling configuration |
@@ -529,7 +530,8 @@ Over MCP `watch_pipeline_run` waits for the run and returns it; in the Ankra cha
 | `run_pipeline` | `mcp:write` | No | Start a manual run of a connected repository's committed pipeline at a branch, tag or commit; it always runs the definition of record, and a dispatch identical to a queued one joins it (`already_queued`) |
 | `rerun_pipeline_run` | `mcp:write` | No | Re-run a pipeline run at the same commit: `failed_only` re-runs only the stages that failed, `full_run` runs every stage regardless of path filters; a run dispatched with its own spec also needs `pipelines.manage` |
 | `cancel_pipeline_run` | `mcp:write` | No | Cancel a run that has not concluded; a started run with finally stages runs them first, so cancel again with `force` to stop those too |
-| `get_merge_train` | `mcp:read` | No | A repository's merge train: whether it is on, `max_cars`, auto-admit, the queued pull requests, each with its `place` (1 is the first car) and the run testing it, and the ones that recently left it with the reason |
+| `get_merge_train` | `mcp:read` | No | A repository's merge train: its settings (whether it is on, `max_cars`, auto-admit with its criterion, protected paths and who switched it on, and infrastructure recovery), the queued pull requests, each with its `place` (1 is the first car) and the run testing it, and the ones that recently left it with the reason |
+| `update_merge_train_settings` | `mcp:write` | No | Switch a repository's merge train on or off and set `max_cars`, auto-admit's mode and infrastructure recovery; a setting the call leaves out keeps its value. Needs `pipelines.manage`. Ask Ankra always asks you to confirm it, because switching the train off empties it, and a service account or an AI lane acting on its own cannot switch auto-admit on |
 | `add_to_merge_train` | `mcp:write` | No | Put a pull request in its repository's merge train, which tests it on top of the ones ahead and merges it when green. Answers the `place` it took. Open to an organisation admin, the author or anyone with push access; refused to a service account and to an AI lane acting on its own |
 | `remove_from_merge_train` | `mcp:write` | No | Take a pull request out of the merge train by `entry_id` or `pull_request_number`; an entry being merged, or one that already left, is refused |
 | `list_pipeline_schedules` | `mcp:read` | No | A connected repository's cron schedules with timezone, ref, dispatch inputs, whether each is enabled, when it fires next and what it last did |
@@ -671,7 +673,7 @@ Every tool acts in one [project](/concepts/projects): an MCP token minted while 
 
 ## Memory & Miscellaneous
 
-`ask_question`, `todo_write`, `propose_plan`, `dispatch_subworker`, `canvas_present` and `canvas_patch` are run by the Ankra chat itself: they are still offered in `tools/list`, and a direct MCP call to one is refused.
+`ask_question`, `todo_write`, `propose_plan`, `dispatch_subworker`, `canvas_present` and `canvas_patch` are not served over MCP: Ask Ankra runs them itself, in the conversation. Nor is `publish_canvas`, which publishes a page Ankra AI showed in a conversation. To publish your own HTML, SVG or Markdown file, use [`ankra canvas publish`](/reference/cli/canvas#ankra-canvas-publish).
 
 | Tool | Scope | Cluster-scoped | Description |
 | --- | --- | --- | --- |
@@ -679,14 +681,7 @@ Every tool acts in one [project](/concepts/projects): an MCP token minted while 
 | `save_memory` | `mcp:write` | No | Save a fact, decision, or preference to long-term memory |
 | `web_fetch` | `mcp:read` | No | Fetch content from a public HTTPS URL as readable text |
 | `get_portal_url` | `mcp:read` | No | The Ankra portal URL for a page (a cluster, stack, add-on, pod, application, pipeline run, ticket, alert, CVE, settings and more); reads and changes nothing. See [Portal URLs](/platform/portal-urls) |
-| `ask_question` | `mcp:read` | No | Ask the user a structured multiple-choice question to resolve a genuine ambiguity |
-| `todo_write` | `mcp:read` | No | Keep a structured todo list for a multi-step task |
-| `propose_plan` | `mcp:read` | No | Produce a structured plan of write operations for the user to review and approve |
-| `dispatch_subworker` | `mcp:read` | No | Spawn a focused child agent for a narrowly scoped task |
-| `canvas_present` | `mcp:read` | No | Create or update a self-contained HTML, SVG, JavaScript or Markdown artifact on the chat canvas |
-| `canvas_patch` | `mcp:read` | No | Edit a json dashboard on the Ankra chat canvas element by element instead of resending it |
 | `list_canvas_datasets` | `mcp:read` | No | The datasets a canvas dashboard can bind panels to, with the components each fits, and the clusters they can be bound for; the platform runs the queries |
-| `publish_canvas` | `mcp:write` | No | Publish an html, svg or markdown artifact presented in an Ankra chat conversation as a static page at a public URL anyone with the link can view until it expires (7 days by default, at most 30); it reads the artifact from that conversation, so an MCP client has none to publish. Undo with `unpublish_canvas` |
 | `unpublish_canvas` | `mcp:write` | No | Take a published canvas page down; its URL answers 410 until the same artifact is published again |
 
 ## Backups & Restore Points
