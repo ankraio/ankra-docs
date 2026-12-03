@@ -155,7 +155,7 @@ spec:
     credential_name: loki-read
 ```
 
-Credentials stay out of Git: a `username`, `password`, `token` or `auth_scheme` inside a source block is refused, and the credential is referenced by `credential_name` instead. Deleting a block does not disconnect the source - Git can create and update one, only the platform can disconnect it. See [`spec.prometheus_metrics`](/reference/importcluster#spec-prometheus-metrics) and [`spec.log_source`](/reference/importcluster#spec-log-source).
+Credentials stay out of Git: a `username`, `password`, `token` or `auth_scheme` inside a source block is refused, and the credential is referenced by `credential_name` instead. Deleting a block does not disconnect the source - Git can create and update one, only the platform can disconnect it. See [`spec.prometheus_metrics`](/reference/importcluster#spec-prometheus_metrics) and [`spec.log_source`](/reference/importcluster#spec-log_source).
 
 ---
 
@@ -183,7 +183,7 @@ Sync is two-way. Changes you commit are applied to the cluster, and changes made
 Every cluster directory carries a file named `.ankra-owned.json`. Ankra rewrites it on each platform write. It is a record of what that write rendered - not an inventory of the directory, and not a claim on it:
 
 - `paths` lists the files the last write rendered. It bounds **deletion**: when a stack or add-on is removed, only files listed here are pruned. A file Ankra never rendered is never deleted, only reported.
-- `contents` maps each rendered file to a digest of the bytes Ankra itself last wrote there. It bounds **overwriting**: before writing a file, Ankra compares what is in Git with that digest. If they differ, the file was edited since, and Ankra keeps the Git version instead of replacing it.
+- `contents` maps each rendered file to a digest of the bytes Ankra itself last wrote there. It bounds **overwriting**: before writing a file, Ankra compares what is in Git with that digest. If they differ, the file was edited since, and Ankra keeps the Git version instead of replacing it. For a file you edited that says the same as Ankra's render, the entry is a marker of your bytes instead, which no write of Ankra's ever matches.
 
 Because the manifest is regenerated from each render, it grows when the cluster gains stacks or add-ons, and a write scoped to one stack may list a path it chose not to write. Neither means Ankra will overwrite that path; the digest decides.
 
@@ -197,19 +197,52 @@ To keep a value Ankra would otherwise render - an image tag pinned above a chart
 
 Three limits apply today:
 
-- **SOPS-encrypted files are not covered.** Their committed bytes are ciphertext that cannot be reproduced from the render, so Ankra keys them on the embedded content fingerprint instead, and re-encrypts the file whenever its stored values change. A hand edit to an encrypted file sealed under the cluster's `.sops.yaml` is imported like any other Git change and then re-sealed by Ankra's next write - the values survive, the ciphertext does not, so expect one re-seal commit after rotating a sealed Secret by hand (see [Rotating by API](/integrations/prometheus#rotating-by-api) and [SOPS](/guides/sops)).
+- **SOPS-encrypted files are not covered.** Their committed bytes are ciphertext that cannot be reproduced from the render, so Ankra keys them on the embedded content fingerprint instead, and re-encrypts the file whenever its stored values change. A hand edit to an encrypted file sealed under the cluster's `.sops.yaml` is imported like any other Git change and then re-sealed by Ankra's next write - the values survive, the ciphertext does not, so expect one re-seal commit after rotating a sealed Secret by hand (see [Rotating by API](/integrations/prometheus#rotate-by-api) and [SOPS](/guides/sops)).
 - **`.sops.yaml` in the cluster directory has its own rule.** Ankra rewrites the creation rules it generates there on every export, but it no longer replaces the file: rules you add by hand are kept, and kept above Ankra's own. See [Merging the SOPS configuration file](#merging-the-sops-configuration-file) below.
-- **Deciding a preserved file takes the API for now.** While a file is preserved, a change made to it in Ankra does not reach Git, and the cluster reads **Diverged** for as long as the two versions differ. The portal and the GitOps status name those files, but neither the portal, the CLI nor the MCP tools can show both versions or decide them yet. See [Diverged files](#diverged-files) below.
+- **The portal and the MCP tools cannot decide a preserved file.** While a file is preserved, a change made to it in Ankra does not reach Git, and the cluster reads **Diverged** for as long as the two versions differ. The portal shows the **Diverged** status but neither lists the files nor shows both versions; `ankra cluster gitops status` lists them, and `ankra cluster gitops preserved` (CLI v0.59.0 or later) and the API show and decide them. No MCP tool decides one. See [Diverged files](#diverged-files) below.
 
 ### Diverged files
 
-A file you edited in Git stays yours: no later platform write replaces it. When a later change in Ankra would change that file - an edit through the portal, the CLI, the API, Ankra AI or an MCP client, or a change Ankra makes to the cluster itself - Ankra keeps your bytes, records the file as **preserved** with both versions, and the cluster's GitOps status reads `diverged` instead of `synced`, with the files in `preserved_paths`. The portal shows **Diverged: Git Edits Kept** and lists them.
+A file you edited in Git stays yours: no later platform write replaces it. When a later change in Ankra would change that file - an edit through the portal, the CLI, the API, Ankra AI or an MCP client, or a change Ankra makes to the cluster itself - Ankra keeps your bytes, records the file as **preserved** with both versions, and the cluster's GitOps status reads `diverged` instead of `synced`, with the files in `preserved_paths`. The cluster's **Settings → GitOps** page shows the status **Diverged**.
 
 - **Nothing is paused.** Unlike a [conflict](#when-git-and-the-platform-both-change), a preserved file does not hold the sync. Commits to it and to every other file keep being applied, including a new stack or manifest you register in a preserved cluster file. Only Ankra's own change to that file waits.
-- **Only a difference in substance counts.** YAML and JSON are compared as decoded documents, so comments, key order and quoting alone never make a cluster diverged. Your file is still kept byte for byte.
+- **Only a difference in substance counts.** YAML and JSON are compared as decoded documents, so comments, key order and quoting alone never make a cluster diverged. For supported ImportCluster defaults, selectors and file references, Ankra uses the referenced files to prove equivalence. Unknown values, missing files, genuine policy or text changes and ambiguous encrypted content remain differences. Your file is still kept byte for byte.
 - **It clears when the two versions agree again** - you make the same change in Git, or Ankra's side changes back - or when a person decides it. It does not clear by waiting.
+- **A file that agrees again is still yours.** Ankra writes its next change over the file only when every comment, and every byte outside the values it changes, stays as you wrote it. Otherwise the file is preserved again, for you to decide.
 
-To decide, list the preserved files with both versions, then record a decision for each one. Both calls take an [API token](/api-reference/introduction) (a token scoped to MCP is refused), and the decision needs `clusters.write` on the cluster:
+To decide, list the preserved files, read where one differs, then record which version wins:
+
+<CliVersion since="0.59.0" command="cluster gitops preserved" />
+
+```bash
+ankra cluster gitops preserved list prod
+ankra cluster gitops preserved show clusters/prod/prod.yaml --cluster prod
+ankra cluster gitops preserved resolve clusters/prod/prod.yaml --keep git --cluster prod
+```
+
+`list` prints each preserved file with when it was detected, its decision, whether its content is withheld and why, and how many differences the platform found. `show <path>` prints those differences key by key, read from Git's version to Ankra's: `added` (only Ankra's version has it), `removed` (only Git's has it), `changed` (both have it, with different values) or `reordered` (both list the same members in another order). It shows Git's and Ankra's value where the platform shows them and `(masked)` where it does not: seeing values needs `kubernetes.secrets_reveal` on the cluster, and some files show no values to anyone. The default preview lists at most 50 differences per file and always gives the total. Name a file by its full repository path, as `list` prints it.
+
+With CLI 0.80.0 or later and a platform that serves complete differences, add `--all` to read every recorded change:
+
+```bash
+ankra cluster gitops preserved show clusters/prod/prod.yaml --all --cluster prod
+```
+
+The CLI reads bounded pages and returns a result only when every page belongs to the same file versions, examination rules and reveal permission. `--all -o json|yaml` contains complete structural metadata, without either file's contents. Masked values stay masked. A changed snapshot, an old examination or metadata too large to record produces an error with no partial result; it does not mean the file has no differences. An older platform without the page route also refuses complete inspection.
+
+`resolve <path>` records the decision, and the next sync runs it; `resolve` triggers that sync. `--keep` is required, because the decision names the version the next sync writes:
+
+| CLI | API `resolution` | What the next sync does |
+|-----|------------------|-------------------------|
+| `--keep git` | `git` | Imports Git's version into Ankra: wherever your file differs from Ankra's version, yours replaces it, and the cluster changes to match, except that a stack Ankra declares and your file leaves out stays (the rule below). It runs only once every preserved file on the cluster has a decision. The file stays yours, so a later change to it in Ankra is preserved again. |
+| `--keep ankra` (or `--keep cluster`) | `cluster` | Writes Ankra's version over your file in Git, without your comments or layout, and the file is Ankra's to write again. Refused for a SOPS-encrypted file, which would put plaintext over ciphertext. |
+| `--withdraw` | `none` | Withdraws a decision that has not run yet. Nothing changes in Git or on the cluster. |
+
+When a preview is truncated, the updated CLI first reads the complete differences and checks that they match the preview's content digests and Git commit. If that read is incomplete, unavailable or changed, it sends no decision, including with `--yes`.
+
+Before it asks, `resolve` prints the platform's key-by-key difference: each stack or add-on only one version declares on one line, and each value that changes. When keeping Git's version would drop `encrypted_paths` entries that Ankra's version declares, it warns that, if Git holds those values SOPS-encrypted, Ankra would stop decrypting them and deploy the ciphertext as the value. `--yes` skips the question, and without a terminal to ask on (a script, CI) it is required. `resolve` reads both digests from the listing itself, so you never type one and the decision covers exactly the two versions it showed you. Deciding needs `clusters.write` on the cluster. `-o json` prints the platform's answer.
+
+The same steps through the API take two calls with an [API token](/api-reference/introduction) (a token scoped to MCP is refused), and the decision needs `clusters.write` on the cluster:
 
 ```sh
 curl -H "Authorization: Bearer $ANKRA_TOKEN" \
@@ -220,19 +253,18 @@ Each entry carries the `path`, Git's version as `head_content` (read at `head_co
 
 Each entry also carries `structural_diff`, even when its content is withheld: the key path of every key or list member where the two versions differ, each marked `added`, `removed`, `changed` or `reordered` from Git's version to Ankra's. A value is shown only where Ankra's checks find nothing sensitive in it, and only to a caller holding `kubernetes.secrets_reveal` on the cluster; where a side holds a value that is not shown, the change reads `value_masked: true`, and a key name that may itself be a secret reads `<masked>`.
 
+For complete metadata, read `GET /api/v1/org/clusters/{cluster_id}/gitops/preserved-paths/diff` with the repository `path` query parameter, `limit` from 1 to 200 (default 100), and the returned `next_cursor` for subsequent pages. Each page reports `changes`, `total`, `offset`, `has_more`, both content hashes, `head_commit_sha` and `structural_diff_values`. Continue until `has_more` is false, and discard all collected pages on any error. A `409` means the snapshot changed or complete metadata is not available under the current rules; start again after the next examination. The same cluster access and per-page secret reveal checks apply. No page contains either file's contents.
+
+
 ```sh
 curl -X POST -H "Authorization: Bearer $ANKRA_TOKEN" -H "Content-Type: application/json" \
   "https://platform.ankra.app/api/v1/org/clusters/<cluster-id>/gitops/preserved-paths/resolve" \
   -d '{"path": "<path>", "resolution": "git", "head_content_hash": "<head_content_hash>", "render_content_hash": "<render_content_hash>"}'
 ```
 
-| `resolution` | What the next sync does |
-|--------------|-------------------------|
-| `git` | Imports Git's version into Ankra: wherever your file differs from Ankra's version, yours replaces it. It runs only once every preserved file on the cluster has a decision. The file stays yours, so a later change to it in Ankra is preserved again. |
-| `cluster` | Writes Ankra's version over your file in Git, without your comments or layout, and the file is Ankra's to write again. Refused for a SOPS-encrypted file, which would put plaintext over ciphertext. |
-| `none` | Withdraws a decision that has not run yet. |
+`resolution` takes the values in the table above.
 
-A decision is pinned to the two digests it names. If either version has changed by the time you send it, the call answers `409` and you list again; if one changes before the sync runs it, the decision is cleared. A `git` import Ankra refuses - one that would lower a chart version, for example - records why in `import_refused_reason` and clears the decision, so you decide again. A `git` import never removes a stack: a stack Ankra declares and your file leaves out stays until you remove it through the platform.
+A decision is pinned to the two digests it names. If either version has changed by the time it arrives, it is refused with `409`: `resolve` says so and asks you to run the same command again, which reads the file again, and an API caller lists again. If one changes before the sync runs it, the decision is cleared. A different decision already recorded is refused too; withdraw it first. A `git` import Ankra refuses - one that would lower a chart version, for example - records why in `import_refused_reason` and clears the decision, so you decide again: `list` shows the file as `undecided (last keep-Git refused)` and `show` prints the reason. A `git` import never removes a stack: a stack Ankra declares and your file leaves out stays, and the file stays preserved, until you declare the stack in the file or remove it through the platform.
 
 ### Merging the SOPS configuration file
 
@@ -321,7 +353,23 @@ On every sync Ankra compares three things: the head of the branch, the state sto
 | Both, on different resources | Merges them, applying the Git side and committing the platform side |
 | Both, on the same resource | Records a conflict and waits for you |
 
-A conflict pins the cluster's sync. Nothing further is applied from Git and nothing further is pushed to it until every conflicting resource has a decision. For each one you choose **Git** (the committed version wins and the platform change is dropped) or **Cluster** (the platform version wins and is committed over the Git version). Resolve conflicts from the GitOps section of the cluster settings, one resource at a time or all at once, or with the `list_gitops_conflicts`, `get_gitops_conflict_diff` and `resolve_gitops_conflict` [MCP tools](/platform/mcp-tools). Sync resumes on its own once the last conflict is decided.
+Removing a Stack is a change to that Stack. When the other side changed only resources outside it, Ankra applies the removal, merges the rest, and the Stack stays removed.
+
+A conflict pins the cluster's sync. Nothing further is applied from Git and nothing further is pushed to it until every conflicting resource has a decision. For each one you choose **Git** (the committed version wins and the platform change is dropped) or **Cluster** (the platform version wins and is committed over the Git version). In the portal, conflicts are listed under **Merge conflicts** on the cluster's **Settings → GitOps** page, with when each was found and the version kept. Each row's menu offers **Compare the two versions…**, **Keep the Git version…** and **Keep the cluster version…**, and **Resolve all…** decides every open conflict at once; a Secret's contents are not shown in the comparison. You can also resolve them with the `list_gitops_conflicts`, `get_gitops_conflict_diff` and `resolve_gitops_conflict` [MCP tools](/platform/mcp-tools). Sync resumes on its own once the last conflict is decided.
+
+From a terminal, list the open conflicts and record which side each one keeps:
+
+<CliVersion since="0.24.0" command="cluster gitops conflicts" />
+
+```bash
+ankra cluster gitops conflicts list prod
+ankra cluster gitops conflicts resolve stack:web/addon:nginx --keep git --cluster prod
+ankra cluster gitops conflicts resolve --all --keep cluster --cluster prod
+```
+
+`list` prints each conflict's resource key, and `resolve` takes that key, or `--all` for every open conflict. `--keep` is required, because either side discards the other: `git` is the same choice as **Git** above and `cluster` the same as **Cluster**. `resolve` shows what it is about to decide and asks first; `--yes` skips the question, and you need it where there is no terminal to ask on, such as CI.
+
+A script with an API token can call the same routes: `GET /api/v1/org/clusters/{cluster_id}/gitops/conflicts` lists the conflicts, and a `POST` to `/api/v1/org/clusters/{cluster_id}/gitops/conflicts/resolve` or to `.../gitops/conflicts/resolve-resource` decides all of them or one. Any member of the organisation can list conflicts; resolving one needs `clusters.write` on the cluster.
 
 There is no setting that makes one side win automatically. If Git should be the authority for a cluster, make changes to that cluster only through Git: with no platform-side edits there is nothing to conflict with. If a platform write finds a commit in Git that Ankra has not imported yet, the change is saved in the platform but its push to Git is held back, and the next sync merges the two sides or raises a conflict as above.
 
@@ -333,21 +381,30 @@ You do not need a repository at all. With the [native engine](/concepts/deployme
 
 ---
 
-## Monitoring Sync Status
+## Watching Sync in the Portal
 
-Track the status of your GitOps syncs in the cluster settings.
+Everything about a cluster's repository is on **Clusters → &lt;your cluster&gt; → Settings → GitOps** (`/next/clusters/<cluster-id>/settings/gitops`). The page has a section for each part of the sync:
 
-### Sync Status Banner
+- **Repository**: the repository, branch and credential the cluster syncs with. Without one, the section reads **No repository connected** and offers **Connect a repository**; with one, **Change repository** points the cluster somewhere else.
+- **Sync**: whether the cluster matches its repository. Ankra syncs by itself when the branch changes, and **Sync now** checks the repository right away. The section shows the **Status**, when the cluster **Last synced**, the **Last commit applied**, and, while one is pending, the **Commit waiting to be applied** and the **Tries so far**.
+- **Merge conflicts**: resources changed both in Git and in Ankra since the last sync, described in [When Git and the Platform Both Change](#when-git-and-the-platform-both-change).
+- **Sync history**: every sync, newest first, with what started it, the commit and the result.
+- **Cluster definition**: what Ankra writes to the repository for this cluster, its Stacks and the manifests, add-ons and applications in each, with **Open the files in the repository** for the files themselves.
 
-Navigate to your cluster → **Settings** → **GitOps** to see the current sync status:
+When syncs keep failing, a **Needs you** section at the top names the reason and what to do about it, for example that the connection to the repository has expired, or that the key to decrypt the repository's secrets is missing.
 
-| Status | Description |
-|--------|-------------|
-| **Synced** | All configurations are up-to-date with the repository |
-| **Diverged: Git Edits Kept** | The last sync succeeded, but Ankra kept one or more files you edited in Git instead of writing its own, different version over them. Nothing is paused. See [Diverged files](#diverged-files) |
-| **Syncing** | A sync is currently in progress |
-| **Error** | The last sync failed. Check error details below |
-| **Not Configured** | GitOps is not yet connected to a repository |
+### Sync status
+
+| Status | What it means |
+|--------|---------------|
+| **In sync** | The last sync succeeded. The cluster matches its repository. |
+| **Syncing now** | A sync is running. Its progress is shown beside the status, and **Sync now** waits until it ends. |
+| **Waiting to sync** | A sync has been asked for and has not started. |
+| **Last sync failed** | The last sync did not complete. The section shows **The last sync failed** with the reason, and **Sync history** has the step that failed. |
+| **Not synced yet** | A repository is connected and no sync has run. |
+| **Diverged** | The last sync succeeded, but Ankra kept one or more files you edited in Git instead of writing its own, different version over them. Nothing is paused. See [Diverged files](#diverged-files). |
+
+A cluster that is stopped, offline or archived, or whose repository connection is down, reads `paused` in `ankra cluster gitops status` and the API: no sync runs and nothing is retried until that changes. `sync_pause` gives the reason, and when the latest sync had failed, `last_failure` keeps that failure and its time as history, not as a current failure.
 
 ### Applied Commit and Git Head
 
@@ -358,60 +415,13 @@ Navigate to your cluster → **Settings** → **GitOps** to see the current sync
 
 The applied commit moves on a sync or a push, and also without one: when Git's head moves but leaves the cluster's directory unchanged - a commit for another cluster in the same repository, for example - Ankra moves the applied commit to that head without running or recording a sync, so the last sync time can read days old on a current cluster. The same commit on both pointers means the cluster was in step with Git at that read; a different head is a commit Ankra has not applied yet.
 
-### Sync Progress
+### Sync now
 
-During a sync, you'll see the progress through these phases:
+Ankra picks up a push through the repository's webhook, and checks the repository on its own as well. **Sync now** checks it straight away: use it when a webhook delivery failed, or when you want a fix you just pushed applied without waiting. It needs permission to change the cluster's GitOps settings; a role without it sees the status but no button.
 
-1. **Fetching** - Pulling latest changes from Git
-2. **Validating** - Checking YAML syntax and configuration
-3. **Applying** - Deploying changes to the cluster
-4. **Completed** - Sync finished successfully
+### Sync history
 
-### Manual Sync
-
-Click **Sync Now** to trigger an immediate sync from your Git repository. Use this when:
-
-- You want to apply changes without waiting for automatic detection
-- Webhook delivery failed
-- You need to force a refresh
-
----
-
-## Sync History
-
-View a complete history of all GitOps syncs for your cluster.
-
-### Accessing Sync History
-
-1. Go to your cluster → **Settings** → **GitOps**
-2. Scroll down to the **Sync History** table
-
-### History Table Features
-
-The sync history table shows:
-
-| Column | Description |
-|--------|-------------|
-| **Status** | Success, Failed, or Running badge |
-| **Source** | How the sync was triggered (webhook or manual) |
-| **Commit** | The Git commit SHA with a link to view in GitHub |
-| **Started** | When the sync began (relative timestamp) |
-| **Triggered By** | Who or what initiated the sync |
-
-**Table Features:**
-- **Pagination**: Navigate through history (10 entries per page)
-- **Sorting**: Click column headers to sort by any field
-- **Commit Links**: Click the SHA to view the commit in GitHub
-
-### Sync Metadata
-
-Each sync entry includes detailed metadata:
-
-- **Last Commit SHA**: The exact commit that was synced
-- **Sync Source**: `webhook` (automatic) or `manual`
-- **Timestamp**: When the sync occurred
-- **Retry Count**: Number of retry attempts (if any)
-- **IAC Files Link**: Direct link to view the configuration files in your repository
+Each row in **Sync history** says what started the sync (**A push to the repository**, **Someone asked for a sync**, **Ankra's regular check**, or **A change made in Ankra**), the commit, and the result. Opening a row shows the steps of that sync with the result and duration of each, and names the step that failed.
 
 ---
 
@@ -463,14 +473,11 @@ A sync that would remove a large share of the cluster at once is held: nothing i
 
 A commit that removes only one stack, or only one member, always applies. Anything you are already removing through Ankra does not count.
 
-If the removal is intended, remove those stacks or members through Ankra: in the portal, or with `ankra cluster stacks delete` and `ankra cluster manifests delete`. The next sync then applies the rest of the same commit, without a new push; click **Sync Now** to run it straight away. If the removal is a mistake, such as a YAML slip or a merge conflict resolved the wrong way, restore them in the cluster file and push.
+If the removal is intended, remove those stacks or members through Ankra: in the portal, or with `ankra cluster stacks delete` and `ankra cluster manifests delete`. The next sync then applies the rest of the same commit, without a new push; **Sync now** runs it straight away. If the removal is a mistake, such as a YAML slip or a merge conflict resolved the wrong way, restore them in the cluster file and push.
 
 ### Retrying Failed Syncs
 
-1. Fix the issues in your Git repository
-2. Commit and push the changes
-3. Click **Sync Now** or wait for automatic detection
-4. Monitor the new sync in the history table
+A failed sync is retried by fixing the cause in the repository and pushing the fix. The push starts a new sync; **Sync now** starts one without waiting, and the new attempt appears at the top of **Sync history**.
 
 A [held large removal](#large-removals-are-held) you meant to make needs no change in Git: remove those stacks or members through Ankra, and the next sync applies the same commit.
 
@@ -494,10 +501,10 @@ If Ankra isn't syncing as expected:
 | A field you added to a data source block fails the sync | Only the fields in the [ImportCluster schema](/reference/importcluster#observability-sources-in-git) are accepted; the error names the offending key. Credential fields (`username`, `password`, `token`, `auth_scheme`) are always refused - reference a credential by `credential_name` |
 | A value you set in Git is reverted by a platform write | Check that `.ankra-owned.json` exists in the cluster directory - without it the overwrite boundary is off ([What Ankra Writes Back to Git](#what-ankra-writes-back-to-git)). Restore it from history, and report the reverting commit: its author, `ankra-platform[bot]` or `Ankra Reconciler`, tells support which write path produced it |
 | A change made in the portal never reaches Git | The file is hand-maintained - its bytes in Git are not what Ankra last wrote, so Ankra preserves it and the cluster reads **Diverged**. Make the change in Git, or [decide the file](#diverged-files) |
-| A cluster reads **Diverged** and nobody changed anything in Ankra | Something changed Ankra's side of a file you edited in Git. `ankra cluster gitops status` lists the preserved files, each with when it was detected and whether it has a decision. For both versions, [list them through the API](#diverged-files): `render_content` is Ankra's version, `structural_diff` names the keys that differ even when the content is withheld, and a `Sync cluster state from Ankra` or `ankra-platform[bot]` commit near `detected_at`, when that change wrote other files too, shows what else it changed. Decide the file through the API, and report it to support if the same file comes back after a `git` import |
+| A cluster reads **Diverged** and nobody changed anything in Ankra | Something changed Ankra's side of a file you edited in Git. `ankra cluster gitops status` lists the preserved files, each with when it was detected and whether it has a decision. `ankra cluster gitops preserved show <path>` (CLI v0.59.0 or later) prints where Git's and Ankra's versions differ, key by key, even when the content is withheld, and a `Sync cluster state from Ankra` or `ankra-platform[bot]` commit near the time it was detected, when that change wrote other files too, shows what else it changed. Decide the file with `ankra cluster gitops preserved resolve <path>` and `--keep git` or `--keep ankra` (the API does the same, see [Diverged files](#diverged-files)), and report it to support if the same file comes back after a `git` import |
 
 <Tip>
-Use the Ankra WebUI to see sync status and any errors. The Operations page shows deployment history and helps identify issues.
+The cluster's **Settings → GitOps** page shows the sync status and the reason for a failure. **Operations**, under the cluster's **Technical details**, shows what each deployment did.
 </Tip>
 
 ---

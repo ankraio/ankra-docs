@@ -76,8 +76,8 @@ flowchart LR
         PRSave --> BranchCache
     end
 
-    MainCache -->|restore fallback| PRRun[Pull request run<br/>starts warm from main]
-    BranchCache -->|restore first| PRRun
+    MainCache -->|restore first| PRRun[Pull request run<br/>starts warm from main]
+    BranchCache -->|restore second| PRRun
     BranchCache -.-x|never| MainRun[Run on main]
     MainCache --> MainRun
 
@@ -85,10 +85,10 @@ flowchart LR
 ```
 
 - **A run on the default branch** restores only what default-branch runs saved.
-- **Any other run** (a feature branch, a pull request, a manual run of another ref) looks in its own scope first and then falls back to the default branch's. A new pull request starts warm from `main`.
+- **Any other run** (a feature branch, a pull request, a merge train car, a manual run of another ref) looks in the default branch's scope first and then in its own, for the exact key and for each `restore_keys` prefix. A key `main` holds is restored from `main`'s entry, so a new pull request starts warm from `main`. A key only the branch scope holds, such as the key of a pull request that changed its lock file, is still restored from the branch's entry. The branch scope is one pool every branch shares, so reading `main` first stops an old branch entry from shadowing `main`'s fresh one under the same key.
 - **Nothing a branch saves ever reaches a default-branch run.** A less-trusted ref cannot plant a poisoned dependency in what your release build restores.
 - **A restricted fork run and a tag run get no shared cache at all.** Every declared path starts empty, and the step records `caches are not shared with fork runs` or `caches are not shared with tag runs`.
-- **Scopes are per repository and cluster.** One repository never restores another's cache.
+- **Scopes are per repository.** One repository never restores another's cache. A cache archive is not tied to a cluster, so a run restores it on whichever cluster it runs. On an older agent, a cache volume is per cluster as well.
 
 `cache` is a [protected section](/pipelines/how-it-works#logic-is-open-authority-is-closed). A pull request can rewrite its scripts, but it cannot change which earlier output is restored into the workspace until the change reaches the default branch and an administrator approves it.
 
@@ -216,7 +216,7 @@ Each key's `restore_keys` is its own prefix (`pnpm-`, `go-`, and so on). In a mo
 
 Every step records one result for all its caches, and one entry per cache. `ankra pipeline get` shows the result in the **CACHE** column, and the portal's run timeline shows it as a chip on the step.
 
-<CliVersion since="0.15.0" />
+<CliVersion since="0.74.0" />
 
 ```bash
 ankra pipeline get <run-id>                    # CACHE column per step
@@ -234,6 +234,78 @@ ankra pipeline get <run-id> --step test        # one row per cache: outcome, byt
 
 A failed restore never fails the step. The step starts cold and logs a line starting `[ankra] cache` that says why: the key could not be computed (`key_unresolvable`), the archive did not download or unpack, or the restore pod was not scheduled or timed out.
 
+## See what is cached
+
+These two views list the cache **volumes** a repository keeps between runs, the kind an [older agent](#limits-and-retention) uses. Cache archives in the vault are not listed in them; to see what one run restored and saved, use `ankra pipeline get <run-id> --step <step>` above.
+
+<Tabs>
+  <Tab title="Portal">
+    Open **Applications → &lt;your application&gt; → Pipelines → Cache**. It lists the cache volumes the repository's pipeline stages keep from one run to the next, and says [what they save](#what-a-cache-saves).
+  </Tab>
+  <Tab title="CLI">
+    ```bash
+    ankra pipeline caches --application my-app
+    ankra pipeline caches --repository <repository-id> -o json
+    ```
+
+    Each row is a cache volume a stage declared: its key, where it is mounted, its size, the cluster the volume lives on, and when it lapses under the organisation's cache retention, most recently used first. Default-branch and other-branch caches are listed apart, because they never share a volume. It needs `pipelines.read`.
+  </Tab>
+</Tabs>
+
+## What a cache saves
+
+The **Cache** tab opens with the time the caches saved together over the last 30 days. For runs on the default branch it also says what a run takes with every cache cold, beside a typical run.
+
+Each row has a **Saves** figure. It is measured for a stage, not for one cache: how much quicker the stage usually runs with its caches warm than its own runs with them cold. So a stage that keeps two caches has one figure for both, and each of their rows shows it with the other cache's path under it. A stage whose list of caches changed inside the 30 days has a figure for each list, and each line says which list it is for: the other cache's path, or **on its own**. A cache that two stages mount has one line for each stage.
+
+| **Saves** | Meaning |
+| --- | --- |
+| `2m 7s a run` | Measured from the stage's own warm and cold runs |
+| **Not known yet** | The stage ran warm, and it has no cold run to compare with yet |
+| **Not measured** | No measured stage mounts this path |
+| **Not known** | A stage's cache paths were not recorded, so its figure may belong to this cache |
+| **Not read** | The figures could not be read just now, or your access does not reach them. The list itself is whole |
+
+A warm run whose saving is not known is left out of the 30-day total, and the tab says how many were left out. Nothing unknown is counted as zero.
+
+A stage that is measured, with its caches on no listed volume, has a row of its own with **No volume listed** where the size would be. A cache stored as an archive shows up that way. Those rows are left out when the list has more than one page, because a cache missing from one page may be on another.
+
+Under the list, the tab names the newest run on the default branch that ran with every cache cold, how long it took, and why:
+
+| The tab says | When |
+| --- | --- |
+| after the build cluster changed | A cache volume lives on one cluster, and the last default-branch run that had it ran on another |
+| after their keys changed | The last default-branch run that had the cache used another key |
+| after they went unused for more than 14 days | An earlier default-branch run had the cache, and no run used it within the retention |
+| because no run had saved them before | No run of any branch had the cache |
+| because no run on the default branch had saved them before | Only runs outside the default branch had it, and the default branch never reads [their copy](#trust-scopes-a-branch-can-never-poison-main) |
+| because restoring them failed | The restore broke and the step started cold |
+| after they were cleared | Someone [cleared the cache](#clear-a-cache) after the last default-branch run that had it |
+| The records do not show why | Ankra does not guess. Old runs are removed, and a reason can go with them |
+
+When the caches of one run were cold for different reasons, each cache is listed with its own.
+
+### Name a cache
+
+The tab shows a cache by its name in words when it has one, with its key on the line under it. Ankra knows the usual paths, such as **pnpm store**, **Go modules** and **Playwright browsers**. Give any other cache a `name` in the pipeline file:
+
+```yaml
+cache:
+  - key: "fixtures-${{ hashFiles('test/fixtures.lock') }}"
+    paths: [".cache/fixtures"]
+    name: "Test fixtures"
+```
+
+A `name` is a label of up to 60 characters on one line, and it wins over the name Ankra knows for the path. No run reads it. It is the one part of a `cache` entry that is not protected, so adding or changing it needs no approval. A cache with no name is shown by its key.
+
+### Clear a cache
+
+A cache that went bad, or filled up with things no run needs, can start fresh. Press **Clear** on its row and confirm. Clear takes out one trust scope's copy at that path, every row of it on every cluster: the default branch's, or the one other branches share. The other copy is kept.
+
+From then on no run restores it, and the next run fills it again and takes longer. The old volume is deleted about a day later, so a step still using it is not cut off. Until then the old volume and the new one both take storage. The row then says what was cleared, or that nothing was left to clear.
+
+Clear needs `pipelines.operate`, the permission that re-runs and cancels a run. Without it the tab shows no **Clear**.
+
 ## Limits and retention
 
 | Limit | Value |
@@ -243,7 +315,7 @@ A failed restore never fails the step. The step starts cold and logs a line star
 | Retention | An entry nothing restored for `ci_cache_retention_days` (default 14, 1 to 365) is removed |
 | Largest declared cache | `max_cache_size` on the organisation's pipeline policy, when an administrator sets one |
 
-**On an older agent.** Caches are stored as archives in the vault on clusters whose agent supports it. On an older agent, `fallback: volume` (the default) gives each path one 5Gi volume shared by runs of the same trust scope on that cluster, and `fallback: none` gives the step an empty directory. Prefer `none` for a cache that is only an optimisation: a shared volume attaches to one node at a time, so two overlapping runs could wait on each other. Upgrade the agent (`ankra cluster agent upgrade`) to get archives.
+**On an older agent.** Caches are stored as archives in the vault on clusters whose agent supports it. On an older agent, `fallback: volume` (the default) gives each path one 5Gi volume shared by runs of the same trust scope on that cluster. The two scopes never read each other's volume there, so a pull request does not start warm from `main`. `fallback: none` gives the step an empty directory. Prefer `none` for a cache that is only an optimisation: a shared volume attaches to one node at a time, so two overlapping runs could wait on each other. Upgrade the agent (`ankra cluster agent upgrade`) to get archives.
 
 ## Image builds cache their layers for you
 

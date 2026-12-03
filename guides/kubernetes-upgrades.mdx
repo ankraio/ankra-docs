@@ -15,47 +15,45 @@ Clusters whose control plane your cloud runs (EKS, GKE, AKS, DOKS, UKS, OVHcloud
 
 ## What an upgrade does
 
-You start an upgrade from **Settings** → **General** → **Kubernetes Version** in the dashboard, with `ankra cluster upgrade <cluster> <version>` on the CLI, or with the MCP `upgrade_cluster` tool. All three start the same operation.
+You start an upgrade from **Settings → Upgrades and maintenance → Kubernetes version** in the portal, with `ankra cluster upgrade <cluster> <version>` on the CLI, or with the MCP `upgrade_cluster` tool. All three start the same operation.
 
 - **Only catalogue versions.** The target must be one Ankra lists: `ankra cluster k3s-versions` or `ankra cluster kubeadm-versions`.
 - **One minor version per upgrade, never down.** 1.35 to 1.36 is one upgrade. To reach 1.37, run a second upgrade (a second hop) once the first has finished on every node. Downgrades are refused.
-- **One node at a time.** Control planes go first, then workers. Each node is cordoned and drained, honouring PodDisruptionBudgets with a 300-second drain timeout. Its Kubernetes binary is then replaced in place and the node restarted. The virtual machine is not rebuilt, so its disks and attached volumes stay. The node must report `Ready` at the new version, and a control plane must also be etcd-healthy, before the next node starts.
+- **One node at a time.** Control planes go first, then workers. Before the first control plane of a hop is changed, Ankra stores a [verified copy of the cluster state](#a-verified-copy-before-each-control-plane-hop) off the cluster; the hop's other control planes reuse it for an hour. Each node is cordoned and drained, honouring PodDisruptionBudgets with a 300-second drain timeout. Its Kubernetes binary is then replaced in place and the node restarted. The virtual machine is not rebuilt, so its disks and attached volumes stay. Before the next node starts, the node must report `Ready` at the new version, a control plane must also be etcd-healthy, and the workloads that had pods on the node must be as ready as they were before the drain.
+- **Pods only that node can run stay on it.** Before the first eviction, the drain leaves on the node every pod whose nodeSelector, required node affinity or tolerations keep it off every other node: for example, on a cluster with one control plane, a cloud or storage controller that runs only on control planes, or a pod pinned to the node by its hostname. Such a pod is not evicted, so its PodDisruptionBudget is never asked; it stays on the node with no replacement elsewhere, so whatever the node's restart interrupts stays interrupted until it comes back. A pod held to its node only by a volume is still evicted, and if Ankra cannot read the node's pods, every pod is evicted as before. The upgrade step records an event naming the pods it left in place.
+- **On k3s, the new release is checked before the drain.** Before the node is cordoned, Ankra downloads the target k3s release onto it and checks it against the sha256 the release publishes. If the download fails or the checksum does not match, the hop stops with the node still in service, and the error says nothing was changed. After the drain the binary is replaced from that checked copy, so nothing is downloaded while the node is drained. Each node keeps two backups of its earlier k3s binary.
 - **Nodes already there are skipped.** A node at or above the target version is left alone; nothing is ever downgraded.
-- **Workloads keep serving.** Pods move with each drain as they would for any reschedule. On a single control plane the Kubernetes API is unavailable for a few seconds while that node restarts; only changes and reads through the API wait.
+- **What keeps serving.** Pods move with each drain as they would for any reschedule, so a workload with ready replicas on other nodes keeps serving. A workload whose only replica is on the node being drained is unavailable until its pod is ready on another node. On k3s that includes cluster DNS: k3s runs CoreDNS as one replica, so name lookups inside the cluster fail each time that replica is drained or replaced. On a single control plane the Kubernetes API is unavailable for a few seconds while that node restarts; only changes and reads through the API wait.
 - **k3s may restart once early.** A k3s upgrade can restart k3s on a node once early in the run, before the drain, which is a second short API gap.
 
 ### What to expect
 
-Measured on a k3s cluster on Hetzner with one control plane and three workers:
+How long an upgrade takes depends on the number of nodes and on how long your pods take to stop and to start again elsewhere, so this page gives no typical figure. For each node, Ankra waits for:
 
-| Phase | Typical duration |
-|---|---|
-| Each control-plane hop | About 2 minutes |
-| Kubernetes API gap per control-plane hop | A few seconds (6 to 11 seconds measured), plus sometimes one early restart of about 8 seconds |
-| Each worker | About 2 to 3.5 minutes, mostly the drain |
-| A drain blocked by a PodDisruptionBudget | About 10 minutes of retrying before the upgrade parks at that node |
+- on a control plane, the [verified copy](#a-verified-copy-before-each-control-plane-hop) of the cluster state, unless one was stored for the same hop within the last hour;
+- on k3s, the download and check of the new release, before the node is cordoned;
+- each CloudNativePG primary on the node to be handed over to a replica, up to 10 minutes;
+- the drain, up to 300 seconds. A pod that is slow to stop, or a PodDisruptionBudget that does not allow an eviction, can use all of it;
+- the restart, until the node reports `Ready` at the new version and, on a control plane, etcd is healthy;
+- the workloads that had pods on the node, until they are as ready as they were before the drain; after 8 minutes the step fails, naming the workloads that did not come back, and the rolling upgrade pauses there until Ankra retries the step after its backoff; the retry does not wait on them again.
 
-Total time grows with the node count and with how long your pods take to stop and start.
+A drain that a PodDisruptionBudget blocks parks the upgrade at that node; see [When a hop stops](#when-a-hop-stops).
 
 ---
 
 ## Backups and restore points
 
-An upgrade has three kinds of restore point for the cluster's state, and none of them covers application data.
+An upgrade has up to three kinds of restore point for the cluster's state, and none of them covers application data.
 
 ### Scheduled Cluster State Snapshots
 
-Ankra captures an encrypted etcd snapshot of every running cluster it provisions - every Secret, ConfigMap, custom resource and PersistentVolume binding - as a **Cluster State Snapshot**: once right after the cluster is created, then every 6 hours. It is stored off the cluster in your [backup vault](/concepts/backup-vaults), or in an Ankra-managed default vault when you have registered none. Each capture appears in `ankra cluster operations list` as **Scheduled etcd Snapshot**. This is the same snapshot a [stop and start](/platform/cluster-power-schedules#what-a-stop-does) uses. Scheduled captures pause while an operation such as an upgrade is running.
+Ankra captures an encrypted etcd snapshot of every running cluster it provisions - every Secret, ConfigMap, custom resource and PersistentVolume binding - as a **Cluster State Snapshot**: once right after the cluster is created, then every 6 hours. It is stored off the cluster in your [backup vault](/concepts/backup-vaults), or in an Ankra-managed default vault when you have registered none. Each capture appears in `ankra cluster operations list` as **Scheduled etcd Snapshot**. This is the same snapshot a [stop and start](/platform/cluster-power-schedules#what-a-stop-does) uses. Scheduled captures pause while an operation such as an upgrade is running. A kubeadm cluster whose etcd runs on dedicated etcd nodes is not covered: the capture reads etcd on the control planes.
 
-Ankra keeps the 4 newest snapshots plus the newest of each UTC day for 7 days.
+Ankra keeps the 4 newest snapshots plus the newest of each UTC day for 7 days, or for the window you set below. The newest snapshot from before the cluster's last start or recovery is kept whatever the window.
 
 #### Set the retention window
 
-<Note>
-**Not released yet.** A per-cluster retention window is part of the next platform release and CLI, and is announced in the [changelog](/changelog) when it reaches your organisation. Until then every cluster keeps the default above.
-</Note>
-
-You can set the window per cluster, between 1 and 90 days. The newest snapshot from before the cluster's last start or recovery is kept whatever the window.
+You can set the window per cluster, between 1 and 90 days.
 
 <CliVersion since="0.49.0" command="cluster state-snapshots retention" />
 
@@ -68,15 +66,17 @@ A longer window keeps snapshots from then on; it cannot bring back ones already 
 
 ### A verified copy before each control-plane hop
 
-<Note>
-**Not released yet.** The verified copy before each control-plane hop is part of the next platform release and is announced in the [changelog](/changelog) when it reaches your organisation. Until then, the scheduled snapshots above and the local snapshot below are the restore points.
-</Note>
+Before it upgrades the first control plane of a hop, Ankra writes an off-cluster copy of the cluster state to the vault and reads it back to check it: the stored object must match the size and SHA-256 the node reported and decrypt to an etcd database. This happens on every provider this page covers, on k3s and on kubeadm clusters that run etcd on their control planes. The other control planes of the hop, and a retry, reuse that verified copy for an hour.
 
-Before it touches each control plane, Ankra writes an off-cluster copy of the cluster state to the vault and reads it back to check it. If the copy or the check fails, the hop stops before anything on the cluster has changed. Fix the cause - usually the backup vault - and resume the upgrade. A retry of the same hop within an hour reuses the copy it already verified. The step result shows the copy's id and checksum: `ankra cluster operations steps <operation-id> --results`.
+If the copy or the check fails, the step stops before anything on the node is changed, with "pre-upgrade off-node capture failed: ...; nothing was changed", and Ankra retries it on its own with backoff. Fix the cause, usually the backup vault; to retry at once, run `ankra cluster operations retry <operation-id>`. When no vault is ready to hold the copy, the [preflight](#run-the-upgrade-preflight) blocks the upgrade before it starts.
 
-### A local snapshot on each control plane
+The step result shows the copy's id and checksum (`state_snapshot_id`, `sha256`): `ankra cluster operations steps <operation-id> --results`. In the portal, the node's upgrade step lists the copy under **What the step recorded** with its id, its size and the Kubernetes version it holds; the checksum is in the CLI result.
 
-Each control plane also saves an etcd snapshot on its own disk before it is upgraded, named `ankra-pre-upgrade-<timestamp>`. The newest three are kept.
+A kubeadm cluster whose etcd runs on dedicated etcd nodes takes no copy before the hop, and the preflight says cluster-state snapshots do not cover it. Its restore points are the snapshots each etcd node saves on its own disk, below.
+
+### A local snapshot on the node's disk
+
+On k3s, each control plane saves an etcd snapshot on its own disk before it is upgraded, named `ankra-pre-upgrade-<timestamp>`. On kubeadm, only the cluster's first control plane saves one, before it is upgraded; with a dedicated etcd cluster, each etcd node saves its own before it is upgraded instead. The newest three are kept on each node.
 
 ### Application data is yours to protect
 
@@ -96,18 +96,52 @@ ankra cluster backups status --cluster my-cluster
 
 - **Choose the target.** List versions with `ankra cluster k3s-versions` or `ankra cluster kubeadm-versions` and pick the next minor version, or a newer patch of the current one.
 - **Check every node's version.** `ankra cluster get nodes` shows each node's version. Nodes already at the target are skipped.
-- **Confirm the restore points.** Every stateful Stack is protected with a recent restore point (`ankra cluster backups status`), and the cluster has a recent **Scheduled etcd Snapshot** in `ankra cluster operations list`.
-- **Check PodDisruptionBudgets.** A budget that allows zero disruptions - for example on a single-replica database - parks the upgrade at that node. Relax it for the window, scale the workload up, or move it to a node the hop skips.
-- **Make databases stop in time.** A pod being evicted must shut down within the 300-second drain timeout. CloudNativePG's default stop delay is longer: lower it for the window, or move the primary off the node first.
+- **Confirm the restore points.** Every stateful Stack is protected with a recent restore point (`ankra cluster backups status`), and the cluster has a recent **Scheduled etcd Snapshot** in `ankra cluster operations list`. A vault must be ready for the [verified copy](#a-verified-copy-before-each-control-plane-hop) before each control-plane hop; without one, the preflight blocks the upgrade.
+- **Check PodDisruptionBudgets.** A budget that allows zero disruptions - for example on a single-replica database - parks the upgrade at that node. Relax it for the window, scale the workload up, or move it to a node the hop skips. A budget whose pods no other node can run does not park it: the drain leaves those pods on their node, and the preflight says so as a warning. The budget CloudNativePG puts on a database's primary is handled for you, see [CloudNativePG databases](#cloudnativepg-databases).
+- **Move off APIs the target removes.** The preflight blocks the hop when a Helm release, an applied object or a Stack manifest on the cluster uses an API version that a Kubernetes release on the way no longer serves, and names each use with the version to move it to. `--force` does not go past this block.
+- **Make databases stop in time.** A pod being evicted must shut down within the 300-second drain timeout. CloudNativePG's default stop delay is longer: lower it for the window. You do not need to move CloudNativePG primaries off the node yourself; the upgrade switches them over to a replica before the drain.
 - **Freeze other changes.** No scaling, node-group changes or other cluster operations during the window.
 - **Leave control planes memory headroom.** Each hop restarts the Kubernetes server. A control plane running close to its memory limit may not come back cleanly; resize it first if it is tight.
 - **Pick a window.** Plan for the timings in [What to expect](#what-to-expect).
+
+### CloudNativePG databases
+
+CloudNativePG guards each database's primary with a PodDisruptionBudget that allows no disruption, so a plain drain of the primary's node would park the upgrade. A Kubernetes version upgrade hands the primary over first. After it cordons a node and before it evicts anything, Ankra switches every CloudNativePG primary on that node over to a replica on another node, the same planned switchover as CloudNativePG's own `promote` command. It waits up to 10 minutes until CloudNativePG reports the replica as the new primary, that pod is ready as primary and the old one has stepped down, then drains the node, evicting the old primary as a replica like any other pod.
+
+The replica Ankra hands over to must be ready, reported healthy by the database, not fenced, and on another node that is schedulable. Ankra refuses before it changes anything when, for any primary on the node:
+
+- the database is not in the phase `Cluster in healthy state`, or is already switching over;
+- it has no such replica; or
+- it runs a single instance and its owner has not accepted a restart (below).
+
+The node is then not drained and nothing is upgraded on it: Ankra puts it back in service and the upgrade parks at that node with "Node &lt;node&gt; was not drained, so nothing was upgraded on it: &lt;reasons&gt;. The node is back in service.", naming each database and why. A switchover CloudNativePG does not finish within 10 minutes also puts the node back undrained; that failure is retried like any other.
+
+**A single-instance database** has no replica to take over. Its owner can accept a planned restart instead, on the CloudNativePG `Cluster` itself, by setting the annotation `upgrade.ankra.io/accept-single-instance-restart-until` to an RFC 3339 instant:
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: my-database
+  annotations:
+    upgrade.ankra.io/accept-single-instance-restart-until: "2026-12-01T06:00:00Z"
+spec:
+  instances: 1
+```
+
+Until that instant, the drain shuts the instance down through CloudNativePG instead of evicting it, CloudNativePG starts it again on a node it can be scheduled on, and Ankra waits up to 10 minutes for it to be ready there before it goes on. **The database is down for that restart.** If the instance is not ready elsewhere within 10 minutes, the upgrade stops at that node and puts the node back in service so the instance can start there again; check the instance's volume and scheduling before you retry. An annotation that is missing, is not an RFC 3339 instant or has passed counts as no. The other way past is a replica (`spec.instances: 2`). Ankra never deletes or edits a budget, and a single-instance database whose budgets are switched off (`spec.enablePDB: false`) is drained as before.
+
+The [preflight](#run-the-upgrade-preflight) reads the same rules: a primary budget the upgrade will hand over, or a single instance whose owner accepted a restart, is a warning that says what the drain will do, not a block. A database that is not healthy, and a single instance with no current acceptance, still block; for a single instance the finding names the annotation. A forced upgrade (`--force`) still tries each switchover, then drains whether or not it worked.
+
+This covers Kubernetes version upgrades only. [OS patch runs](/guides/os-patching) and other drains, such as removing a node, do not switch primaries over.
 
 ### Run the upgrade preflight
 
 <CliVersion since="0.49.0" command="cluster upgrade preflight" />
 
-`ankra cluster upgrade preflight my-cluster <version>` checks the hop without changing anything: the hop plan per node, running operations, PodDisruptionBudgets that would park the drain, CloudNativePG settings, control-plane memory, restore points, control-plane reachability and, on k3s, the address pins. Each check answers pass, warn, block or skipped. A block exits with code 8. `ankra cluster upgrade` runs the same preflight first and stops on a block; `--force` goes past only a PodDisruptionBudget block. If the preflight cannot run, the upgrade stops and changes nothing. The preflight is part of the next platform release and CLI, and is announced in the [changelog](/changelog) when it reaches your organisation.
+`ankra cluster upgrade preflight my-cluster <version>` checks the hop without changing anything: the hop plan per node, running operations, PodDisruptionBudgets that would park the drain, CloudNativePG settings, control-plane memory, restore points, control-plane reachability, on k3s the address pins, on kubeadm the etcd upgrade path (which etcd members Ankra moves first on a hop to 1.37, see [Which etcd a cluster runs](/guides/operate-ankra-managed-clusters#which-etcd-a-cluster-runs)), and the Kubernetes APIs the hop removes. Each check answers pass, warn, block or skipped; a skipped check, or a warning that says something was not checked, did not pass. A block exits with code 8. The MCP `upgrade_preflight` tool returns the same report. Ankra runs the same preflight first on every upgrade you start, however you start it, and a block stops the upgrade before anything changes; `--force` goes past only a PodDisruptionBudget block; sent again with the version of an upgrade that is already running, it switches that upgrade to forced drains. If the preflight cannot run, the upgrade stops and changes nothing. The hop plan also blocks while Ankra has not yet read the Kubernetes version a control plane runs, which is normal for a few minutes after the cluster is created or a control plane is added: the refusal names the control plane and clears on the next read pass. If it does not clear, check that the node is reachable over SSH through the cluster's bastion.
+
+The removed-API check covers every Kubernetes release from the oldest version a control plane runs to the target. When one of those releases removes an API, it reads the latest revision of each Helm release, the objects of each kind removed, and the manifests of the cluster's Stacks; a use of an API the target no longer serves blocks the hop and names the version to use instead. Clients that requested such an API in the last 24 hours, read from the cluster's metrics source, are a warning, and without a metrics source that part is not checked.
 
 ---
 
@@ -119,14 +153,14 @@ ankra cluster backups status --cluster my-cluster
     ankra cluster upgrade my-cluster v1.36.4            # kubeadm: a plain upstream tag
     ankra cluster upgrade my-cluster v1.36.4+k3s1       # k3s
     ```
-    In the dashboard, open **Settings** → **General**, pick the target under **Kubernetes Version** and confirm.
+    In the portal, open **Clusters → &lt;your cluster&gt; → Settings → Upgrades and maintenance**. Under **Kubernetes version**, choose **Version to upgrade to** and click **Review upgrade**. The dialog runs the preflight each time it opens and lists, under **Before you upgrade**, every check with its outcome - **Blocks the upgrade**, **Warning**, **Not checked** or **Passed** - and what the upgrade does to each node. While a check blocks, **Upgrade to &lt;version&gt;** is disabled and says which check to fix. Otherwise click **Upgrade to &lt;version&gt;**. Starting an upgrade needs `clusters.operate` (Operator, Admin or Owner).
   </Step>
   <Step title="Follow it">
     ```bash
     ankra cluster operations list --watch
     ankra cluster operations steps <operation-id>
     ```
-    The steps show which node is being upgraded and where a hop stopped.
+    The operation is named "Upgrade Kubernetes &lt;from&gt; → &lt;to&gt;" and records who started it. The steps show which node is being upgraded and where a hop stopped. In the organisation's [audit log](/guides/audit-log) the upgrade's entry names this operation, and its outcome reads succeeded, failed or cancelled once the operation ends.
   </Step>
   <Step title="Verify">
     When the operation has finished, `ankra cluster get nodes` shows every node at the target version and `Ready`.
@@ -148,17 +182,18 @@ ankra cluster operations retry <operation-id>
 
 | What happened | What Ankra does | What you do |
 |---|---|---|
-| A drain is blocked by a PodDisruptionBudget | Retries the drain for about 10 minutes, then parks the upgrade at that node and uncordons it. The other workers' steps are cancelled and planned again on their own within about 10 minutes; they park too while the blocker remains | Relax the budget or add replicas, then `ankra cluster operations retry <operation-id>` |
-| You cancelled the upgrade (`ankra cluster operations cancel <operation-id>`) | Marks the run cancelled at once, but the node being upgraded finishes its whole upgrade (about 3 minutes) and is uncordoned | When you are ready, `ankra cluster operations retry <operation-id>` |
-| Any other failure | Retries automatically with backoff | Follow it with `ankra cluster operations steps <operation-id>` |
+| A drain is blocked by a PodDisruptionBudget | Waits out the 300-second drain timeout. When what holds the drain is pods of Ankra's own add-ons that no other node can run, Ankra stops those pods and drains once more. Otherwise, or when the node is still not free, it parks the upgrade at that node as **Node upgrade parked**, naming the pods, their budgets and any database, and puts the node back in service. Ankra does not resume a parked upgrade on its own | Relax the budget or add replicas, then `ankra cluster operations retry <operation-id>` |
+| "Node &lt;node&gt; was not drained, so nothing was upgraded on it: ... The node is back in service." A CloudNativePG primary on the node could not be handed over | Changes nothing on that node: it is not drained or upgraded, it is put back in service, and the upgrade parks there. The message names each database and why | Fix what it names, as in [CloudNativePG databases](#cloudnativepg-databases): wait until the database reports `Cluster in healthy state`, give it a ready replica on another schedulable node, or accept a restart of a single-instance database. Then `ankra cluster operations retry <operation-id>` |
+| You cancelled the upgrade (`ankra cluster operations cancel <operation-id>`) | Marks the run cancelled at once, but the node being upgraded finishes its whole upgrade and is uncordoned. A cancel does not stop the upgrade for good: Ankra plans the remaining nodes again on its own | Nothing, or `ankra cluster operations retry <operation-id>` to resume sooner, once the node being upgraded has finished (until then the retry is refused with "Execution still has steps stopping"); keeping the upgrade stopped needs an operations hold, which only Ankra staff can place |
+| Any other failure | Retries automatically with backoff. A failed [verified copy](#a-verified-copy-before-each-control-plane-hop), or on k3s a release that could not be downloaded or checked, stops before the node is cordoned, so the node stays in service | Follow it with `ankra cluster operations steps <operation-id>` |
 
 <Warning>
 `ankra cluster upgrade --force` drains past PodDisruptionBudgets. That can take down quorum-based workloads such as etcd, ZooKeeper or a replicated database. Use it only when you accept evicting past the budget. The MCP `upgrade_cluster` tool never forces.
 </Warning>
 
-<Note>
-**Not released yet.** Refusing upgrades during a recovery is part of the next platform release and is announced in the [changelog](/changelog) when it reaches your organisation. With it, while Ankra holds a cluster for a recovery, a new upgrade request is refused with a message naming when the hold ends; run it again after that time.
-</Note>
+While Ankra holds a cluster for a recovery, a new upgrade request is refused with a message naming when the hold ends; run it again after that time.
+
+In the portal, a stopped upgrade shows on **Settings → Upgrades and maintenance** with the nodes still on the old version. **Resume upgrade** starts a new attempt of the stopped run (it needs `executions.operate`), and **Force drain the remaining nodes** goes on past the PodDisruptionBudgets that stopped it, the same as `--force`.
 
 If a node is still cordoned after you have fixed the cause and nothing is running, put it back with `ankra cluster uncordon <node>`.
 
@@ -169,11 +204,11 @@ If a node is still cordoned after you have fixed the cause and nothing is runnin
 Downgrades are not offered through the dashboard, the CLI or the API. If a control plane does not come back on the new version, [contact Ankra support](/platform/support). Ankra performs the rollback in one of two ways:
 
 - **Put the previous binary back.** The control plane returns to the previous Kubernetes version with its data kept, in seconds. This works only when the old and new Kubernetes versions ship the same etcd minor version. 1.35 to 1.36 does. 1.36 to 1.37 does not: 1.37 moves to etcd 3.7 and converts the data as soon as it starts, so 1.36 can no longer read it.
-- **Restore the cluster state.** Otherwise Ankra restores the cluster state from the newest snapshot taken before the hop, at the matching Kubernetes version. Until the verified copy before each hop is released, that is the local `ankra-pre-upgrade-<timestamp>` snapshot when the control plane's disk is still readable, or else the newest scheduled snapshot, which can be up to 6 hours old because scheduled captures pause while the upgrade runs. In testing the Kubernetes API was unavailable for about 40 seconds.
+- **Restore the cluster state.** Otherwise Ankra restores the cluster state from the newest snapshot taken before the hop, at the matching Kubernetes version: the local `ankra-pre-upgrade-<timestamp>` snapshot when the control plane's disk is still readable; else the [verified copy](#a-verified-copy-before-each-control-plane-hop) taken before the hop; or else the newest scheduled snapshot, which can be up to 6 hours old because scheduled captures pause while the upgrade runs. In testing the Kubernetes API was unavailable for about 40 seconds.
 
 A state restore reverts every change made through the Kubernetes API after the snapshot, including where pods run: a stateful pod that moved to another node after the snapshot is restarted on its old node, and its volume is reattached there. Data on volumes is not touched. Apply again any changes you made through the API after the snapshot.
 
-With a single control plane there is nothing to fail over to, so a failed control plane is always recovered this way, and the API is unavailable until it completes.
+With a single control plane there is nothing to fail over to, so the Kubernetes API is unavailable until one of these two ways has brought the control plane back.
 
 After a rollback the cluster reads its previous version and Ankra does not upgrade it again by itself. Fix what made the hop fail, then start the upgrade again when you are ready.
 
@@ -183,7 +218,7 @@ After a rollback the cluster reads its previous version and Ankra does not upgra
 
 You can rebuild a whole cluster from its state captured off-cluster yourself. A stop captures the state and terminates the virtual machines; a start with the state restored builds new ones from it:
 
-<CliVersion since="0.18.0" command="cluster <provider> stop / start --restore-state" />
+<CliVersion since="0.18.0" command="cluster &lt;provider&gt; stop / start --restore-state" />
 
 ```bash
 ankra cluster hetzner stop my-cluster                          # capture state, then tear down
@@ -193,6 +228,20 @@ ankra cluster hetzner start my-cluster --restore-state=true    # require the cap
 The same commands exist under `ovh`, `upcloud`, `digitalocean`, `proxmox` and `morpheus`, the providers whose stop terminates the virtual machines. On Scaleway, AWS EC2 and Ankra Cloud a stop powers the servers off and keeps them, so there is nothing to rebuild. With `--restore-state=true` the start is refused if no captured state exists; without the flag, a start restores it when there is one.
 
 The cluster comes back with new virtual machines and new IP addresses, at the same Kubernetes version. StatefulSets reattach their same cloud volumes with their data, Secrets, ConfigMaps and other objects come back as they were at the capture, and the Ankra agent comes back online. In testing on Hetzner a stop with the capture took about 2.5 to 3 minutes and a start with the restore about 6 minutes. See [Stop, Start and Power Schedules](/platform/cluster-power-schedules) for every option.
+
+### Restore a named snapshot
+
+On the providers whose stop deletes the servers, a start restores the newest snapshot captured after the cluster's last start by itself. When there is none but older snapshots exist, for example after the control plane was lost, the start is refused and the refusal names the newest one. `ankra cluster state-snapshots latest` shows that snapshot: its id, what captured it (`stop`, `power_schedule` or `scheduled`), when, and the Kubernetes version it holds. Pass the id to the provider's start:
+
+<CliVersion since="0.71.0" command="cluster &lt;provider&gt; start --restore-snapshot-id" />
+
+```bash
+ankra cluster state-snapshots latest --cluster my-cluster
+ankra cluster hetzner start my-cluster --restore-snapshot-id <id>
+ankra cluster ankracloud start my-cluster --restore-snapshot-id <id> --restore-over-kept-etcd
+```
+
+`--restore-snapshot-id` takes a snapshot id (a UUID; anything else exits 2 before any request is made) and implies `--restore-state=true`. On Scaleway, AWS EC2 and Ankra Cloud a stop keeps the servers, so a start restores nothing by itself and refuses a named snapshot too: the kept control planes still hold their etcd, and a restore would reset it. When those machines are lost, their etcd with them, add `--restore-over-kept-etcd` to confirm it. The first control plane's install still refuses to restore over an etcd it finds alive, so a wrong confirmation cannot overwrite a live cluster.
 
 ### Apply conflicts after a restore
 
@@ -207,7 +256,7 @@ After a restore Ankra applies the cluster's Stacks again. An object you changed 
     No. Nodes are upgraded in place, so their disks and attached volumes stay. Pods using a volume move with the drain and reattach as they would for any reschedule.
   </Accordion>
   <Accordion title="How long does an upgrade take?">
-    About 2 minutes per control plane and 2 to 3.5 minutes per worker, one node at a time - see [What to expect](#what-to-expect).
+    It depends on the number of nodes and on how long your pods take to stop and start again elsewhere: nodes go one at a time, and each waits for its drain, its restart and its workloads to be ready again. [What to expect](#what-to-expect) lists the limits on each wait.
   </Accordion>
   <Accordion title="Can I skip a minor version?">
     No. Run one upgrade per minor version and let each finish on every node before starting the next.
@@ -216,7 +265,7 @@ After a restore Ankra applies the cluster's Stacks again. An object you changed 
     Yes, for as long as it takes to fix what stopped it. Control planes on the new version with workers on the old one is a supported state and workloads keep running. Resume with `ankra cluster operations retry`.
   </Accordion>
   <Accordion title="Are patch versions upgraded automatically?">
-    Only if you turn on **Auto upgrade patch versions** under **Settings** → **General** → **Kubernetes Version**. Minor versions are never upgraded automatically.
+    Only if automatic patch upgrades are turned on for the cluster. They are off by default, and neither the portal nor the CLI has a switch for them. Minor versions are never upgraded automatically.
   </Accordion>
 </AccordionGroup>
 
