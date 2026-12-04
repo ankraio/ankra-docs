@@ -58,7 +58,7 @@ A pipeline mistakenly committed under `.ankra/manifests/` is refused by the mani
 | `defaults.secrets` | list | none | Declared secrets every stage may read |
 | `permissions` | map | none | Scope to `none`, `read` or `write`. The authority granted is the intersection of this block, the organisation's policy and the target environment; it can only narrow. Protected. |
 | `secrets` | list | none | `name`, `from` (`app_env_secret`, `org_variable`, `registry` or `credential`) and optional `key`. A stage may only name a secret this list declares. Protected. |
-| `credentials` | list | none | `name`, `from` (`cloud`, `git`, `registry` or `object_storage`) and `as`, the name it is materialised under. Declared once for the whole run and materialised for every step of it - there is no per-stage `credentials` block, and unlike `secrets`, a stage does not narrow which of them it receives. A `credentials:` key written on a stage is an unknown key: it is ignored, `validate` warns, and nothing is delivered. Protected, and refused for a fork run. |
+| `credentials` | list | none | `name`, `from` (`cloud`, `git`, `registry` or `object_storage`) and `as`, the name it is materialised under. A `git` binding also takes `repositories` and `permissions`, which widen its token past the run's own repository and `contents: read` - see [What a git token reaches](#what-a-git-token-reaches). Declared once for the whole run and materialised for every step of it - there is no per-stage `credentials` block, and unlike `secrets`, a stage does not narrow which of them it receives. A `credentials:` key written on a stage is an unknown key: it is ignored, `validate` warns, and nothing is delivered. Protected, and refused for a fork run. |
 | `services` | map | none | Sidecars by name: `image` (required), `env`, `ports`, and `ready.tcp` (a port) or `ready.http` (a path, probed on the first declared port). Without a probe the stage starts as soon as the container does. A sidecar's image is held to the organisation's image policy and its `env` to the same reserved names a step's own is - either violation refuses the whole step rather than running it. Protected. |
 | `stages` | list | required | The main DAG |
 | `on_failure` | list | none | Stages that run after the main `stages` have all concluded, and only when one of them failed. See [Failure and cleanup stages](#failure-and-cleanup-stages) |
@@ -525,7 +525,7 @@ A `credentials` binding sourced `git` is delivered as one line of JSON - not as 
 {"provider":"github","instance_url":"","username":"x-access-token","token":"<token>","expires_at":"<RFC 3339 time>"}
 ```
 
-The keys are exactly these five, lower case and unnested, and the file holds that one compact line with no trailing newline. `provider` is the repository's provider: `github`, `gitlab` or `bitbucket_cloud`. `token` is a short-lived token for the run's own repository: a GitHub App installation token when an installation covers it, otherwise the stored credential the binding's `name` points at. `username` is the one the provider expects beside it (`x-access-token` on GitHub, `x-token-auth` on Bitbucket Cloud). `instance_url` is empty for a provider's public host and names a self-hosted instance otherwise. `expires_at` is a UTC RFC 3339 time for a minted token and empty for a stored credential, so a script should not depend on it. The file lands at `/run/agent-secrets/<as>`, or at `/run/agent-secrets/<name>` when the binding has no `as`, and the step's own user can read it. It is written once, at step start, and is not refreshed.
+The keys are exactly these five, lower case and unnested, and the file holds that one compact line with no trailing newline. `provider` is the repository's provider: `github`, `gitlab` or `bitbucket_cloud`. `token` is a short-lived token minted for this step alone. When a GitHub App installation covers the run's repository it is a GitHub App token that reaches that one repository with `contents: read`, unless the binding names more - see [What a git token reaches](#what-a-git-token-reaches). Otherwise it is the stored credential the binding's `name` points at, which reaches whatever it was scoped to when it was stored. `username` is the one the provider expects beside it (`x-access-token` on GitHub, `x-token-auth` on Bitbucket Cloud). `instance_url` is empty for a provider's public host and names a self-hosted instance otherwise. `expires_at` is a UTC RFC 3339 time for a minted token and empty for a stored credential, so a script should not depend on it. The file lands at `/run/agent-secrets/<as>`, or at `/run/agent-secrets/<name>` when the binding has no `as`, and the step's own user can read it. It is written once, at step start, and is not refreshed.
 
 Git reads none of that by itself. Pointing `git-credential-store` at the file (`credential.helper 'store --file /run/agent-secrets/<as>'`) does not work: the store helper reads `https://user:token@host` lines, finds none, and git falls back to prompting, which a step cannot answer. The fetch exits 128 with `could not read Username for 'https://github.com': terminal prompts disabled`. Give git a helper that reads the JSON instead, and pass it on the command line: it then applies to that one command, and nothing is written under a `HOME` on the step's read-only root filesystem.
 
@@ -570,6 +570,36 @@ The empty `credential.helper=` clears any helper the image configures, and the h
 The `checkout` stage's own credential helper is not available to later stages, on purpose. It is configured under a `HOME` on that step's own `/tmp`, which no other step mounts, so a later step cannot inherit it or rewrite it for a checkout that runs after it. What later steps do share is the workspace, whose `origin` remote is the plain clone URL with no credential in it. A step that fetches from `origin` again needs its own `credentials` binding, `safe.directory`, and a helper like the one above.
 
 `credentials` is protected like `secrets`: a pull request run receives the block on the default branch's approved definition, not the one on its own head.
+
+### What a git token reaches
+
+On GitHub, a `git` binding's token is minted for the step that receives it and for no other step. It reaches the run's own repository with `contents: read`, and GitHub adds `metadata: read`. It lives for an hour and is never shared with another step or run.
+
+A step that pushes, or that reads another repository, names what it needs on the binding:
+
+```yaml
+permissions:
+  contents: write
+
+credentials:
+  - name: github-app-myorg
+    from: git
+    as: values_git
+    repositories: ["myorg/production-values"]
+    permissions:
+      contents: write
+```
+
+| Field | What it takes |
+|-------|---------------|
+| `repositories` | Up to 100 repositories of the run repository's owner, as `name` or `owner/name`. The run's own repository is always included. A repository of another owner is refused. |
+| `permissions` | `contents`, `pull_requests`, `issues`, `statuses` or `checks`, each `read` or `write`. With none named the token carries `contents: read`. |
+
+The pipeline's top-level `permissions` block caps every binding. A binding that asks for more than the block grants fails `validate`. At run time, a level above the block is lowered to `read`, or dropped when the block says `none`. A binding left with no permission at all is refused. A scope the block does not name is not capped.
+
+Both fields belong to the protected `credentials` section, so Ankra honours them only from the approved definition. A pull request that adds or widens them runs with the default branch's block until an administrator approves the change. A run that carries no recorded authority, such as one planned before authority was recorded, is refused when a binding names them. They take effect only on GitHub with the Ankra GitHub App installed. On any other provider a binding that names them is refused, and a stored credential is delivered as it was stored.
+
+The `checkout` stage's own credential reaches the run's repository with `contents: read`, whatever the `permissions` block says. With `submodules: true` or `recursive` it also reaches the private repositories of the same owner that `.gitmodules` names at the commit. A private submodule of another owner, or one the installation cannot read, is left out, and `git submodule update` fails on it by name.
 
 ## Expressions
 
