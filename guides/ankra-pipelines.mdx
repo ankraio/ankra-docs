@@ -948,6 +948,26 @@ Every step gets `USER` and `LOGNAME` set to `ankra`, and `HOME` is `/tmp`. `HOME
 - **Forks.** A pull request whose head lives in a fork, or whose provenance the delivery could not establish, runs with no secrets, no credentials and no identity beyond reading itself (`fork_policy: read_only`, the default). `checkout` and `build` clone the fork's head anonymously; `build` renders with no push target, so nothing it produces reaches a registry. Every stage but `checkout`, `build` and `scan` runs with no network at all. Such a run is also budgeted: at most 8 matrix legs per stage, a 60-minute step timeout, 2 CPU and 4Gi per step, no sidecar services, no shared cache, and 256 MiB of artifacts and logs for the whole run. A `plan_fork_budget:` diagnostic names the ceilings.
 - **Permissions.** `pipelines.read` covers reading runs, logs, artifacts, the stored definition, schedules and validation; `pipelines.operate` covers dispatch, cancel and re-run; `pipelines.manage` covers connecting a repository, replacing the stored definition, schedules, the pipeline policy and its approvals, and a dispatch with a `--spec-file` override.
 
+### No Docker daemon in a step
+
+A step has no Docker daemon and no Docker API to reach. Nothing mounts a Docker socket into a step, and a step cannot start a daemon of its own: Docker-in-Docker needs a privileged container, and no pipeline namespace admits one - `ankra-ci` enforces the Restricted profile and `ankra-ci-build` the Baseline profile, and both refuse privileged pods. A service sidecar runs under the same containment as the step, as uid 65532 with every capability dropped, and nothing in a service's definition makes it privileged. The rootless BuildKit daemon of a `build` stage is the only builder in a run, and only that stage reaches it.
+
+So a test that starts containers itself, which passes on GitHub Actions or GitLab CI, fails here:
+
+- Testcontainers finds no Docker environment, and the test that asked for a container fails.
+- `docker run`, `docker build` and `docker compose up` find no daemon to talk to.
+- A `docker:dind` service cannot start its daemon as an unprivileged, non-root container, so the step has nothing to connect to.
+
+Do this instead, depending on what the container was for:
+
+| The test started a container to | Do this instead |
+| --- | --- |
+| Run a database, cache or message broker beside the tests | Declare it in the pipeline's [`services`](/guides/pipeline-reference#top-level-keys) block and list it on the test stage. It runs as a sidecar in the step's pod, reachable by its service name, and a `ready` probe holds the step until it accepts connections. Make the test setup use an address from an environment variable when one is set, and start a container only when none is, so the same tests use Testcontainers on a laptop and the sidecar in the pipeline. [Test against a Postgres database](/guides/ankra-ci-starter-pipelines#test-against-a-postgres-database) shows the whole pipeline |
+| Build or push an image | A `build` stage builds the Dockerfile, and `scan`, `gate` and `publish` take the image to your registry. See [Build, scan and publish an image](/guides/ankra-ci-starter-pipelines#build-scan-and-publish-an-image) |
+| Start the application with its database and test it from outside | A `kind: environment` stage. A [test environment](/pipelines/test-environments) (Closed Beta) deploys the image the run built onto a short-lived Ankra Cloud cluster with a PostgreSQL service, then runs your tests against it as a Job |
+
+A sidecar is not a container with every Docker option. It runs as uid 65532 like the step, never as root, so a service image that needs root to start does not run, and a database image needs its data directory moved to one that user can write, as the Postgres example does with `PGDATA`. A pull request from a fork gets no sidecar services at all ([Forks](#what-a-step-runs-as)).
+
 ## When something fails
 
 Every failed step carries an error class, and the class decides whose failure it is.
@@ -1059,6 +1079,7 @@ A run's outcome is `success` when every step succeeded or was skipped, otherwise
 | Workspace | One `rwo` volume per run, shared by every step; `rwx` is refused at dispatch. `workspace.mode: per_step` gets one claim per step on a cluster with step workspaces on |
 | Caches | Kept per repository and trust scope; at most 4 GiB per saved path and 10 GiB per repository, least recently used first. A restricted fork run and a tag run get none. See [Caching](/pipelines/caching) |
 | Fork budgets | At most 8 matrix legs per stage, a 60-minute step timeout, 2 CPU and 4Gi per step, no sidecar services, no shared caches, and 256 MiB of artifacts and logs per run |
+| Docker | No Docker daemon, Docker socket or privileged container in any step or service. See [No Docker daemon in a step](#no-docker-daemon-in-a-step) |
 | Parallelism | 16 runs per organisation and 8 steps per run by default, up to 256 each (runs up to 64 in the web app); at most `ci_worker_count` steps per CI cluster (0 to 128, or 0 to 32 on older agents) |
 | Artifacts | 512 MiB per object, 2 GiB per run, 20 uploads per step; download links are valid for 5 minutes |
 | Retention | Artifacts and step logs 30 days by default (1 to 365), caches 14 days (1 to 365), concluded runs 90 days (7 to 365) |
