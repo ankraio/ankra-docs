@@ -1964,7 +1964,7 @@ ankra cluster audit-logs [cluster] [flags]
 | `--actor-type` |   | only this kind of actor: agent, human, service_account or system |
 | `--agent-task` |   | only the runs of this agent id |
 | `--limit` | `50` | show at most this many of the newest entries (0 shows all) |
-| `--outcome` |   | only succeeded or failed actions |
+| `--outcome` |   | only succeeded, failed or cancelled actions |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--resource-type` |   | only this resource type |
 | `--search` |   | free-text search over the entries |
@@ -8063,7 +8063,7 @@ ankra cluster node-group add <cluster_id|name> [flags]
 | `--timeout` | `10m0s` | Maximum time to wait when `--wait` is set |
 | `--user-data-file` |   | Path to a cloud-init user-data file for the group (OVH clusters only). Applied verbatim at first boot by every instance the group ever creates, replacements included; Ankra sends no cloud-init of its own, so the document is not merged with anything. Max 65535 bytes. Use for provision-time disk layouts, e.g. carving a partition for LUKS before growpart runs |
 | `--wait` | `false` | Wait until the platform has recorded the change or refused it. It does not wait for the change to reach the nodes (nodes created, resized, drained or removed, labels and taints applied) or for nodes to become Ready: the platform does that afterwards in an operation, which 'ankra cluster operations list `--cluster` &lt;cluster&gt;' shows (default: submit and return immediately) |
-| `--zone` |   | Pin every node of the group to one zone or location. On an UpCloud multi-zone cluster: a zone of the cluster's pool (e.g. se-sto1); pin the group when it runs zonal storage, since an UpCloud volume cannot attach from another zone. Omitted spreads the group across the pool; refused on a single-zone cluster. On a Hetzner cluster: a location in the network zone of the cluster's private network (fsn1, nbg1 or hel1 for eu-central), so the group runs on hardware in another location. The nodes have no public address: their internet traffic and the load balancer still go through the cluster's location, and a volume attaches only in the location it was created in. Omitted places the group in the cluster's location |
+| `--zone` |   | Pin every node of the group to one zone or location. On an UpCloud multi-zone cluster: a zone of the cluster's pool (e.g. se-sto1); pin the group when it runs zonal storage, since an UpCloud volume cannot attach from another zone. Omitted spreads the group across the pool; refused on a single-zone cluster. On a Hetzner cluster: a location in the network zone of the cluster's private network (fsn1, nbg1 or hel1 for eu-central), so the group runs on hardware in another location. Each node gets a public IPv4 of its own, closed inbound, so the group keeps its way out when the cluster's location loses its own; the load balancer stays in the cluster's location, and a volume attaches only in the location it was created in. Omitted places the group in the cluster's location |
 
 ## ankra cluster node-group autoscaling
 
@@ -8071,7 +8071,8 @@ Read or write the Cluster Autoscaler settings of a node group.
 
 When autoscaling is enabled, the Ankra-managed Cluster Autoscaler keeps the
 group's node count within [min, max] based on pod demand. Manual scaling
-stays allowed but is clamped into the same bounds.
+stays allowed inside the same bounds; 'node-group scale' to a count outside
+them is refused with exit 8 and names the bound to change.
 
 ## ankra cluster node-group autoscaling get
 
@@ -8321,6 +8322,10 @@ cluster says why. Give the blocking workloads eviction headroom (more replicas
 or a looser budget) and run the command again, or pass `--force-drain` to remove
 the node anyway without honouring its PodDisruptionBudget. `--force-drain`
 applies to this request only; use it only for a node you have decided to lose.
+
+On a group with autoscaling enabled, &lt;count&gt; must be inside its autoscaling
+min and max: a count outside them changes nothing and exits 8, naming the
+bound and the 'ankra cluster node-group autoscaling set' command that moves it.
 
 Examples:
 
@@ -9615,16 +9620,26 @@ ankra cluster playground plans
 
 ## ankra cluster playground resize
 
-Move the playground to another Ankra Cloud plan in place. For a playground that runs on an Ankra Cloud dev cluster, Ankra Cloud stops its server, moves it to the new plan and starts it again, so nothing on the playground answers for a few minutes (Ankra Cloud allows up to 30). A playground that runs on Ankra Cloud Kubernetes cannot be resized yet, and the command says so. `ankra cluster playground status` shows which one a playground runs on. Ankra Cloud bills the new plan to your Ankra Cloud account from the change. A plan the playground cannot move to is refused with the plans it can. A free trial keeps its size: add a payment method to your Ankra Cloud account and it becomes an ordinary playground you can resize. Requires permission to manage the organisation's billing.
+Move the playground to another Ankra Cloud plan in place. For a playground that runs on an Ankra Cloud dev cluster, Ankra Cloud stops its server, moves it to the new plan and starts it again, so nothing on the playground answers for a few minutes (Ankra Cloud allows up to 30). The server's disk grows to the new plan's disk with it. A playground that runs on Ankra Cloud Kubernetes cannot be resized yet, and the command says so. `ankra cluster playground status` shows which one a playground runs on. Ankra Cloud bills the new plan to your Ankra Cloud account from the change. A plan the playground cannot move to is refused with the plans it can. A free trial keeps its size: add a payment method to your Ankra Cloud account and it becomes an ordinary playground you can resize. Requires permission to manage the organisation's billing.
+
+`--disk` &lt;GB&gt; instead of `--size` grows the playground's disk without changing its plan, for a node that runs short of storage (pods evicted under disk pressure). Ankra Cloud grows the disk while the playground runs, then restarts its server so the node sees the new size; nothing on the playground answers for that restart, usually a minute. The disk only grows, and Ankra Cloud bills the disk beyond what the plan includes to your Ankra Cloud account.
 
 ```bash
 ankra cluster playground resize <cluster_id|name> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster playground resize my-playground --size starter-8c-16g
+ankra cluster playground resize my-playground --disk 160
 ```
 
 **Flags**
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--disk` | `0` | grow the playground's disk to this many GB without changing its plan, for example 160 |
 | `--size` |   | the Ankra Cloud plan to move to, for example starter-4c-8g |
 
 ## ankra cluster playground status
@@ -11828,6 +11843,7 @@ backup.
 **Examples**
 
 ```bash
+ankra cluster state-snapshots list
 ankra cluster state-snapshots retention
 ankra cluster state-snapshots retention --days 30 --cluster prod
 ```
@@ -11856,6 +11872,46 @@ ankra cluster ankracloud start prod --restore-snapshot-id <id>
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster state-snapshots list
+
+List the etcd state snapshots of a cluster Ankra provisions, newest first.
+
+Each row says what took the snapshot (a stop, the power schedule, the routine
+backup, a capture before a control-plane upgrade, or the seed of an upgrade
+rehearsal), the Kubernetes version it holds (and the one a pre-upgrade capture's
+hop upgrades to), when it was captured, its size, and where it is kept.
+
+VERIFIED says whether the capture was read back from the vault before it was
+marked captured. Only the captures taken before an upgrade and the rehearsal
+seeds are read back today; the others read "not read back".
+
+RESTORABLE says whether a start of the cluster accepts the snapshot as
+`--restore-snapshot-id`; the reasons for the captured ones it does not accept are
+listed under the table. A start can still refuse one the cluster's own state
+rules out.
+
+A value this CLI does not know (a trigger a newer platform adds, say) is shown
+as the platform sent it. -o json prints the platform's answer as it is.
+
+```bash
+ankra cluster state-snapshots list [--limit N] [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster state-snapshots list
+ankra cluster state-snapshots list --cluster prod --limit 200
+ankra cluster state-snapshots list -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--limit` | `50` | How many snapshots to list (1-200) |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 
 ## ankra cluster state-snapshots retention
