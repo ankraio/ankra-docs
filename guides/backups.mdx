@@ -348,6 +348,12 @@ The vault is resolved in order: `--vault`, then the stack's own policy, then the
 
 The selection resolves the same way - the request's own `--include-pvc` / `--exclude-databases`, then the stack's stored selection, then the default of databases in and volumes only where named. A request that carried no selection never widens to everything.
 
+### Kubernetes metadata in a volume backup
+
+On a cluster whose Ankra agent is 2.1.1352 or later, a restore point's volume copies carry only the Kubernetes objects their restore uses: the Pods and PersistentVolumeClaims in the namespaces of the volumes it copies, and their PersistentVolumes. The namespaces' Secrets, ConfigMaps and workload definitions, such as Deployments, are not swept into it. Database backups keep their own capture, and restore points taken before this change can still be read.
+
+The filter is by kind, not by volume: it takes every Pod, claim and volume object in those namespaces, not only the selected volumes'. A Pod object can hold configuration written into it, such as environment values, and a volume's data can be sensitive. Leaving kinds out is not encryption at rest, and not a backup of the whole application: keep the application's configuration and keys where your recovery process can reach them, and prove a restore on an isolated cluster.
+
 ### A cluster takes its restore points into one vault
 
 A cluster's backup data plane writes into one vault at a time: the vault its protected stacks are protected into, or, while a clone or a restore onto the cluster is running, the vault that run reads from. A cluster with no protected stack keeps writing to the vault its data plane was last installed for. A restore point taken into any other vault is refused before anything is captured, and the message names the vault the cluster writes to.
@@ -373,10 +379,23 @@ ankra backup restore-points list --cluster production              # across ever
 `get` adds the manifest, every asset in it, and the run that produced it. `list` pages with `--cursor`; `--vault` narrows to one vault, and `ankra backup restore-points list` takes `--cluster` and `--stack`.
 
 <Warning>
-**Read the `Not carried` list before you rely on a restore point.** Every listing and every detail read prints it, next to what the restore point does contain - a volume outside the selection, a data engine no adapter covers, an external service that lives outside the cluster - each with the reason and the remedy. An omission nobody read is the same as an omission nobody was told about.
+**Read the `Not carried` list before you rely on a restore point.** Every listing and every detail read prints it, next to what the restore point does contain - a volume outside the selection, a selected volume Velero copied no data from, a data engine no adapter covers, an external service that lives outside the cluster - each with the reason and the remedy. An omission nobody read is the same as an omission nobody was told about.
 </Warning>
 
 An id prefix is resolved against the stack's 200 most recent restore points, so it is checked for ambiguity only within that window. The full id is what addresses an older restore point with certainty.
+
+### Volumes no running pod mounts
+
+Ankra copies a stack's volumes with Velero's filesystem backup, which reads a volume's data through a running pod that mounts it. A selected volume that no running pod mounts when the backup runs gets no copy: one only a CronJob's pods mount, one whose workload is scaled to zero, or one nothing mounts. Its asset stays in the list of what the restore point carries, because the claim itself is in the capture; its data is not.
+
+Where the restore point says so depends on the cluster:
+
+- **Ankra found no volume snapshot class on the cluster.** The volume is listed under `Not carried` (**Left out of this restore point** in the portal), with the reason and the remedy.
+- **Ankra found one.** The volume is not listed there. `ankra cluster stacks restore-points get` names it under `Warnings` instead, and the portal does not show these warnings. Treat a volume named there as not copied.
+
+`Warnings` also names a volume when Ankra cannot tell whether it was copied, because Velero copied from a pod that Ankra's record of the cluster does not hold. A restore point taken with an older agent, or whose agent could not report what Velero copied, says nothing about such a volume.
+
+To carry it, mount the volume in a pod that keeps running. Read-only is enough, and a ReadWriteOnce volume needs that pod on the volume's node. Then take the restore point again.
 
 ## Restore a stack in place
 
