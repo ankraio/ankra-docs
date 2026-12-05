@@ -25,7 +25,7 @@ GitOps is optional: connect a repository at creation and Ankra commits the clust
 
 ## Choosing a control plane
 
-A cluster comes in one of three shapes. You choose when you create it, and the choice cannot be changed afterwards.
+A cluster comes in one of three shapes. You choose when you create it. A cluster can later move between the production and the development control plane, as described in [Changing the control plane](#changing-the-control-plane); a dev cluster stays a dev cluster.
 
 | | Production control plane | Development control plane | Dev cluster |
 |---|---|---|---|
@@ -46,11 +46,53 @@ A **dev cluster** is a different shape, described in [Dev clusters](#dev-cluster
 
 ### Who can create a production control plane
 
-The production control plane is in invite-only early access, in Stockholm (`se-sto1`). Ankra offers it only to an organisation whose Ankra Cloud account can create it. For any other organisation, the create form shows no **Control plane** choice, `GET /api/v1/clusters/managed/ankracloud_k8s/options` lists the development control plane alone, as the default, and a create that names no control plane gets a development one. A preflight that asks for `production` fails its `control_plane` check and names the control planes the account can create. To ask for early access, [contact support](/platform/support).
+The production control plane is in invite-only early access, in Stockholm (`se-sto1`). Ankra offers it only to an organisation whose Ankra Cloud account can create it. For any other organisation, the create form shows no **Control plane** choice, `GET /api/v1/clusters/managed/ankracloud_k8s/options` lists the development control plane alone, as the default, and a create that names no control plane gets a development one. A preflight that asks for `production` fails its `control_plane` check and names the control planes the account can create. In the options, a control plane your account is offered only as early access carries `early_access: true`. To ask for early access, [contact support](/platform/support).
 
 A production control plane costs €49 a month per cluster, billed by the hour like every Ankra Cloud resource. Each of its three replicas has reserved memory and a guaranteed CPU share that can burst above it while its host has room, not dedicated cores. It comes with priority support in a Slack channel you share with the Ankra team.
 
-While a new production control plane is still being spread across hypervisors, it is billed at the development control-plane price, and the cluster page and its usage line say so. The €49 price starts with the hour it is spread.
+While a new production control plane is still being spread across hypervisors, it is billed at the development control-plane price, and the cluster page and its usage line say so. The €49 price starts with the hour it is spread. `GET /api/v1/clusters/managed/ankracloud_k8s/{cluster_id}/status` says the same in `placement`: its `state` (`placed`, `pending_spread` or `spreading`), the `reasons`, `since` when, and the `billing_note`.
+
+### Changing the control plane
+
+A cluster can move from the production control plane to the development one, or back, in place. The Kubernetes API keeps serving while it moves, and the API endpoint, the kubeconfig, the nodes, the workloads and the Ankra agent stay as they are. A move takes a few minutes: about 5 to development and about 8 to production. A snapshot of the control plane's data is taken before anything changes, and a move that does not complete is undone, leaving the cluster as it was.
+
+- **Moving to development** leaves the control plane with one replica, so the Kubernetes API is down whenever that replica is. Ankra asks you to confirm that before it starts.
+- **Moving to production** needs the production control plane offered to your Ankra Cloud account. See [Who can create a production control plane](#who-can-create-a-production-control-plane).
+- **A development cluster on the shared data store** cannot move to production. Create a production cluster and move your workloads to it.
+- **A control plane that was unstable in the past hour** is not moved. Try again once it has been healthy for an hour.
+
+The control-plane fee follows the tier the cluster has when the move completes: the hour it completes in is billed at the new tier, and the hours before it at the old one. The move itself costs nothing.
+
+<Tabs>
+  <Tab title="CLI">
+    <CliVersion since="0.93.0" command="cluster managed control-plane" />
+
+    ```bash
+    ankra cluster managed control-plane my-cluster --tier development
+    ankra cluster managed control-plane my-cluster --tier production
+    ```
+
+    The command asks before it moves a cluster to development; `--yes` answers for you. Follow the change with `ankra cluster operations list my-cluster`.
+  </Tab>
+  <Tab title="API">
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/clusters/managed/ankracloud_k8s/<cluster-id>/control-plane \
+      -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"tier": "development", "confirm_availability_reduction": true}'
+    ```
+
+    `tier` is `production` or `development`. A move to development is refused unless `confirm_availability_reduction` is `true`. The change needs the `clusters.write` permission and runs in the background.
+  </Tab>
+  <Tab title="MCP and Ask Ankra">
+    The `change_managed_cluster_control_plane` tool moves a cluster. A move to development reduces availability, so it needs your confirmation, as it does on the CLI and the API.
+  </Tab>
+  <Tab title="Terraform">
+    From provider 0.6.0, changing only `provider_options.control_plane` on an `ankra_managed_cluster` moves the cluster in place instead of replacing it. See [Terraform](/integrations/terraform).
+  </Tab>
+</Tabs>
+
+In the Ankra Cloud API, the same change is `PATCH /v1/kubernetes-clusters/{id}` with `control_plane` and, for development, `confirm_availability_reduction: true`.
 
 ## Creating a cluster
 
@@ -66,7 +108,7 @@ While a new production control plane is still being spread across hypervisors, i
         Name the cluster (lowercase letters, digits and hyphens, at most 40 characters) and answer **What will this cluster run?**. The answer decides which control plane is preselected in the next step.
       </Step>
       <Step title="Where it runs">
-        Pick the **Ankra Cloud Kubernetes credential** and the **Region**, the Ankra Cloud zone. Once it is chosen, pick the **Control plane**: each option names its replicas and its monthly fee, or `free`. The control plane cannot be changed after the cluster is created.
+        Pick the **Ankra Cloud Kubernetes credential** and the **Region**, the Ankra Cloud zone. Once it is chosen, pick the **Control plane**: each option names its replicas and its monthly fee, or `free`. To move the cluster to the other control plane later, see [Changing the control plane](#changing-the-control-plane).
       </Step>
       <Step title="Worker nodes">
         Define one or more node groups, which become the cluster's node pools: name, node size (with its price), count, and optionally autoscaling bounds under **At least** and **At most**. Labels and taints are under **Placement, labels and taints**.
@@ -144,6 +186,27 @@ Every option is optional and goes in an `ankracloud_k8s` block on the create req
 
 Without `private_network_id`, Ankra creates a network named `ankra-<cluster-name>` and deletes it again when the cluster is deleted. A network you named is never deleted.
 
+### Options and placement from the CLI
+
+<CliVersion since="0.93.0" command="cluster managed options" />
+
+```bash
+ankra cluster managed options --provider ankracloud_k8s
+ankra cluster managed status my-cluster --provider ankracloud_k8s
+```
+
+`options` lists the zones, Kubernetes versions and plans a create can name, and the control planes your account can create, each with its replicas and monthly fee. A control plane your account is offered before general availability is marked early access. `--credential-id` is optional for Ankra Cloud: without it, the organisation's own Ankra Cloud credential is used.
+
+`status` shows the cluster's state at Ankra Cloud, its Kubernetes version, API endpoint and node pools. While a production control plane is still being spread across hypervisors, a **Placement** section shows the state, since when, why, and how the wait is billed. With `-o json`, both commands print the platform's whole answer.
+
+### Over MCP and in Ask Ankra
+
+The MCP server's `create_managed_cluster` tool, which Ask Ankra uses too, takes the same `ankracloud_k8s` block, `control_plane` and `dev_cluster` included. Ankra Cloud can still refuse a create after Ankra accepts it, so the tool's answer does not say the cluster is provisioning: the outcome is on the create operation, which `list_recent_executions` and `get_execution_details` read. A create Ankra Cloud refused reads as refused, not as a failure in Ankra.
+
+When the create leaves your organisation's credit with less than 7 days to run, from the portal, the API, the CLI or MCP, the create operation carries Ankra Cloud's `credit_runway_short` warning and Ankra sends you a notification. See [Creating on Ankra Cloud from your credit](/platform/billing#creating-on-ankra-cloud-from-your-credit).
+
+`list_managed_k8s_options` with a cluster carries the cluster's `placement`, as the status does.
+
 ### Limits
 
 | Limit | Value |
@@ -156,7 +219,7 @@ Without `private_network_id`, Ankra creates a network named `ankra-<cluster-name
 
 Preflight checks the name, zone, version and every pool's plan, and counts the account's live clusters, so a sixth cluster is refused before anything is created.
 
-The control plane is chosen when the cluster is created and cannot be changed afterwards. To move from development to production, or back, create a new cluster and redeploy your workloads to it.
+To move a cluster between the development and the production control plane, see [Changing the control plane](#changing-the-control-plane).
 
 ## Dev clusters
 
