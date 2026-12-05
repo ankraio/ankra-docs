@@ -13,7 +13,7 @@
 # The Alpine release the runtime base image is built on. Its package indexes are
 # read below; the runner stage fails its build when node:22-alpine moves to
 # another release, so the move says to change this line too.
-ARG ALPINE_BRANCH=v3.24
+ARG ALPINE_BRANCH=v3.25
 
 ##########
 # deps: resolve node_modules from the committed pnpm lockfile
