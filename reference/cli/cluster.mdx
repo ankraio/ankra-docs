@@ -527,6 +527,13 @@ An agent that has not yet re-rendered its release reports pipeline steps as
 not advertised even with a non-zero worker count stored: the capability is
 what the agent reported on its last check-in, not what the settings ask for.
 
+On a cluster that runs pipeline steps, get also lists the CI nodes the
+platform quarantined because they did not start pipeline step pods (the
+ankra.io/ci-quarantined label, for an organisation whose CI node quarantine is
+on), with the reason and since when: steps are kept off them and retried on
+other nodes, and the platform replaces such a node or returns it to rotation
+once pods start there again.
+
 ```bash
 ankra cluster agent ci get [flags]
 ```
@@ -646,6 +653,15 @@ runtime's default. It needs an agent that advertises the capability, applies
 to the next build dispatched with no agent restart, and the next build is
 probed in-cluster again even if the cluster was known to confine the builder.
 
+`--build-apparmor-profile` ankra-managed is the recommended value: Ankra ships
+the profile (ankra-managed-rootless-buildkit), the agent loads it on every
+node builds can run on and keeps builds on the nodes where it is loaded, so
+nothing has to be installed by hand. It needs an agent that advertises
+managed AppArmor support; until it does, builds get no profile at all. get
+shows on how many nodes the profile is loaded and why it is not on the rest.
+Pass an empty value to turn it off: the agent removes its loader and builds
+go back to the runtime's default.
+
 ```bash
 ankra cluster agent ci set [flags]
 ```
@@ -663,7 +679,9 @@ ankra cluster agent ci set --clear-placement
 ankra cluster agent ci set --run-reservation shadow --cluster ci-01
 ankra cluster agent ci set --image-prepull on --cluster ci-01
 ankra cluster agent ci set --step-workspaces shadow --cluster ci-01
+ankra cluster agent ci set --build-apparmor-profile ankra-managed --cluster ci-01
 ankra cluster agent ci set --build-apparmor-profile ankra-rootless-buildkit --cluster ci-01
+ankra cluster agent ci set --build-apparmor-profile '' --cluster ci-01
 ```
 
 **Flags**
@@ -671,7 +689,7 @@ ankra cluster agent ci set --build-apparmor-profile ankra-rootless-buildkit --cl
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--ankra-workspace-storage-class` |   | Storage class for the cluster's Ankra Workspaces, apart from pipeline steps; a different class replaces each workspace on next use; pass empty to inherit `--storage-class` (omit the flag to keep the stored value) |
-| `--build-apparmor-profile` |   | Node-installed AppArmor profile the rootless image builder runs under (Localhost); pass empty to use the runtime's default (omit the flag to keep the stored value) |
+| `--build-apparmor-profile` |   | AppArmor profile the rootless image builder runs under: ankra-managed lets the agent ship and load Ankra's profile on the nodes (recommended), any other name is a Localhost profile installed on the nodes; pass empty to use the runtime's default (omit the flag to keep the stored value) |
 | `--clear-placement` | `false` | Remove the cluster's CI placement |
 | `--image-prepull` |   | Image pre-pull: off (default) pulls the platform's step images on demand, on keeps them pulled on every node pipeline steps can land on |
 | `--node-group` |   | Run every pipeline pod on this Ankra node group: selects its nodes and tolerates its taints |
@@ -805,6 +823,116 @@ ankra cluster agent token --generate --yes -o json
 | `--generate` | `false` | Generate a new agent token (asks first when the cluster's agent is running) |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `-y`, `--yes` | `false` | With `--generate`, skip the confirmation asked when the cluster's agent is running (required then when stdin is not a terminal) |
+
+## ankra cluster agent tolerations
+
+The cluster agent runs as one pod in the cluster, and Kubernetes keeps it off
+every node whose taints it does not tolerate. These tolerations let it run on
+nodes you have tainted, for example the only nodes with a public IP.
+
+They are stored on the platform and added to the tolerations the agent's Helm
+release already lists, in every install, upgrade and re-render Ankra generates
+for this cluster, so they survive upgrades and a reinstall. One added to the
+agent's Deployment by hand is undone by the next agent upgrade, and one set
+with 'helm upgrade `--set` tolerations...' replaces the list the install set and
+is gone after a reinstall. A toleration lets the agent run on a node; it does
+not make it prefer one.
+
+## ankra cluster agent tolerations clear
+
+Remove every toleration Ankra stores for this cluster's agent. The tolerations
+its own Helm release lists stay.
+
+An online agent re-renders its release without them and restarts. If every
+node that has room for it carries a taint it then no longer tolerates, the
+agent stays Pending and the cluster shows as offline, so the command asks
+first. `--yes` skips the question, and a run with no terminal needs it.
+
+```bash
+ankra cluster agent tolerations clear [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster agent tolerations clear
+ankra cluster agent tolerations clear --cluster edge-01 --yes
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `-y`, `--yes` | `false` | Skip the confirmation prompt |
+
+## ankra cluster agent tolerations get
+
+Show the tolerations Ankra stores for this cluster's agent, when they last
+changed, and how the platform applied them. The tolerations the agent's own
+Helm release lists are not part of this and are not shown.
+
+```bash
+ankra cluster agent tolerations get [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster agent tolerations get
+ankra cluster agent tolerations get --cluster edge-01 -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster agent tolerations set
+
+Store the taints this cluster's agent tolerates, as key[=value]:Effect with
+Effect NoSchedule, PreferNoSchedule or NoExecute. Without a value the
+toleration matches any value of the key. Repeat `--toleration` for more than
+one: the list you pass replaces the stored one as a whole.
+
+Tolerating a NoExecute taint also means the agent is not evicted from a node
+that carries it, for as long as the taint is there. Keep it to taints of your
+own that mark a dedicated node, not one your tooling sets when a node is
+failing. Refused: the taints Kubernetes puts on a node that cannot run pods
+(node.kubernetes.io/... and node.cloudprovider.kubernetes.io/...), and the
+ones the Cluster Autoscaler, Karpenter, Cilium and Ankra put on a node they
+are removing, preparing or keeping work off (ToBeDeletedByClusterAutoscaler,
+DeletionCandidateOfClusterAutoscaler, karpenter.sh/..., node.cilium.io/...,
+ankra.io/... and ankra.cloud/...).
+
+The write always stores the list. Whether it reaches the agent now depends on
+the agent: an online agent new enough to accept it re-renders its release and
+restarts, an older one from the first upgrade or re-render after it has been
+upgraded to a release that accepts it (the upgrade itself is run by the older
+release), and an offline one when it reconnects and is upgraded. The command prints the platform's sentence
+saying which happened.
+
+The platform validates the list and its refusal is printed as it came.
+
+```bash
+ankra cluster agent tolerations set [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster agent tolerations set --toleration purpose=db:NoSchedule
+ankra cluster agent tolerations set --toleration dedicated:NoSchedule --toleration dedicated:NoExecute
+ankra cluster agent tolerations set --toleration purpose=db:NoSchedule --cluster edge-01
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--toleration` | `[]` | Taint the agent tolerates, as key[=value]:Effect with Effect NoSchedule, PreferNoSchedule or NoExecute; repeat it for more than one |
 
 ## ankra cluster agent upgrade
 
@@ -1836,7 +1964,7 @@ ankra cluster audit-logs [cluster] [flags]
 | `--actor-type` |   | only this kind of actor: agent, human, service_account or system |
 | `--agent-task` |   | only the runs of this agent id |
 | `--limit` | `50` | show at most this many of the newest entries (0 shows all) |
-| `--outcome` |   | only succeeded or failed actions |
+| `--outcome` |   | only succeeded, failed or cancelled actions |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--resource-type` |   | only this resource type |
 | `--search` |   | free-text search over the entries |
@@ -2143,7 +2271,7 @@ ankra cluster aws create [flags]
 | `--region` |   | AWS region, e.g. eu-north-1 (required) |
 | `--retention-policy` |   | Teardown policy for EBS volumes and load balancers: retain or delete (server default: retain) |
 | `--root-volume-gib` | `0` | Encrypted gp3 root volume size in GiB per instance, 20-2000 (server default: 40) |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--ubuntu-series` |   | Ubuntu series for the node AMI, e.g. 24.04 (server default: 24.04; see 'images') |
 | `--vpc-id` |   | Adopt an existing VPC instead of letting Ankra create the network; needs `--node-subnet-ids` and `--bastion-subnet-id` |
 | `--worker-count` | `0` | Default-pool worker count (server default: 1) |
@@ -2593,7 +2721,7 @@ ankra cluster aws preflight [flags]
 | `--region` |   | AWS region, e.g. eu-north-1 (required) |
 | `--retention-policy` |   | Teardown policy for EBS volumes and load balancers: retain or delete (server default: retain) |
 | `--root-volume-gib` | `0` | Encrypted gp3 root volume size in GiB per instance, 20-2000 (server default: 40) |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--ubuntu-series` |   | Ubuntu series for the node AMI, e.g. 24.04 (server default: 24.04; see 'images') |
 | `--vpc-id` |   | Adopt an existing VPC instead of letting Ankra create the network; needs `--node-subnet-ids` and `--bastion-subnet-id` |
 | `--worker-count` | `0` | Default-pool worker count (server default: 1) |
@@ -2732,6 +2860,11 @@ Show what this cluster is backing up, one row per stack.
 The verdict has three values, not two: "unknown" is a stack Ankra could not
 assess - its inventory has not landed, or its backup settings could not be
 read - and it is deliberately not reported as unprotected.
+
+A stack running CloudNativePG databases is judged on whether its backups can
+actually be taken, not only on its policy. When that decides the verdict, the
+platform's sentence saying what was observed, or what could not be confirmed,
+and what to do is printed after the table.
 
 Examples:
 
@@ -3411,23 +3544,36 @@ Find its node ID with 'nodes list'.
 
 ## ankra cluster digitalocean bastion allowed-ips
 
-Replace the bastion/gateway's SSH source allowlist. Only the listed IPv4
-addresses or CIDRs, the platform's own egress addresses and private network
-sources can then reach port 22; every other source is dropped. The platform's
-egress is always added by the platform itself, so it can never be locked out.
+Show or replace the bastion/gateway's SSH source policy.
 
-The list you give is the complete new list: entries may be separated by
-spaces or commas. `--clear` removes the allowlist and makes the bastion
-reachable from anywhere again (key-only SSH, rate-limited). IPv6 entries and
+With no addresses and no flag it prints the stored policy and changes
+nothing: the sources the bastion is restricted to, that it is restricted to
+the platform and private networks only, or that it is reachable from
+anywhere.
+
+With addresses, only the listed IPv4 addresses or CIDRs, the platform's own
+egress addresses and private network sources can reach port 22; every other
+source is dropped. The platform's egress is always added by the platform
+itself, so it can never be locked out. The list you give is the complete new
+list: entries may be separated by spaces or commas. IPv6 entries and
 0.0.0.0/0 are refused; at most 64 entries.
 
-The platform applies the list through the bastion update operation reported
+`--platform-only` restricts the bastion to the platform and private networks
+with no address of your own. It needs a platform that supports it: on one
+that does not, the command refuses and changes nothing. `--clear` removes the
+restriction and makes the bastion reachable from anywhere again (key-only
+SSH, rate-limited). Neither flag takes addresses, and the two cannot be
+combined.
+
+The platform applies a change through the bastion update operation reported
 on success. Follow it with 'ankra cluster operations list &lt;operation_id&gt;'.
 
 Examples:
 
 ```bash
+ankra cluster hetzner bastion allowed-ips my-cluster
 ankra cluster hetzner bastion allowed-ips my-cluster 203.0.113.7 198.51.100.0/24
+ankra cluster hetzner bastion allowed-ips my-cluster --platform-only
 ankra cluster ovh bastion allowed-ips my-cluster --clear
 ```
 
@@ -3439,8 +3585,9 @@ ankra cluster digitalocean bastion allowed-ips <cluster_id|name> [ip-or-cidr ...
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--clear` | `false` | Remove the allowlist: SSH from anywhere again |
+| `--clear` | `false` | Remove the restriction: SSH from anywhere again |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--platform-only` | `false` | Restrict SSH to the platform and private networks, with no address of your own |
 
 ## ankra cluster digitalocean bastion diagnose
 
@@ -3615,8 +3762,9 @@ ankra cluster digitalocean create [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--bastion-allowed-ips` | `[]` | IPv4 addresses or CIDRs allowed to reach the bastion over SSH, comma-separated (the platform's own egress is always allowed too; IPv6 and 0.0.0.0/0 are refused). Omit to keep the bastion reachable from anywhere (key-only SSH, rate-limited). Change it later with 'bastion allowed-ips'. |
+| `--bastion-allowed-ips` | `[]` | IPv4 addresses or CIDRs allowed to reach the bastion over SSH, comma-separated (the platform's own egress is always allowed too; IPv6 and 0.0.0.0/0 are refused). Omit to keep the bastion reachable from anywhere (key-only SSH, rate-limited), or pass `--bastion-ssh-restricted` to restrict it with no address of your own. Change it later with 'bastion allowed-ips'. |
 | `--bastion-size` |   | Bastion droplet size (server default: s-1vcpu-1gb) |
+| `--bastion-ssh-restricted` | `false` | Restrict the bastion's SSH to the platform and private networks with no address of your own (`--bastion-allowed-ips` restricts on its own, so this is for a bastion with no list). Add addresses later with 'bastion allowed-ips'. A platform that does not support it yet ignores it: check the result with 'bastion allowed-ips &lt;cluster&gt;'. |
 | `--control-plane-count` | `1` | Number of control plane nodes |
 | `--control-plane-size` |   | Control plane droplet size (server default: s-2vcpu-4gb) |
 | `--credential-id` |   | DigitalOcean API credential ID (required) |
@@ -3638,7 +3786,7 @@ ankra cluster digitalocean create [flags]
 | `--network-ip-range` |   | VPC IP range (optional). Left unset, the platform derives a /24 from the cluster id, so clusters in one account do not all ask for the same range; pass one only to pin it |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--region` |   | DigitalOcean region (required) |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--worker-count` | `1` | Number of worker nodes |
 | `--worker-size` |   | Worker droplet size (server default: s-2vcpu-4gb) |
 
@@ -5322,10 +5470,11 @@ ankra cluster gitops status [cluster_name] [flags]
 
 ## ankra cluster held-updates
 
-On a cluster that is production, or that nobody has confirmed is not production,
-Ankra holds every update of a platform add-on's version or image and raises a
-"held platform update" card on the cluster instead of applying it. Taking the
-card is how you accept one set of those updates without editing YAML.
+Ankra does not move a platform add-on of a running cluster to a newer version
+or image on its own. It holds each update and raises a "held platform update"
+card on the cluster instead of applying it. Taking the card is how you accept
+one set of those updates without editing YAML. A new cluster starts on the
+versions Ankra pins at the time.
 
 ## ankra cluster held-updates take
 
@@ -5531,23 +5680,36 @@ Find its node ID with 'nodes list'.
 
 ## ankra cluster hetzner bastion allowed-ips
 
-Replace the bastion/gateway's SSH source allowlist. Only the listed IPv4
-addresses or CIDRs, the platform's own egress addresses and private network
-sources can then reach port 22; every other source is dropped. The platform's
-egress is always added by the platform itself, so it can never be locked out.
+Show or replace the bastion/gateway's SSH source policy.
 
-The list you give is the complete new list: entries may be separated by
-spaces or commas. `--clear` removes the allowlist and makes the bastion
-reachable from anywhere again (key-only SSH, rate-limited). IPv6 entries and
+With no addresses and no flag it prints the stored policy and changes
+nothing: the sources the bastion is restricted to, that it is restricted to
+the platform and private networks only, or that it is reachable from
+anywhere.
+
+With addresses, only the listed IPv4 addresses or CIDRs, the platform's own
+egress addresses and private network sources can reach port 22; every other
+source is dropped. The platform's egress is always added by the platform
+itself, so it can never be locked out. The list you give is the complete new
+list: entries may be separated by spaces or commas. IPv6 entries and
 0.0.0.0/0 are refused; at most 64 entries.
 
-The platform applies the list through the bastion update operation reported
+`--platform-only` restricts the bastion to the platform and private networks
+with no address of your own. It needs a platform that supports it: on one
+that does not, the command refuses and changes nothing. `--clear` removes the
+restriction and makes the bastion reachable from anywhere again (key-only
+SSH, rate-limited). Neither flag takes addresses, and the two cannot be
+combined.
+
+The platform applies a change through the bastion update operation reported
 on success. Follow it with 'ankra cluster operations list &lt;operation_id&gt;'.
 
 Examples:
 
 ```bash
+ankra cluster hetzner bastion allowed-ips my-cluster
 ankra cluster hetzner bastion allowed-ips my-cluster 203.0.113.7 198.51.100.0/24
+ankra cluster hetzner bastion allowed-ips my-cluster --platform-only
 ankra cluster ovh bastion allowed-ips my-cluster --clear
 ```
 
@@ -5559,8 +5721,9 @@ ankra cluster hetzner bastion allowed-ips <cluster_id|name> [ip-or-cidr ...] [fl
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--clear` | `false` | Remove the allowlist: SSH from anywhere again |
+| `--clear` | `false` | Remove the restriction: SSH from anywhere again |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--platform-only` | `false` | Restrict SSH to the platform and private networks, with no address of your own |
 
 ## ankra cluster hetzner bastion diagnose
 
@@ -5735,8 +5898,9 @@ ankra cluster hetzner create [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--bastion-allowed-ips` | `[]` | IPv4 addresses or CIDRs allowed to reach the bastion over SSH, comma-separated (the platform's own egress is always allowed too; IPv6 and 0.0.0.0/0 are refused). Omit to keep the bastion reachable from anywhere (key-only SSH, rate-limited). Change it later with 'bastion allowed-ips'. |
+| `--bastion-allowed-ips` | `[]` | IPv4 addresses or CIDRs allowed to reach the bastion over SSH, comma-separated (the platform's own egress is always allowed too; IPv6 and 0.0.0.0/0 are refused). Omit to keep the bastion reachable from anywhere (key-only SSH, rate-limited), or pass `--bastion-ssh-restricted` to restrict it with no address of your own. Change it later with 'bastion allowed-ips'. |
 | `--bastion-server-type` |   | Bastion server type (server default: the cheapest x86 type the location can provision with at least 2 vCPU and 4 GB; see 'ankra cluster hetzner server-types') |
+| `--bastion-ssh-restricted` | `false` | Restrict the bastion's SSH to the platform and private networks with no address of your own (`--bastion-allowed-ips` restricts on its own, so this is for a bastion with no list). Add addresses later with 'bastion allowed-ips'. A platform that does not support it yet ignores it: check the result with 'bastion allowed-ips &lt;cluster&gt;'. |
 | `--control-plane-count` | `1` | Number of control plane nodes |
 | `--control-plane-server-type` |   | Control plane server type (server default: the cheapest x86 type the location can provision with at least 4 vCPU and 8 GB) |
 | `--credential-id` |   | Hetzner API credential ID (required) |
@@ -6651,7 +6815,34 @@ ankra cluster logs-ship status --cluster prod -o json
 
 ## ankra cluster managed
 
-Create, delete, stop and start, scale node pools, and upgrade cloud-managed Kubernetes clusters on DOKS, UpCloud UKS, GKE, OVH MKS, AKS, EKS, Scaleway Kapsule, and Ankra Cloud Kubernetes.
+Create, delete, stop and start, scale node pools, and upgrade cloud-managed Kubernetes clusters on DOKS, UpCloud UKS, GKE, OVH MKS, AKS, EKS, Scaleway Kapsule, Ankra Cloud Kubernetes, and TransIP Kubernetes (closed beta: answers not found until the transip_provider feature flag is on for your organisation).
+
+## ankra cluster managed control-plane
+
+Move an Ankra Cloud managed cluster to another control plane tier.
+
+```text
+production    three replicas, keeps the Kubernetes API up through the loss of one
+development   one replica, no control plane fee, not for production
+```
+
+Going to development drops the control plane to one replica, so the Kubernetes
+API is down whenever that replica is. The command asks before it sends that
+change; `--yes` answers for you. 'ankra cluster managed options `--provider`
+ankracloud_k8s' lists the tiers and their fees.
+
+```bash
+ankra cluster managed control-plane <cluster_id|name> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--provider` | `ankracloud_k8s` | Managed Kubernetes provider (only ankracloud_k8s offers control plane tiers) |
+| `--tier` |   | Control plane tier: development or production |
+| `-y`, `--yes` | `false` | Skip confirmation prompt |
 
 ## ankra cluster managed create
 
@@ -6677,7 +6868,7 @@ ankra cluster managed create [flags]
 | `--gitops-credential-name` |   | GitOps credential name (optional) |
 | `--gitops-repository` |   | GitOps repository URL (optional) |
 | `--kubernetes-version` |   | Kubernetes version (optional) |
-| `--location` |   | Region or zone for the cluster |
+| `--location` |   | Region or zone for the cluster (transip: the availability zone, e.g. ams0 or rtm0) |
 | `--maintenance-window` |   | AKS: planned maintenance window as &lt;Weekday&gt;:&lt;start-hour&gt;:&lt;hours&gt; in UTC, e.g. Saturday:22:4 |
 | `--name` |   | Cluster name |
 | `--network-cidr` |   | Ankra Cloud Kubernetes: CIDR of the network Ankra creates (server default 10.100.0.0/24) |
@@ -6690,16 +6881,20 @@ ankra cluster managed create [flags]
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--private-cluster` | `false` | AKS: private API server endpoint |
 | `--private-network-id` |   | Private network ID: required with `--provider` kapsule; optional with `--provider` ankracloud_k8s (default: Ankra creates ankra-&lt;name&gt;) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 | `--public-ipv4` | `true` | Ankra Cloud Kubernetes: give the API endpoint a public IPv4 address |
 | `--resource-group` |   | AKS: existing resource group to adopt (default: Ankra creates and owns ankra-&lt;name&gt;) |
 | `--sku-tier` |   | AKS: control-plane tier, Free (default), Standard (uptime SLA) or Premium |
 | `--vnet-subnet-id` |   | AKS: ARM id of the subnet every node pool joins (default: AKS-managed VNet) |
-| `--zone` |   | AKS: availability zone(s) for the initial pool, comma-separated (e.g. 1,2,3) |
+| `--zone` |   | AKS: availability zone(s) for the initial pool, comma-separated (e.g. 1,2,3); TransIP: the one availability zone of the initial pool (default: `--location`) |
 
 ## ankra cluster managed delete
 
-Delete a managed Kubernetes cluster
+Delete a managed Kubernetes cluster: its control plane, node pools and
+workloads are destroyed at the provider, and the cluster leaves Ankra.
+
+To take the cluster out of Ankra and keep it running at the provider, use
+`ankra cluster managed disconnect`.
 
 ```bash
 ankra cluster managed delete <cluster_id|name> [flags]
@@ -6711,7 +6906,27 @@ ankra cluster managed delete <cluster_id|name> [flags]
 |------|---------|-------------|
 | `--force` | `false` | Force delete even when cluster is in a non-idle state |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
+| `-y`, `--yes` | `false` | Skip confirmation prompt |
+
+## ankra cluster managed disconnect
+
+Remove a managed Kubernetes cluster from Ankra and leave it running at the
+provider, which keeps charging for it. It works for a cluster Ankra created and
+for an imported one, and the cluster can be imported again with
+`ankra cluster managed import`.
+
+```bash
+ankra cluster managed disconnect <cluster_id|name> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--force` | `false` | Disconnect even when the cluster is in a non-idle state |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 | `-y`, `--yes` | `false` | Skip confirmation prompt |
 
 ## ankra cluster managed discover
@@ -6728,7 +6943,7 @@ ankra cluster managed discover [flags]
 |------|---------|-------------|
 | `--credential-id` |   | Cloud credential ID |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 
 ## ankra cluster managed import
 
@@ -6748,7 +6963,7 @@ ankra cluster managed import [flags]
 | `--environment` |   | Environment: production, staging, development, testing, local, or a name of your own (server default: development) |
 | `--name` |   | Name for the cluster in Ankra (defaults to the provider-side name) |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 | `--provider-cluster-id` |   | Provider-side cluster ID (from discover) |
 
 ## ankra cluster managed node-pool
@@ -6775,11 +6990,11 @@ ankra cluster managed node-pool add <cluster_id|name> [flags]
 | `--os-disk-size-gb` | `0` | AKS: OS disk size in GB (at least 30) |
 | `--os-disk-type` |   | AKS: OS disk type, Managed or Ephemeral |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 | `--size` |   | Node pool size/plan |
 | `--spot` | `false` | AKS: run the pool on spot capacity (never the cluster's first pool) |
 | `--spot-max-price` | `0` | AKS: hourly spot price cap in USD (requires `--spot`; default: up to the on-demand price) |
-| `--zone` |   | AKS: availability zone(s), comma-separated (e.g. 1,2,3) |
+| `--zone` |   | AKS: availability zone(s), comma-separated (e.g. 1,2,3); TransIP: the pool's one availability zone (default: the zone the cluster's pools share) |
 
 ## ankra cluster managed node-pool delete
 
@@ -6794,7 +7009,7 @@ ankra cluster managed node-pool delete <cluster_id|name> <node_pool_name> [flags
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 | `-y`, `--yes` | `false` | Skip confirmation prompt |
 
 ## ankra cluster managed node-pool scale
@@ -6811,7 +7026,7 @@ ankra cluster managed node-pool scale <cluster_id|name> <node_pool_name> [flags]
 |------|---------|-------------|
 | `--count` | `0` | Target node count |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 
 ## ankra cluster managed node-pool update
 
@@ -6838,7 +7053,31 @@ ankra cluster managed node-pool update <cluster_id|name> <node_pool_name> [flags
 | `--count` | `0` | Target node count |
 | `--externally-managed` | `false` | Hand the pool's node count to something outside Ankra (true) or take it back (false); pass on its own |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
+
+## ankra cluster managed options
+
+List the locations, Kubernetes versions and node sizes a managed cluster
+create can name at a provider and, on Ankra Cloud Kubernetes, the control plane
+tiers with their fees. A tier marked early access is offered before general
+availability.
+
+`--credential-id` is optional with `--provider` ankracloud_k8s, which uses the
+organisation's built-in Ankra Cloud credential. `--region` narrows the sizes to
+one region.
+
+```bash
+ankra cluster managed options [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--credential-id` |   | Cloud credential ID (optional with `--provider` ankracloud_k8s) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
+| `--region` |   | Narrow the node sizes to one region |
 
 ## ankra cluster managed start
 
@@ -6854,7 +7093,27 @@ ankra cluster managed start <cluster_id|name> [flags]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
+
+## ankra cluster managed status
+
+Show a managed cluster's status at the provider: its state, Kubernetes
+version, API endpoint and node pools.
+
+On Ankra Cloud a cluster whose control plane waits for room to spread its
+replicas shows a Placement section: the state, since when, why, and how the
+wait is billed.
+
+```bash
+ankra cluster managed status <cluster_id|name> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 
 ## ankra cluster managed stop
 
@@ -6871,7 +7130,7 @@ ankra cluster managed stop <cluster_id|name> [flags]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 
 ## ankra cluster managed upgrade
 
@@ -6886,7 +7145,7 @@ ankra cluster managed upgrade <cluster_id|name> [flags]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s) |
+| `--provider` |   | Managed Kubernetes provider (doks, uks, gke, ovh_mks, aks, eks, kapsule, ankracloud_k8s, transip) |
 | `--version` |   | Target Kubernetes version |
 | `-y`, `--yes` | `false` | Skip confirmation prompt |
 
@@ -7490,7 +7749,7 @@ ankra cluster morpheus create [flags]
 | `--name` |   | Cluster name (required) |
 | `--network-id` | `0` | Morpheus network ID (required; see 'ankra cluster morpheus networks') |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--virtual-image-id` | `0` | Morpheus virtual image ID (optional) |
 | `--worker-count` | `1` | Number of worker nodes |
 | `--worker-plan-id` | `0` | Service plan ID for worker nodes (required) |
@@ -7828,7 +8087,7 @@ ankra cluster node-group add <cluster_id|name> [flags]
 | `--timeout` | `10m0s` | Maximum time to wait when `--wait` is set |
 | `--user-data-file` |   | Path to a cloud-init user-data file for the group (OVH clusters only). Applied verbatim at first boot by every instance the group ever creates, replacements included; Ankra sends no cloud-init of its own, so the document is not merged with anything. Max 65535 bytes. Use for provision-time disk layouts, e.g. carving a partition for LUKS before growpart runs |
 | `--wait` | `false` | Wait until the platform has recorded the change or refused it. It does not wait for the change to reach the nodes (nodes created, resized, drained or removed, labels and taints applied) or for nodes to become Ready: the platform does that afterwards in an operation, which 'ankra cluster operations list `--cluster` &lt;cluster&gt;' shows (default: submit and return immediately) |
-| `--zone` |   | Pin every node of the group to one zone of an UpCloud multi-zone cluster's pool (e.g. se-sto1). Pin the group when it runs zonal storage: an UpCloud volume cannot attach from another zone. Omitted spreads the group across the pool; refused on a single-zone cluster |
+| `--zone` |   | Pin every node of the group to one zone or location. On an UpCloud multi-zone cluster: a zone of the cluster's pool (e.g. se-sto1); pin the group when it runs zonal storage, since an UpCloud volume cannot attach from another zone. Omitted spreads the group across the pool; refused on a single-zone cluster. On a Hetzner cluster: a location in the network zone of the cluster's private network (fsn1, nbg1 or hel1 for eu-central), so the group runs on hardware in another location. Each node gets a public IPv4 of its own, closed inbound, so the group keeps its way out when the cluster's location loses its own; the load balancer stays in the cluster's location, and a volume attaches only in the location it was created in. Omitted places the group in the cluster's location |
 
 ## ankra cluster node-group autoscaling
 
@@ -7836,7 +8095,8 @@ Read or write the Cluster Autoscaler settings of a node group.
 
 When autoscaling is enabled, the Ankra-managed Cluster Autoscaler keeps the
 group's node count within [min, max] based on pod demand. Manual scaling
-stays allowed but is clamped into the same bounds.
+stays allowed inside the same bounds; 'node-group scale' to a count outside
+them is refused with exit 8 and names the bound to change.
 
 ## ankra cluster node-group autoscaling get
 
@@ -8086,6 +8346,10 @@ cluster says why. Give the blocking workloads eviction headroom (more replicas
 or a looser budget) and run the command again, or pass `--force-drain` to remove
 the node anyway without honouring its PodDisruptionBudget. `--force-drain`
 applies to this request only; use it only for a node you have decided to lose.
+
+On a group with autoscaling enabled, &lt;count&gt; must be inside its autoscaling
+min and max: a count outside them changes nothing and exits 8, naming the
+bound and the 'ankra cluster node-group autoscaling set' command that moves it.
 
 Examples:
 
@@ -8538,23 +8802,36 @@ Find its node ID with 'nodes list'.
 
 ## ankra cluster ovh bastion allowed-ips
 
-Replace the bastion/gateway's SSH source allowlist. Only the listed IPv4
-addresses or CIDRs, the platform's own egress addresses and private network
-sources can then reach port 22; every other source is dropped. The platform's
-egress is always added by the platform itself, so it can never be locked out.
+Show or replace the bastion/gateway's SSH source policy.
 
-The list you give is the complete new list: entries may be separated by
-spaces or commas. `--clear` removes the allowlist and makes the bastion
-reachable from anywhere again (key-only SSH, rate-limited). IPv6 entries and
+With no addresses and no flag it prints the stored policy and changes
+nothing: the sources the bastion is restricted to, that it is restricted to
+the platform and private networks only, or that it is reachable from
+anywhere.
+
+With addresses, only the listed IPv4 addresses or CIDRs, the platform's own
+egress addresses and private network sources can reach port 22; every other
+source is dropped. The platform's egress is always added by the platform
+itself, so it can never be locked out. The list you give is the complete new
+list: entries may be separated by spaces or commas. IPv6 entries and
 0.0.0.0/0 are refused; at most 64 entries.
 
-The platform applies the list through the bastion update operation reported
+`--platform-only` restricts the bastion to the platform and private networks
+with no address of your own. It needs a platform that supports it: on one
+that does not, the command refuses and changes nothing. `--clear` removes the
+restriction and makes the bastion reachable from anywhere again (key-only
+SSH, rate-limited). Neither flag takes addresses, and the two cannot be
+combined.
+
+The platform applies a change through the bastion update operation reported
 on success. Follow it with 'ankra cluster operations list &lt;operation_id&gt;'.
 
 Examples:
 
 ```bash
+ankra cluster hetzner bastion allowed-ips my-cluster
 ankra cluster hetzner bastion allowed-ips my-cluster 203.0.113.7 198.51.100.0/24
+ankra cluster hetzner bastion allowed-ips my-cluster --platform-only
 ankra cluster ovh bastion allowed-ips my-cluster --clear
 ```
 
@@ -8566,8 +8843,9 @@ ankra cluster ovh bastion allowed-ips <cluster_id|name> [ip-or-cidr ...] [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--clear` | `false` | Remove the allowlist: SSH from anywhere again |
+| `--clear` | `false` | Remove the restriction: SSH from anywhere again |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--platform-only` | `false` | Restrict SSH to the platform and private networks, with no address of your own |
 
 ## ankra cluster ovh bastion diagnose
 
@@ -8737,7 +9015,8 @@ ankra cluster ovh create [flags]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--availability-zones` | `[]` | Availability zones to spread the cluster across, in a 3-AZ region (e.g. eu-west-par-a,eu-west-par-b,eu-west-par-c). See 'ankra cluster ovh regions `--with-zones`'. Omitted leaves placement to OVH, which puts every node in one zone. More than one zone needs `--control-plane-count=3` for etcd quorum |
-| `--bastion-allowed-ips` | `[]` | IPv4 addresses or CIDRs allowed to reach the bastion over SSH, comma-separated (the platform's own egress is always allowed too; IPv6 and 0.0.0.0/0 are refused). Omit to keep the bastion reachable from anywhere (key-only SSH, rate-limited). Change it later with 'bastion allowed-ips'. |
+| `--bastion-allowed-ips` | `[]` | IPv4 addresses or CIDRs allowed to reach the bastion over SSH, comma-separated (the platform's own egress is always allowed too; IPv6 and 0.0.0.0/0 are refused). Omit to keep the bastion reachable from anywhere (key-only SSH, rate-limited), or pass `--bastion-ssh-restricted` to restrict it with no address of your own. Change it later with 'bastion allowed-ips'. |
+| `--bastion-ssh-restricted` | `false` | Restrict the bastion's SSH to the platform and private networks with no address of your own (`--bastion-allowed-ips` restricts on its own, so this is for a bastion with no list). Add addresses later with 'bastion allowed-ips'. A platform that does not support it yet ignores it: check the result with 'bastion allowed-ips &lt;cluster&gt;'. |
 | `--control-plane-count` | `1` | Number of control plane nodes |
 | `--control-plane-flavor-id` |   | Control plane instance flavor (server default: b3-16) |
 | `--credential-id` |   | OVH API credential ID (required) |
@@ -8762,7 +9041,7 @@ ankra cluster ovh create [flags]
 | `--network-vlan-id` | `0` | Network VLAN ID |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--region` |   | OVH Cloud region (required) |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--subnet-cidr` | `10.0.1.0/24` | Subnet CIDR |
 | `--worker-count` | `1` | Number of worker nodes |
 | `--worker-flavor-id` |   | Worker instance flavor (server default: b3-16) |
@@ -9365,16 +9644,26 @@ ankra cluster playground plans
 
 ## ankra cluster playground resize
 
-Move the playground's server to another Ankra Cloud plan in place. Ankra Cloud stops the server, moves it to the new plan and starts it again, so nothing on the playground answers for a few minutes (Ankra Cloud allows up to 30). Ankra Cloud bills the new plan to your Ankra Cloud account from the change. A plan the playground cannot move to is refused with the plans it can. A free trial keeps its size: add a payment method to your Ankra Cloud account and it becomes an ordinary playground you can resize. Requires permission to manage the organisation's billing.
+Move the playground to another Ankra Cloud plan in place. For a playground that runs on an Ankra Cloud dev cluster, Ankra Cloud stops its server, moves it to the new plan and starts it again, so nothing on the playground answers for a few minutes (Ankra Cloud allows up to 30). The server's disk grows to the new plan's disk with it. A playground that runs on Ankra Cloud Kubernetes cannot be resized yet, and the command says so. `ankra cluster playground status` shows which one a playground runs on. Ankra Cloud bills the new plan to your Ankra Cloud account from the change. A plan the playground cannot move to is refused with the plans it can. A free trial keeps its size: add a payment method to your Ankra Cloud account and it becomes an ordinary playground you can resize. Requires permission to manage the organisation's billing.
+
+`--disk` &lt;GB&gt; instead of `--size` grows the playground's disk without changing its plan, for a node that runs short of storage (pods evicted under disk pressure). Ankra Cloud grows the disk while the playground runs, then restarts its server so the node sees the new size; nothing on the playground answers for that restart, usually a minute. The disk only grows, and Ankra Cloud bills the disk beyond what the plan includes to your Ankra Cloud account.
 
 ```bash
 ankra cluster playground resize <cluster_id|name> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster playground resize my-playground --size starter-8c-16g
+ankra cluster playground resize my-playground --disk 160
 ```
 
 **Flags**
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--disk` | `0` | grow the playground's disk to this many GB without changing its plan, for example 160 |
 | `--size` |   | the Ankra Cloud plan to move to, for example starter-4c-8g |
 
 ## ankra cluster playground status
@@ -9512,6 +9801,49 @@ ankra cluster power-schedules update <schedule_id> [flags]
 | `--preserve-state` |   | For delete_resources stop schedules: omit to capture the cluster's state (an encrypted etcd snapshot the next start restores) whenever the provider and distribution support it; 'false' to tear down without it; 'true' to state the default explicitly. On update, omitting it keeps the schedule's current choice |
 | `--stop-mode` |   | How a stop schedule stops the cluster: delete_resources (default on create; terminates the VMs), scale_to_zero (deletes the worker servers at every stop and creates new ones at start: data on their own disks is lost; the control plane and etcd, cloud volumes and addresses are kept and keep billing) or pause (powers every server off and keeps it with its disks; k3s on Hetzner, UpCloud and DigitalOcean, and what a stop always does on AWS and Scaleway). pause saves no compute cost on Hetzner, DigitalOcean or UpCloud, which bill a powered-off server in full; use scale_to_zero or delete_resources to save. On update, omitting it keeps the schedule's current mode |
 | `--timezone` |   | IANA timezone the cron expression is evaluated in, e.g. Europe/Stockholm (default UTC) |
+
+## ankra cluster provider-status
+
+Show the open incidents the cluster's cloud provider lists on its own public
+status page for the cluster's region and the zones its machines are in. When a
+cluster loses its agent or its nodes, this answers whether the provider itself
+reports an outage there.
+
+An incident matches on a zone when it names a zone one of the cluster's
+machines is in, and on the region when it names the cluster's region. Ankra
+never guesses a zone: when a machine has no recorded zone, an incident in a
+zone of the cluster's region matches on the region and says the zone is not
+known. An incident the page scopes to the whole provider is listed as
+provider-wide.
+
+When the status page cannot be read, does not list the cluster's region and
+zones, or Ankra has none recorded for the cluster, the answer says so: an
+empty list then means the provider's status could not be checked, not that it
+reports nothing. Status pages are read for
+OVHcloud, UpCloud, DigitalOcean and Scaleway; for other providers the read
+says there is no status page Ankra reads, and for a managed Kubernetes
+cluster that Ankra does not read where its nodes run yet. The platform caches
+each page for a few minutes.
+
+Left out, the cluster is `--cluster` or the one 'ankra cluster select' saved.
+Needs clusters.read.
+
+```bash
+ankra cluster provider-status [cluster] [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster provider-status prod-multi-az
+ankra cluster provider-status --cluster prod-multi-az -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 
 ## ankra cluster provision
 
@@ -9770,7 +10102,7 @@ ankra cluster proxmox create [flags]
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--placement-nodes` | `[]` | Two or more host nodes for host-spread placement (comma-separated or repeated; optional) |
 | `--site-public-ip` |   | Public address other sites dial this cluster's bastion on for the overlay (required with `--network-mode` wireguard_mesh); the site forwards the overlay UDP port range from it to the bastion |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--storage` |   | Storage for VM disks (default local-lvm; see 'ankra cluster proxmox storages') |
 | `--template` |   | VM template name (optional). Omitted, Ankra clones its own template, ankra-ubuntu-24-04, which saving the Proxmox credential builds, and refuses the create when that template is not on the node; it never picks one of your own templates unless you name it |
 | `--worker-count` | `1` | Number of worker nodes |
@@ -10348,7 +10680,7 @@ ankra cluster scaleway create [flags]
 | `--region` |   | Scaleway region, e.g. fr-par (required) |
 | `--retention-policy` |   | Teardown policy for volumes and load balancers: retain or delete (server default: retain) |
 | `--runtime-credential-id` |   | Scaleway credential for the in-cluster CCM/CSI (defaults to the provisioning credential) |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--worker-count` | `0` | Default-pool worker count (server default: 1) |
 | `--worker-type` |   | Worker commercial type (server default: DEV1-M) |
 | `--zone` |   | Scaleway zone in that region, e.g. fr-par-1 (required) |
@@ -10786,7 +11118,7 @@ ankra cluster scaleway preflight [flags]
 | `--region` |   | Scaleway region, e.g. fr-par (required) |
 | `--retention-policy` |   | Teardown policy for volumes and load balancers: retain or delete (server default: retain) |
 | `--runtime-credential-id` |   | Scaleway credential for the in-cluster CCM/CSI (defaults to the provisioning credential) |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--worker-count` | `0` | Default-pool worker count (server default: 1) |
 | `--worker-type` |   | Worker commercial type (server default: DEV1-M) |
 | `--zone` |   | Scaleway zone in that region, e.g. fr-par-1 (required) |
@@ -11059,6 +11391,34 @@ ankra cluster stacks deploy-draft <stack name> [flags]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster stacks discard-draft
+
+Discard the pending draft of a stack on the active cluster. Nothing is deployed or removed from the cluster: a stack that is already deployed keeps running as it is, and a stack that exists only as a draft is gone, which frees its name.
+
+Review the draft first with 'ankra cluster stacks show-draft &lt;stack name&gt;'. The command asks before it discards; pass `--yes` to skip the question, which a run with no terminal needs.
+
+Ankra keeps a draft an AI conversation is working on, or has just written: the command then says so and exits 8 with nothing discarded. Discarding one of those needs `--force`.
+
+```bash
+ankra cluster stacks discard-draft <stack name> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster stacks discard-draft shop --cluster staging
+ankra cluster stacks discard-draft shop --cluster staging --yes -o json
+ankra cluster stacks discard-draft shop --cluster staging --force
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--force` | `false` | Discard a draft an AI conversation is working on or has just written, which Ankra otherwise keeps |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `-y`, `--yes` | `false` | Discard without asking for confirmation |
 
 ## ankra cluster stacks history
 
@@ -11507,6 +11867,7 @@ backup.
 **Examples**
 
 ```bash
+ankra cluster state-snapshots list
 ankra cluster state-snapshots retention
 ankra cluster state-snapshots retention --days 30 --cluster prod
 ```
@@ -11535,6 +11896,46 @@ ankra cluster ankracloud start prod --restore-snapshot-id <id>
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster state-snapshots list
+
+List the etcd state snapshots of a cluster Ankra provisions, newest first.
+
+Each row says what took the snapshot (a stop, the power schedule, the routine
+backup, a capture before a control-plane upgrade, or the seed of an upgrade
+rehearsal), the Kubernetes version it holds (and the one a pre-upgrade capture's
+hop upgrades to), when it was captured, its size, and where it is kept.
+
+VERIFIED says whether the capture was read back from the vault before it was
+marked captured. Only the captures taken before an upgrade and the rehearsal
+seeds are read back today; the others read "not read back".
+
+RESTORABLE says whether a start of the cluster accepts the snapshot as
+`--restore-snapshot-id`; the reasons for the captured ones it does not accept are
+listed under the table. A start can still refuse one the cluster's own state
+rules out.
+
+A value this CLI does not know (a trigger a newer platform adds, say) is shown
+as the platform sent it. -o json prints the platform's answer as it is.
+
+```bash
+ankra cluster state-snapshots list [--limit N] [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster state-snapshots list
+ankra cluster state-snapshots list --cluster prod --limit 200
+ankra cluster state-snapshots list -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--limit` | `50` | How many snapshots to list (1-200) |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 
 ## ankra cluster state-snapshots retention
@@ -11781,23 +12182,36 @@ Find its node ID with 'nodes list'.
 
 ## ankra cluster upcloud bastion allowed-ips
 
-Replace the bastion/gateway's SSH source allowlist. Only the listed IPv4
-addresses or CIDRs, the platform's own egress addresses and private network
-sources can then reach port 22; every other source is dropped. The platform's
-egress is always added by the platform itself, so it can never be locked out.
+Show or replace the bastion/gateway's SSH source policy.
 
-The list you give is the complete new list: entries may be separated by
-spaces or commas. `--clear` removes the allowlist and makes the bastion
-reachable from anywhere again (key-only SSH, rate-limited). IPv6 entries and
+With no addresses and no flag it prints the stored policy and changes
+nothing: the sources the bastion is restricted to, that it is restricted to
+the platform and private networks only, or that it is reachable from
+anywhere.
+
+With addresses, only the listed IPv4 addresses or CIDRs, the platform's own
+egress addresses and private network sources can reach port 22; every other
+source is dropped. The platform's egress is always added by the platform
+itself, so it can never be locked out. The list you give is the complete new
+list: entries may be separated by spaces or commas. IPv6 entries and
 0.0.0.0/0 are refused; at most 64 entries.
 
-The platform applies the list through the bastion update operation reported
+`--platform-only` restricts the bastion to the platform and private networks
+with no address of your own. It needs a platform that supports it: on one
+that does not, the command refuses and changes nothing. `--clear` removes the
+restriction and makes the bastion reachable from anywhere again (key-only
+SSH, rate-limited). Neither flag takes addresses, and the two cannot be
+combined.
+
+The platform applies a change through the bastion update operation reported
 on success. Follow it with 'ankra cluster operations list &lt;operation_id&gt;'.
 
 Examples:
 
 ```bash
+ankra cluster hetzner bastion allowed-ips my-cluster
 ankra cluster hetzner bastion allowed-ips my-cluster 203.0.113.7 198.51.100.0/24
+ankra cluster hetzner bastion allowed-ips my-cluster --platform-only
 ankra cluster ovh bastion allowed-ips my-cluster --clear
 ```
 
@@ -11809,8 +12223,9 @@ ankra cluster upcloud bastion allowed-ips <cluster_id|name> [ip-or-cidr ...] [fl
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--clear` | `false` | Remove the allowlist: SSH from anywhere again |
+| `--clear` | `false` | Remove the restriction: SSH from anywhere again |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--platform-only` | `false` | Restrict SSH to the platform and private networks, with no address of your own |
 
 ## ankra cluster upcloud bastion diagnose
 
@@ -11979,8 +12394,9 @@ ankra cluster upcloud create [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--bastion-allowed-ips` | `[]` | IPv4 addresses or CIDRs allowed to reach the bastion over SSH, comma-separated (the platform's own egress is always allowed too; IPv6 and 0.0.0.0/0 are refused). Omit to keep the bastion reachable from anywhere (key-only SSH, rate-limited). Change it later with 'bastion allowed-ips'. |
+| `--bastion-allowed-ips` | `[]` | IPv4 addresses or CIDRs allowed to reach the bastion over SSH, comma-separated (the platform's own egress is always allowed too; IPv6 and 0.0.0.0/0 are refused). Omit to keep the bastion reachable from anywhere (key-only SSH, rate-limited), or pass `--bastion-ssh-restricted` to restrict it with no address of your own. Change it later with 'bastion allowed-ips'. |
 | `--bastion-plan` |   | Bastion plan (server default: STARTER-1xCPU-1GB) |
+| `--bastion-ssh-restricted` | `false` | Restrict the bastion's SSH to the platform and private networks with no address of your own (`--bastion-allowed-ips` restricts on its own, so this is for a bastion with no list). Add addresses later with 'bastion allowed-ips'. A platform that does not support it yet ignores it: check the result with 'bastion allowed-ips &lt;cluster&gt;'. |
 | `--cni` |   | CNI plugin: flannel, calico, or cilium (optional; the platform default is used when omitted) |
 | `--control-plane-count` | `1` | Number of control plane nodes |
 | `--control-plane-plan` |   | Control plane plan (server default: PREMIUM-2xCPU-4GB) |
@@ -12003,7 +12419,7 @@ ankra cluster upcloud create [flags]
 | `--network-ip-range` |   | Private network IP range (optional). Left unset, the platform derives a 10.x.y.0/24 from the cluster id and does not check it against your UpCloud account; set this flag when that range is already taken by one of your private networks. A range you pass is checked against your account's private networks in every zone, and one that overlaps is refused |
 | `--network-mode` |   | Network mode: private_network or wireguard_mesh. Derived when omitted (wireguard_mesh for a multi-zone pool). Pass wireguard_mesh on a single-zone kubeadm cluster to make it mesh-capable so zones can be added later with 'ankra cluster upcloud zones'; a mesh cannot be retrofitted |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--ssh-key-credential-id` |   | SSH key credential ID (required) |
+| `--ssh-key-credential-id` |   | SSH key credential ID to authorise on the servers (optional: Ankra reaches them with its own key; add yours later with 'ankra cluster ssh-keys set &lt;cluster&gt; `--ssh-key-credential-ids` &lt;id&gt;') |
 | `--worker-count` | `1` | Number of worker nodes |
 | `--worker-plan` |   | Worker plan (server default: PREMIUM-2xCPU-4GB) |
 | `--zone` |   | UpCloud zone (required); the primary zone of a multi-zone cluster (bastion, first control plane, default network) |
@@ -12690,6 +13106,163 @@ ankra cluster upgrade preflight <cluster_id|name> <target_version> [flags]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster upgrade rehearsals
+
+List the upgrade rehearsals of a cluster, newest first.
+
+A rehearsal is live while it is queued, running, kept or tearing down, and ends
+finished, failed or cancelled. 'rehearsals get' shows one, 'rehearsals report' reads
+its report and 'rehearsals cancel' stops it. None of these show the twin cluster: it
+runs in Ankra's rehearsal account.
+
+Exit codes: 0 success, 3 the cluster is not found or rehearsals are not enabled for the
+organisation, 7 a missing permission (clusters.read).
+
+Examples:
+
+```bash
+ankra cluster upgrade rehearsals my-cluster
+ankra cluster upgrade rehearsals my-cluster -o json
+```
+
+```bash
+ankra cluster upgrade rehearsals <cluster_id|name> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster upgrade rehearsals cancel
+
+Stop an upgrade rehearsal. The twin is torn down on the platform's next pass and the
+rehearsal ends cancelled, without a verdict. Asks first; `--yes` answers for you.
+
+Exit codes: 0 the cancel was recorded, 1 the rehearsal already ended, 3 the cluster or
+rehearsal is not found or rehearsals are not enabled, 4 declined, 7 a missing permission
+(clusters.operate).
+
+Examples:
+
+```bash
+ankra cluster upgrade rehearsals cancel my-cluster 0b7c4d52-5f6a-4b8c-9d0e-1f2a3b4c5d6e --yes
+```
+
+```bash
+ankra cluster upgrade rehearsals cancel <cluster_id|name> <rehearsal_id> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `-y`, `--yes` | `false` | cancel without asking |
+
+## ankra cluster upgrade rehearsals get
+
+Show one upgrade rehearsal of a cluster: its status and phase, the versions it steps
+through, its verdict once it has a report, its estimated and actual cost to Ankra, who
+started it and why, and when its twin is torn down at the latest.
+
+Exit codes: 0 success, 3 the cluster or rehearsal is not found or rehearsals are not
+enabled for the organisation, 7 a missing permission (clusters.read).
+
+Examples:
+
+```bash
+ankra cluster upgrade rehearsals get my-cluster 0b7c4d52-5f6a-4b8c-9d0e-1f2a3b4c5d6e
+ankra cluster upgrade rehearsals get my-cluster 0b7c4d52-5f6a-4b8c-9d0e-1f2a3b4c5d6e -o json
+```
+
+```bash
+ankra cluster upgrade rehearsals get <cluster_id|name> <rehearsal_id> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster upgrade rehearsals report
+
+Show the report of an upgrade rehearsal: the verdict, every hop and phase, what was
+not checked, the twin's isolation and the proof that it was torn down.
+
+Without -o it prints the page the platform renders from the report; -o json or -o yaml
+print the report itself.
+
+Exit codes: 0 success, 3 the cluster or rehearsal is not found or rehearsals are not
+enabled, 7 a missing permission (clusters.read), 9 the rehearsal has not written its
+report yet (it is still running; try again later).
+
+Examples:
+
+```bash
+ankra cluster upgrade rehearsals report my-cluster 0b7c4d52-5f6a-4b8c-9d0e-1f2a3b4c5d6e
+ankra cluster upgrade rehearsals report my-cluster 0b7c4d52-5f6a-4b8c-9d0e-1f2a3b4c5d6e -o json
+```
+
+```bash
+ankra cluster upgrade rehearsals report <cluster_id|name> <rehearsal_id> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster upgrade rehearse
+
+Rehearse a Kubernetes upgrade of a cluster on a twin Ankra builds from it.
+
+The twin runs in Ankra's own rehearsal account, never in your organisation, and the
+organisation is not charged for it. It is built at the cluster's current version, seeded
+from the cluster's last state capture, quarantined (no egress, no load balancers, no
+GitOps, no sync back), then upgraded one minor at a time to &lt;target_version&gt;, verified
+after every hop, reported on and torn down. The cluster itself is never changed.
+
+The command first shows the estimate: the version path from the release the control
+planes were observed to run, the twin's servers, the expected hours, what it costs Ankra
+and when the twin is torn down at the latest. It then asks before starting; `--yes` answers
+for you, and without a terminal `--yes` is required. `--reason` is recorded as the
+organisation's consent to copy the cluster's state into the rehearsal account, and is
+required to start one.
+
+Starting a rehearsal needs clusters.operate on the cluster and a member of the
+organisation: an API token of a service account cannot consent to one. Follow it with
+'ankra cluster upgrade rehearsals get &lt;cluster_id|name&gt; &lt;rehearsal_id&gt;'.
+
+Exit codes: 0 started (or estimated, with `--estimate-only`), 2 a missing `--reason` or no
+terminal to confirm on, 3 the cluster is not found or rehearsals are not enabled for the
+organisation, 4 the start was declined, 7 a missing permission, 8 the platform refused to
+rehearse this cluster or target (nothing was started).
+
+Examples:
+
+```bash
+ankra cluster upgrade rehearse my-cluster v1.34 --estimate-only
+ankra cluster upgrade rehearse my-cluster v1.34.2 --reason "rehearse before the Friday window"
+ankra cluster upgrade rehearse my-cluster v1.34.2 --reason "nightly check" --yes -o json
+```
+
+```bash
+ankra cluster upgrade rehearse <cluster_id|name> <target_version> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--estimate-only` | `false` | show the estimate and start nothing |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--reason` |   | why the rehearsal is run; recorded as the organisation's consent (required unless `--estimate-only`) |
+| `-y`, `--yes` | `false` | start without asking |
 
 ## ankra cluster upgrade rollback-record
 
