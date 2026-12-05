@@ -9,7 +9,7 @@ import { YouTube } from "/snippets/youtube.jsx";
 Applications take you from source code to a deployable workload. Connect an application's Git repository and Ankra analyzes it, generates the packaging it's missing, and opens a pull request in your repository, unless it finds nothing there it can build and keep running. Once merged, CI builds and publishes a container image that you can deploy to a cluster.
 
 <Note>
-Applications connect to **GitHub** repositories and use a [GitHub credential](/integrations/github). By default the generated CI/CD pipeline pushes the container image to your organisation's private Ankra registry; if you already run your own registry, [declare it](#using-your-own-registry) and Ankra publishes to and reads from it instead.
+Applications connect to **GitHub** repositories through a [GitHub credential](/integrations/github), or to **Bitbucket Cloud** repositories through a [Bitbucket Cloud connection](/integrations/bitbucket-cloud#applications), which always build on Ankra Pipelines and differ from GitHub in a few places that page lists. By default the generated CI/CD pipeline pushes the container image to your organisation's private Ankra registry; if you already run your own registry, [declare it](#using-your-own-registry) and Ankra publishes to and reads from it instead.
 </Note>
 
 <Tip>
@@ -35,7 +35,7 @@ flowchart LR
 
 <Steps>
   <Step title="Connect a repository">
-    **Applications → Add an application** opens **What are you shipping?**. Choose a **Repository connection** (or **Connect GitHub** first), find and pick the **Repository**, then give the **Application name** and pick the **Branch** from the repository's own branch list.
+    **Applications → Add an application** opens **What are you shipping?**. Choose a **Repository connection**, GitHub or Bitbucket Cloud (or **Connect GitHub** first), find and pick the **Repository**, then give the **Application name** and pick the **Branch** from the repository's own branch list.
   </Step>
   <Step title="Analyze and generate">
     Ankra inspects the repository, detects the language and framework, and generates the artifacts it needs: a Dockerfile, Kubernetes manifests, and a CI/CD workflow.
@@ -107,6 +107,8 @@ To build with Ankra Pipelines anyway, convert the application with `ankra applic
 A `Chart.yaml` in the repository tells Ankra how the application deploys, and the setup pull request names the chart under **Your Helm chart is the deploy source**. Manifests under `.ankra/manifests/` would declare the same objects your chart owns, so if the setup pull request adds any, do not merge them beside the chart.
 
 When the repository holds several charts, Ankra takes the one whose directory is named after the application, then the one nearest the repository root, then the first in alphabetical order. Charts kept side by side, as in `deploy/charts/<name>/`, are each considered. A chart inside another chart's `charts/` directory is that chart's dependency and is never taken, nor is a chart under `testdata/`, `vendor/` or `node_modules/`.
+
+When the repository releases its charts with its own workflow, list each of them under `charts:` in `.ankra/ankra.yaml`, as [Charts](/reference/application-descriptor#charts) explains. The application then shows each chart as one of its [components](/platform/application-page#components), with every add-on installed from it and its health. Ankra shows those add-ons and never offers to uninstall them.
 
 Ankra cannot deploy a chart from an application repository yet. To deploy through Ankra, commit the manifests you want under `.ankra/manifests/` (`helm template` renders them from the chart) and run the setup again, or install the chart as an [add-on](/platform/addon-catalog).
 
@@ -399,6 +401,68 @@ On a monorepo, a component may declare its own `image_registry` to publish into 
 Publish readiness, the deploy gate, image tag listings, container scanning, and preview demos all resolve the declared registry, so an application whose images live outside Ankra reports what is actually published rather than staying blocked on an artifact that was never going to appear in Ankra's own project.
 
 Running Harbor yourself? [Harbor as your application registry](/guides/harbor-registry) covers the operator's side: which credential does what, which Harbor releases let a robot administer robots and when the credential must be a Harbor user, how to check the minted robot from Harbor's own API, and how the pull secret reaches every cluster and namespace the application deploys to.
+
+### Amazon ECR
+
+An application can publish to an Amazon ECR registry in your own AWS account, so its images and its build cache stay in your region. Ankra Pipelines builds the image, keeps the layer cache in the same registry, publishes `sha-<7>` there, and clusters pull it from there.
+
+1. Create an IAM user for Ankra with the policy below, and an access key for it.
+2. Store the key as a registry credential: the access key id is the username, the secret access key the password. Ankra keeps it with your other credentials and never shows it again.
+3. Declare the registry on the application, as `oci://<account>.dkr.ecr.<region>.amazonaws.com/<namespace>`.
+
+```bash
+printf '%s' "$AWS_SECRET_ACCESS_KEY" | ankra helm credentials create \
+  --name commerce-ecr --username "$AWS_ACCESS_KEY_ID" --password-stdin
+
+ankra application registry set <application-id> \
+  --url oci://123456789012.dkr.ecr.ap-south-1.amazonaws.com/commerce \
+  --credential commerce-ecr
+```
+
+ECR does not take the access key as a registry password. Ankra exchanges it for an ECR token whenever it logs in: for each build's push and cache, for the publish step, and for the pull Secret on each cluster, which Ankra writes again every six hours because an ECR token lasts twelve. The access key never reaches a build or a cluster. A pasted token with the username `AWS` is not enough here: Ankra reads published images only with an access key, so deploys stay blocked.
+
+ECR creates no repository on push, so before a build runs Ankra creates the three it uses, with ECR's default settings: `<namespace>/ankra-ci/<repository>` for the built image, `<namespace>/ankra-ci/<repository>/cache` for the layer cache, and `<namespace>/<repository>` for the published image, where `<repository>` follows `<namespace>/` in the image repository **Settings → Registry** lists. When the policy does not allow `ecr:CreateRepository`, create them yourself; a build that needs a missing one stops and names the permission.
+
+The publish step copies the built image into the application's repository without uploading its layers again. ECR allows that only once blob mounting is on for the account and region, and only between repositories with the same encryption setting:
+
+```bash
+aws ecr put-account-setting --name BLOB_MOUNTING --value ENABLED --region ap-south-1
+```
+
+The minimal policy, with your region, account and namespace:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ecr:DescribeRepositories",
+        "ecr:CreateRepository",
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:InitiateLayerUpload",
+        "ecr:UploadLayerPart",
+        "ecr:CompleteLayerUpload",
+        "ecr:PutImage",
+        "ecr:BatchGetImage",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:DescribeImages"
+      ],
+      "Resource": "arn:aws:ecr:ap-south-1:123456789012:repository/commerce/*"
+    }
+  ]
+}
+```
+
+<Note>
+An ECR token works in one region, so use one credential per region when an application's components publish to ECR registries in different regions.
+</Note>
 
 ### Robot accounts
 
@@ -708,8 +772,8 @@ The pull request review and your organisation's review rules are set per applica
 ## Prerequisites
 
 <Steps>
-  <Step title="Connect GitHub">
-    Add a [GitHub credential](/integrations/github) with access to the application's repository. The Ankra GitHub App needs permission to open pull requests, commit workflow files, and manage Actions secrets. Ankra installs the Ankra registry credentials on the repository automatically; for [your own registry](#using-your-own-registry) you set the login secrets yourself.
+  <Step title="Connect your Git host">
+    Add a [GitHub credential](/integrations/github) with access to the application's repository, or a [Bitbucket Cloud connection](/integrations/bitbucket-cloud#applications) whose account can read and push to it. The Ankra GitHub App needs permission to open pull requests, commit workflow files, and manage Actions secrets. On GitHub, Ankra installs the Ankra registry credentials on the repository automatically; for [your own registry](#using-your-own-registry) you set the login secrets yourself.
   </Step>
   <Step title="Have a target cluster">
     Make sure you have a [cluster](/guides/import-cluster) with the [agent](/concepts/cluster-agent) connected to deploy onto.
