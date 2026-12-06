@@ -1,0 +1,111 @@
+---
+title: Ankra Cloud Router Firewall and Static Routes
+description: Filter what an Ankra Cloud router forwards with its firewall, and send IPv4 prefixes on to a VPN or firewall server on one of its networks with static routes.
+---
+
+An Ankra Cloud [router](https://cloud.ankra.app/docs/concepts/private-networks#routers) joins your private networks and, with NAT on, gives them their IPv4 path to the internet. This page covers two things you set on a router: its **firewall**, which filters what the router forwards, and its **static routes**, which send traffic for other networks on to a server you run.
+
+Both are on the router's page in the [Ankra Cloud console](https://cloud.ankra.app), as the **Firewall** and **Static routes** cards, and in the [`ankra-cloud` CLI](https://cloud.ankra.app/docs/cli), the [Ankra Cloud API](https://cloud.ankra.app/docs/api), the [Ankra Cloud MCP tools](https://cloud.ankra.app/docs/mcp) and the [Terraform provider](https://cloud.ankra.app/docs/terraform).
+
+## Before you start
+
+- **An Ankra Cloud account**, with the `ankra-cloud` CLI signed in or an API token from **Settings** in the console, exported as `ANKRA_CLOUD_TOKEN`.
+- **A router** with the private networks you want to filter or route attached.
+- Reading a router's firewall and static routes takes the `read` permission; changing them takes `operate`.
+
+## Router firewall
+
+A router's firewall filters two kinds of traffic:
+
+- **Outbound** - connections that leave the router's private networks, to the internet or anywhere else outside them.
+- **Inbound** - connections from outside that are for one of the router's networks, including those to a floating IP that reaches a server behind the router.
+
+Traffic between two networks of the same router is never filtered by the router. Each server's own [firewall](https://cloud.ankra.app/docs/concepts/floating-ips-and-firewalls#firewalls) does that.
+
+### How the rules apply
+
+- Each direction has a default, `accept` or `drop`.
+- Up to **500 rules**, of IPv4 and IPv6, apply in order to the first packet of a connection. The first rule that matches decides; when none matches, the direction's default does.
+- Established and related traffic is always allowed, so replies to an allowed connection come back. So are ICMPv6 neighbour discovery and packet-too-big, and ICMP fragmentation-needed.
+- Inbound rules see a connection after destination NAT: one to a floating IP is matched on the private address it reaches, not on the floating IP.
+- A router that never had a firewall has the open one: both defaults `accept`, no rules, revision `0`.
+
+Each rule has these fields:
+
+| Field | Values |
+|---|---|
+| `direction` | `inbound` or `outbound` |
+| `action` | `accept` or `drop` |
+| `protocol` | `tcp`, `udp`, `icmp`, or empty for any. `icmp` is ICMP on IPv4 and ICMPv6 on IPv6. |
+| `source_cidr` | An IPv4 or IPv6 address or CIDR the connection comes from, or empty for any |
+| `destination_cidr` | An address or CIDR the connection goes to, of the same family as the source, or empty for any |
+| `port_start`, `port_end` | The destination port range, `tcp` and `udp` only. `0` is any port; `port_end` `0` with `port_start` set is that one port. |
+| `comment` | Free text, at most 255 characters |
+
+A rule with an IPv4 address matches IPv4 only, one with an IPv6 address IPv6 only, and one with neither matches both families.
+
+### Set the firewall
+
+The firewall is replaced as a whole. This one lets only HTTPS in, to one server, and keeps outbound SMTP from leaving the router's networks:
+
+```json router-firewall.json
+{
+  "default_inbound": "drop",
+  "default_outbound": "accept",
+  "rules": [
+    { "direction": "inbound", "action": "accept", "protocol": "tcp", "source_cidr": "", "destination_cidr": "10.40.0.10/32", "port_start": 443, "port_end": 443, "comment": "web" },
+    { "direction": "outbound", "action": "drop", "protocol": "tcp", "source_cidr": "", "destination_cidr": "", "port_start": 25, "port_end": 25, "comment": "no direct SMTP" }
+  ]
+}
+```
+
+```bash
+ankra-cloud routers firewall get <router-id>
+ankra-cloud routers firewall get <router-id> -o json > router-firewall.json
+ankra-cloud routers firewall set <router-id> --file router-firewall.json --wait
+```
+
+On the API, `GET /v1/routers/{id}/firewall` reads it and `PUT /v1/routers/{id}/firewall` replaces it. In the console, edit the rules in the router's **Firewall** card and choose **Save firewall**. In Terraform it is the `ankracloud_router_firewall` resource, and destroying the resource removes the firewall.
+
+- **Changes apply within seconds**, once the zone's gateways have the new firewall. A change that makes the firewall stricter also ends the router's established connections, which reconnect if the new rules allow them.
+- **Concurrent changes are refused, not lost.** The firewall carries a `revision` that counts its replacements. Send the `revision` you read with the replacement, as the JSON `get -o json` prints does, and a change made by someone else in between makes yours fail with `409` `revision_conflict`, with nothing changed. Leave `revision` out to replace whatever is there.
+- **Remove the firewall** by sending the open one: no rules and both defaults `accept`.
+
+### Floating IPs that become the server's own address
+
+In zones where a floating IP becomes the server's own public IPv4, today `se-sto1`, traffic to that address does not pass the tenant router, so the router firewall's inbound rules do not apply to it. The API marks these floating IPs with `requires_restart: true`. Filter that traffic with the [server's firewall](https://cloud.ankra.app/docs/concepts/floating-ips-and-firewalls#firewalls) instead. See [Floating IPs in Stockholm](https://cloud.ankra.app/docs/concepts/floating-ips-and-firewalls#floating-ips-in-stockholm).
+
+## Static routes
+
+A static route sends what the router forwards to an IPv4 destination prefix on to a **next hop**: a server on one of the router's private networks, such as a VPN or firewall appliance that reaches another network.
+
+```bash
+ankra-cloud routers static-routes add <router-id> --destination 10.50.0.0/16 --next-hop 10.0.0.10 --wait
+ankra-cloud routers static-routes list <router-id>
+ankra-cloud routers static-routes delete <router-id> --route <route-id> --wait
+```
+
+On the API they are `GET` and `POST /v1/routers/{id}/static-routes` and `DELETE /v1/routers/{id}/static-routes/{route}`. In the console, use the router's **Static routes** card and **Add route**. In Terraform each route is an `ankracloud_router_static_route` resource.
+
+- **Up to 100 static routes per router**, one per destination. A second route to the same destination answers `409`.
+- **The longest prefix wins.** A destination may lie inside another route's, and the more specific route is used for it.
+- **The destination** is an IPv4 prefix without host bits, such as `10.50.0.0/16` or `203.0.113.7/32`. It may not overlap the router's own networks, the reserved ranges (`0.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`) or the zone's public address ranges. `0.0.0.0/0` is the router's own default route.
+- **The next hop** is the address of one of your servers on one of the router's networks: attach the server first. It is never the router's gateway address, the gateways' own addresses (the second and third host of the network), the network address or the broadcast address. The route follows the address, not the server: if another server takes the address, the route leads to that one.
+- **The next hop may answer for the prefix.** The server holding the next hop may send from the destination prefix on that network, so replies need no NAT. It may not on its other networks, and deleting the route takes the permission away.
+- Static routes are **IPv4 only** and **cost nothing**.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Replacing the firewall answers `409` `revision_conflict` | Someone changed the firewall since you read it. Read it again, apply your change to that, and send it with the new `revision`. |
+| Replacing the firewall answers `409` `gateways_not_ready` | The router's zone cannot apply router firewalls yet, for example during an upgrade. Try again later. Sending the open firewall, to remove it, is always accepted. |
+| Inbound rules do not stop traffic to a floating IP in `se-sto1` | That floating IP is the server's own address and its traffic does not pass the router. Use the server's firewall. |
+| Adding a static route answers `400` | The destination has host bits set or overlaps the router's networks, a reserved range or the zone's public ranges, or the next hop is not a server's address on one of the router's networks. |
+| Adding a static route answers `409` | The router already routes that destination, holds 100 routes, or another change of the router is in progress. With `gateways_not_ready` or `nodes_not_ready`, the zone is being upgraded: try again once it is done. |
+
+## Related
+
+- [Private networks and routers](https://cloud.ankra.app/docs/concepts/private-networks) in the Ankra Cloud documentation.
+- [Floating IPs and firewalls](https://cloud.ankra.app/docs/concepts/floating-ips-and-firewalls) in the Ankra Cloud documentation.
+- [Ankra Cloud Clusters](/guides/ankra-cloud-clusters) - the network design of the clusters Ankra builds on Ankra Cloud.
