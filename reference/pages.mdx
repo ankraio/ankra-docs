@@ -1,6 +1,6 @@
 ---
 title: Ankra Pages reference
-description: Site and alias names, limits, the _access and _headers files, how a request path is answered, and the headers and caching every Ankra Pages response carries.
+description: Site and alias names, limits, the _access, _headers and _redirects files, Markdown and Claude artifacts built at deploy, how a request path is answered, and the headers and caching every Ankra Pages response carries.
 ---
 
 Exact values for [Ankra Pages](/concepts/pages). For the commands, see [`ankra pages`](/reference/cli/pages); for the MCP tools, see [MCP tools](/platform/mcp-tools#ankra-pages).
@@ -43,10 +43,11 @@ A few files at the root of a deployment have a meaning to Pages:
 |------|--------------|
 | `_access` | Who can open the deployment. See [`_access`](#_access). Never served to visitors |
 | `_headers` | Response headers for the paths it names. See [`_headers`](#_headers). Never served to visitors |
+| `_redirects` | Redirects and rewrites. See [`_redirects`](#_redirects). Never served to visitors |
 | `index.html` | Answers the site's root. In a folder, it answers that folder's path |
 | `404.html` | Answers, with status 404, any path that names no file |
 
-Pages does not read a `_redirects` file, and does not serve one at the root either.
+A deployment whose `_headers` or `_redirects` Pages cannot read is refused, and the answer names the line. Markdown files and a Claude React artifact are turned into pages at deploy: see [Markdown](#markdown) and [Claude React artifacts](#claude-react-artifacts).
 
 The CLI leaves out hidden files and folders (names starting with `.`, except `.well-known`), `node_modules`, and the `__MACOSX` folder macOS adds to a zip. A single HTML file deploys as the site's `index.html`; any other single file deploys under its own name. A zip deploys its entries, and when every entry sits in one folder, that folder is dropped so its contents are the site's root.
 
@@ -92,11 +93,55 @@ Sets response headers by path, in the format Netlify and Cloudflare Pages use: a
 | Header lines per pattern | 50 |
 | One header value | 4,096 bytes |
 
-A `_headers` file Pages cannot read - a line it does not understand, a protected header, or a file over a bound - is ignored as a whole, and the site is served with the default headers.
+A `_headers` file Pages cannot read - a line it does not understand, a protected header, or a file over a bound - refuses the deploy, and the answer names the line.
 
 These headers are protected and cannot be set or removed: `Accept-Ranges`, `Alt-Svc`, `Connection`, `Content-Encoding`, `Content-Length`, `Content-Range`, `Date`, `ETag`, `Keep-Alive`, `Last-Modified`, `Location`, `Proxy-Authenticate`, `Proxy-Authorization`, `Server`, `Set-Cookie`, `Strict-Transport-Security`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `Vary`, `X-Content-Type-Options`. Sites cannot set cookies because every site shares the `ankra.page` domain.
 
 On an organisation-only site, the private headers in the table above are applied after `_headers` and replace what it sets.
+
+## `_redirects`
+
+Redirects and rewrites by path, in the format Netlify and Cloudflare Pages use: one rule a line, `from to [status]`, and the first rule that matches wins. Lines starting with `#` are comments.
+
+```text
+/blog/*        /news/:splat
+/docs/:page    /guide/:page   302
+/old-pricing   https://example.com/pricing   301
+/app/*         /app/index.html   200
+```
+
+- `:name` in `from` matches one path segment and `*` matches the rest of the path, slashes included; `to` uses them as `:name` and `:splat`. A trailing slash is optional.
+- `to` is a path of the site or an absolute `https://` or `http://` address.
+- The status is `301` when the line names none. `301`, `302`, `303`, `307` and `308` redirect; `200`, `404` and `410` serve the site's file at `to` in place, with that status.
+- A file of the deployment that answers the path wins over a rule, unless the status ends with `!`, as in `301!`.
+
+A rule Pages cannot follow refuses the deploy: a condition on country, language, role or query parameters, a domain in `from`, or a rewrite (`200`, `404` or `410`) to another host.
+
+| Bound | Value |
+|-------|-------|
+| File size | 256 KiB |
+| Rules | 2,100 |
+| One rule | 1,000 characters |
+
+## Markdown
+
+Every `.md` or `.markdown` file is rendered into a page at deploy. `docs/guide.md` gets `docs/guide.html` beside it, which answers at `/docs/guide`, while `/docs/guide.md` keeps serving the text. A `README.md`, in any case, also becomes its folder's `index.html` when the folder has none.
+
+Pages renders CommonMark with GitHub's extensions (tables, task lists, strikethrough, autolinks and footnotes), puts an anchor on every heading, keeps raw HTML, and draws a fenced `mermaid` block as a diagram.
+
+A Markdown file is served as text instead of rendered when it is over 1 MiB, when the deployment already has a file at its page's path, or when the deployment's Markdown runs past 4,000 files or 8 MiB, taken in path order. Markdown never refuses a deploy. The rendered pages count toward the deployment's size and file limits.
+
+## Claude React artifacts
+
+A deployment with no `index.html` at its root and exactly one `.jsx` or `.tsx` file there is a Claude React artifact: the file's default export is a React component, as claude.ai downloads it. Ankra bundles it at deploy into an `index.html` that mounts the component, and serves the libraries it uses from the deployment itself, each with its Subresource Integrity.
+
+| Can import | |
+|------------|--|
+| The artifact's own `.js`, `.mjs`, `.jsx`, `.ts`, `.tsx`, `.json` and `.css` files | At most 2 MiB together |
+| The libraries claude.ai provides | React, Tailwind (the browser build), the shadcn/ui components and their Radix primitives, lucide-react, Recharts, Chart.js, D3, three.js, Lodash, math.js, Papa Parse, clsx, class-variance-authority and tailwind-merge |
+| An `https://` address | Loaded by the browser as it is |
+
+Any other import, or a build error, refuses the deploy with `pages_artifact_build_failed` and the reason.
 
 ## Default response headers
 
@@ -118,7 +163,7 @@ The default `Content-Security-Policy` only limits who may frame a page, so it ne
 | A file whose name carries a content hash, as bundlers name their output (`app.3f2a9c1b.js`, `index-B7xQ2kLm.css`) | `public, max-age=31536000, immutable` |
 | Any other file | `public, max-age=0, must-revalidate`; the `ETag` answers `304` while the deployment is unchanged |
 
-Text files are compressed with zstd or gzip when the browser accepts it. Range requests are answered.
+Text files from 1 KiB to 4 MiB are compressed with Brotli, zstd or gzip, in that order of preference, when the browser accepts it. Range requests are answered.
 
 ## How a path is answered
 
