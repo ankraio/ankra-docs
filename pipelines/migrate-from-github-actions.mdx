@@ -1,0 +1,105 @@
+---
+title: "Migrate from GitHub Actions"
+description: "Convert every workflow of a repository into .ankra/pipeline.yaml with one command, and see how each marketplace action converts"
+---
+
+One command converts the workflows of a repository into an Ankra pipeline, commits the result on a branch and opens a pull request that carries the report.
+
+```bash
+cd my-repository
+ankra pipeline import-github-actions --dry-run   # print the report, write nothing
+ankra pipeline import-github-actions             # write .ankra/pipeline.yaml, push a branch, open the pull request
+```
+
+The command reads every `.yml` and `.yaml` file directly under `.github/workflows`, sends them to the platform to convert, and refuses to write anything when the converted pipeline cannot be planned. It needs `git` and the GitHub CLI (`gh`) to open the pull request; without a pull request, `--no-pull-request` only writes the file.
+
+| Flag | What it does |
+| --- | --- |
+| `--dry-run` | Converts and prints the report. Writes and runs nothing. |
+| `--no-pull-request` | Writes `.ankra/pipeline.yaml` and makes no branch, commit or pull request. |
+| `--remove-workflows` | Removes the converted workflow files in the same commit. Until they are removed or disabled, both systems build each commit. |
+| `--javascript-actions` | Runs an action with no equivalent as its own JavaScript. See [Actions that run as JavaScript](#actions-that-run-as-javascript). |
+| `--force` | Overwrites an existing `.ankra/pipeline.yaml`. |
+| `--branch`, `--base` | The branch the pull request comes from and the one it targets. |
+
+## The report
+
+The report lists each action the workflows use with its status, then everything the converter could not carry across: runner labels, expressions it kept verbatim, triggers it could not map. An action is one of:
+
+- **Native**: a checkout, cache, artifact, build or scan stage does the work.
+- **Toolchain image**: a setup action becomes the image the job's later stages run in.
+- **Provided by the platform**: the run does the work itself, so the step is dropped and reported.
+- **Partial**: the converter maps it to a step the platform does not run yet.
+- **JavaScript runner**: runs as the action's own JavaScript when you opt in.
+- **Unsupported**: the step becomes a stage that fails and names what to replace it with. A converted pipeline never goes green by skipping a step.
+
+`ankra pipeline github-actions-compatibility` prints the list below, and `-o json` returns it for scripts.
+
+## Artifacts, caches and the token
+
+`actions/upload-artifact` declares the artifacts of the stage that wrote them. The stages of a run share one workspace, so `actions/download-artifact` inside a run needs no transfer: the files are already there. A download that names a different `path` than the upload read from becomes a stage that copies the files, and a download from another run or repository becomes a stage that fails until you fetch the artifact with `ankra pipeline artifacts download`. `actions/cache` carries its key, paths and `restore-keys`.
+
+A `${{ secrets.NAME }}` in a step's `env` becomes a declared secret read from the organisation variable of that name and delivered to the stage under the variable's own name. In an Ankra expression a secret answers only whether it is declared, never its value, so a reference inside a longer string is reported instead of converted.
+
+`GITHUB_TOKEN` and `github.token` become a git credential minted for the run's repository, delivered under the variable name the step used. The credential carries `contents: read` unless a workflow's `permissions` block asked for more, and then exactly those of `contents`, `pull-requests`, `issues`, `statuses` and `checks` it asked for, at the level it asked. Other scopes, such as `id-token` or `packages`, cannot be carried and are reported. A pull request from a fork receives no credential and no secret.
+
+## Actions that run as JavaScript
+
+With `--javascript-actions`, an action with no equivalent becomes a stage in a Node image that fetches the action at its pinned reference when the run starts and runs the `main` entry its `action.yml` names. The stage needs network access to `github.com`. It runs only actions whose `action.yml` declares a Node runtime: a composite or Docker action fails with a message naming the action. Its `post` step is not run, its outputs do not reach later stages, and `GITHUB_*` carries the values a pipeline has. Pin the action to a full commit sha: the converter flags a tag or branch because the code that runs is whatever it points at on the day of the run. The option is off by default because the stage executes code fetched at run time.
+
+## The fifty most used actions
+
+The status of an action marked as a JavaScript runner is a prediction from how the action is published; the other statuses come from the converter's own table.
+
+| Action | Status | What it becomes |
+| --- | --- | --- |
+| `actions/checkout` | Native | A checkout stage with the same ref, fetch depth, submodules and LFS inputs. |
+| `actions/setup-node` | Toolchain image | The node image the job's later stages run in. |
+| `actions/cache` | Native | The stage's cache block with the same key and paths; restore-keys carry over as restore_keys. |
+| `actions/upload-artifact` | Native | The producing stage's artifacts block. |
+| `actions/download-artifact` | Native | The files are shared in the run's workspace; a copy stage when the download names another path. |
+| `actions/setup-python` | Toolchain image | The python image the job's later stages run in. |
+| `actions/setup-java` | Toolchain image | The eclipse-temurin image the job's later stages run in. |
+| `actions/setup-go` | Toolchain image | The golang image the job's later stages run in. |
+| `actions/setup-dotnet` | Toolchain image | The dotnet sdk image the job's later stages run in. |
+| `ruby/setup-ruby` | Toolchain image | The ruby image the job's later stages run in. |
+| `denoland/setup-deno` | Toolchain image | The deno image the job's later stages run in. |
+| `oven-sh/setup-bun` | Toolchain image | The bun image the job's later stages run in. |
+| `docker/build-push-action` | Native | A build stage; Ankra builds rootless and publishes with its own credential. |
+| `docker/login-action` | Provided by the platform | The run authenticates to the registry with its own credential. |
+| `docker/setup-buildx-action` | Provided by the platform | The build stage brings its own builder. |
+| `docker/setup-qemu-action` | Provided by the platform | The build stage brings its own builder. |
+| `docker/metadata-action` | Unsupported | Its computed tags and labels are not carried; set the build stage's tags directly. |
+| `aws-actions/configure-aws-credentials` | Provided by the platform | A cloud credential is materialised through the credentials block. |
+| `aws-actions/amazon-ecr-login` | Unsupported | Log in with a registry credential on the build stage. |
+| `google-github-actions/auth` | Provided by the platform | A cloud credential is materialised through the credentials block. |
+| `google-github-actions/setup-gcloud` | Unsupported | Run in an image that ships the gcloud CLI. |
+| `azure/login` | Provided by the platform | A cloud credential is materialised through the credentials block. |
+| `azure/setup-helm` | Provided by the platform | The helm image ships helm. |
+| `azure/setup-kubectl` | Unsupported | Run in an image that ships kubectl. |
+| `aquasecurity/trivy-action` | Native | A scan stage with Ankra's built-in scanner and gate. |
+| `slackapi/slack-github-action` | Partial | Maps to the ankra/notify library step, which the platform does not run yet. |
+| `8398a7/action-slack` | Partial | Maps to the ankra/notify library step, which the platform does not run yet. |
+| `github/codeql-action/init` | Unsupported | GitHub's code scanning service; use a scan stage. |
+| `github/codeql-action/analyze` | Unsupported | GitHub's code scanning service; use a scan stage. |
+| `github/codeql-action/upload-sarif` | Unsupported | GitHub's code scanning service; findings are recorded by the scan stage. |
+| `actions/github-script` | Unsupported | It needs the workflow's event payload and a GitHub client; write the call in a run script. |
+| `softprops/action-gh-release` | JavaScript runner (opt-in) | A node action; needs a GITHUB_TOKEN credential that can write contents. |
+| `codecov/codecov-action` | Unsupported | A composite action; upload with the Codecov CLI in a run script. |
+| `actions/labeler` | JavaScript runner (opt-in) | A node action that labels pull requests. |
+| `actions/stale` | JavaScript runner (opt-in) | A node action; a schedule trigger runs it. |
+| `actions/dependency-review-action` | JavaScript runner (opt-in) | A node action; Ankra's scan stage also reports dependencies. |
+| `hashicorp/setup-terraform` | Unsupported | Run in an image that ships terraform. |
+| `pnpm/action-setup` | Unsupported | Use corepack in a run script: a run stage cannot install into its read-only root. |
+| `peter-evans/create-pull-request` | JavaScript runner (opt-in) | A node action; needs a credential that can write contents and pull requests. |
+| `dorny/paths-filter` | JavaScript runner (opt-in) | A node action; the stage's paths and affected blocks do this natively. |
+| `tj-actions/changed-files` | JavaScript runner (opt-in) | A node action; pin it to a full commit sha, and prefer the stage's paths block. |
+| `golangci/golangci-lint-action` | JavaScript runner (opt-in) | A node action that downloads golangci-lint; a run stage in the golangci-lint image does the same. |
+| `goreleaser/goreleaser-action` | JavaScript runner (opt-in) | A node action that downloads goreleaser; a run stage in the goreleaser image does the same. |
+| `gradle/actions/setup-gradle` | Unsupported | Use a gradle image and the stage's cache block. |
+| `Swatinem/rust-cache` | Unsupported | Use the stage's cache block on the cargo registry and target directory. |
+| `dtolnay/rust-toolchain` | Unsupported | Run in a rust image. |
+| `astral-sh/setup-uv` | Unsupported | Run in an image that ships uv. |
+| `actions/deploy-pages` | Unsupported | GitHub Pages; deploy with an Ankra Pages stage. |
+| `actions/upload-pages-artifact` | Unsupported | GitHub Pages; deploy with an Ankra Pages stage. |
+| `JamesIves/github-pages-deploy-action` | JavaScript runner (opt-in) | A node action that pushes a branch; an Ankra Pages stage is the native route. |
