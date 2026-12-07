@@ -10,6 +10,11 @@
 # platform independent, and running it once natively beats running it under
 # emulation for every target platform.
 
+# The Alpine release the runtime base image is built on. Its package indexes are
+# read below; the runner stage fails its build when node:22-alpine moves to
+# another release, so the move says to change this line too.
+ARG ALPINE_BRANCH=v3.25
+
 ##########
 # deps: resolve node_modules from the committed pnpm lockfile
 ##########
@@ -66,6 +71,28 @@ RUN pnpm exec mint export --output /tmp/docs.zip \
       -exec gzip -9 {} +
 
 ##########
+# alpine-indexes: Alpine's package indexes for ALPINE_BRANCH and the platform
+# being built, as they are at build time. The runner's package upgrade
+# bind-mounts them, so BuildKit keys that layer on their content: it re-runs as
+# soon as Alpine publishes a package for that architecture (a CVE fix among
+# them) and is served from the layer cache while nothing changed. Nothing from
+# these stages ships. One stage per architecture, named by BuildKit's
+# TARGETARCH and reading Alpine's name for it; a platform with no stage here
+# fails the build rather than keying on another architecture's packages.
+##########
+FROM scratch AS alpine-indexes-amd64
+ARG ALPINE_BRANCH
+ADD https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/x86_64/APKINDEX.tar.gz /main/APKINDEX.tar.gz
+ADD https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/community/x86_64/APKINDEX.tar.gz /community/APKINDEX.tar.gz
+
+FROM scratch AS alpine-indexes-arm64
+ARG ALPINE_BRANCH
+ADD https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/aarch64/APKINDEX.tar.gz /main/APKINDEX.tar.gz
+ADD https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/community/aarch64/APKINDEX.tar.gz /community/APKINDEX.tar.gz
+
+FROM alpine-indexes-${TARGETARCH} AS alpine-indexes
+
+##########
 # runtime: static file server
 ##########
 FROM node:22-alpine AS runner
@@ -74,6 +101,18 @@ WORKDIR /app
 ENV NODE_ENV=production \
     PORT=3000 \
     SITE_DIR=/app/site
+
+# Every Alpine package fix published since node:22-alpine was built. The image
+# applied none, so the site shipped whatever the node image carried:
+# libssl3 and libcrypto3 3.5.9-r0 after Alpine had fixed CVE-2026-124709 in
+# 3.5.9-r2, and the image gate blocked every build. Mounting alpine-indexes
+# keeps the layer from being frozen in the layer cache the way an upgrade keyed
+# on its own text is (ankra-frontend's, ankra-taaljx).
+ARG ALPINE_BRANCH
+RUN --mount=type=bind,from=alpine-indexes,target=/run/alpine-indexes \
+    test "v$(cut -d. -f1,2 /etc/alpine-release)" = "${ALPINE_BRANCH}" \
+      || { echo "The base image is Alpine $(cat /etc/alpine-release), not ${ALPINE_BRANCH}: set ALPINE_BRANCH at the top of this Dockerfile to its release." >&2; exit 1; } \
+    && apk upgrade --no-cache
 
 # Only node itself is needed. npm, npx, corepack and yarn are removed because
 # each bundles its own dependency tree that the image gate scans.

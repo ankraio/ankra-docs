@@ -27,17 +27,37 @@ Every run starts by choosing one of your organisation's clusters, in this order.
 | Order | Where | Set in |
 |---|---|---|
 | 1 | The cluster the run is already pinned to. A run never moves once its first step has been sent | Nothing to set |
-| 2 | A cluster of the organisation's CI pool: the least busy one for its weight. When two are close, the one where the repository ran last, because it holds the warm caches | **Build & delivery → Builds and clusters**, under **CI clusters**, or `ankra org ci-settings pool add` |
-| 3 | The organisation's pipeline cluster | **Build & delivery → Builds and clusters**, under **Where pipelines run**, or `ankra org ci-settings set --cluster` |
-| 4 | The staging cluster the organisation chose for AI workspaces and previews | **Ankra AI → AI workspaces**, or `ankra org ai-environment set --staging-cluster`. See [AI Gateway](/pipelines/ai-gateway#the-staging-cluster) |
+| 2 | A cluster of the organisation's CI pool: of the clusters at the highest priority that has one with room for the run, the least busy one for its weight. When two are close, the one where the repository ran last, because it holds the warm caches. A member where a step has waited in the last 30 minutes on a volume, or on a node it could not add, is passed over while another member has a worker free. See [Fill one cluster first](#fill-one-cluster-first) | **Build & delivery → Builds and clusters**, on the **Capacity** tab, under **CI clusters**, or `ankra org ci-settings pool add` |
+| 3 | The organisation's pipeline cluster | **Build & delivery → Builds and clusters**, on the **Capacity** tab, under **Where pipelines run**, or `ankra org ci-settings set --cluster` |
+| 4 | The staging cluster the organisation chose for AI workspaces and previews | **Ankra AI → Agents → Where they run**, or `ankra org ai-environment set --staging-cluster`. See [AI Gateway](/pipelines/ai-gateway#the-staging-cluster) |
 | 5 | A cluster whose purpose a person confirmed, and which is not production | **Clusters → &lt;your cluster&gt; → Settings → General**, with **Change what it’s used for** |
 | 6 | The organisation's playground, the oldest one when it has several. A playground that is being deleted, could not be created or is past the end of its trial is not counted | Nothing to set. See [Playground](/guides/cluster-sandbox) |
 
 A production cluster, or one whose purpose nobody confirmed, is never chosen by rule 5, even when it is the organisation's only cluster. A playground needs nobody's confirmation, because Ankra built it for the organisation to try things on, so an organisation whose only cluster is its playground runs its pipelines there. A CI playground Ankra bills by the minute is never chosen this way.
 
-With no cluster at all, a push, pull request, tag or schedule starts no run and gets a check titled **Choose a CI cluster for this organisation**. A run started by hand still starts: its `build` steps can go to [Ankra's build cluster](#ankra%E2%80%99s-build-cluster), and its other steps conclude with that reason instead of running.
+With no cluster at all, a push, pull request, tag or schedule starts no run and gets a check titled **Choose a CI cluster for this organisation**. A setup pull request Ankra opened runs its pipeline by itself once the organisation has a cluster these rules would place a run on. A run started by hand still starts: its `build` steps can go to [Ankra's build cluster](#ankra%E2%80%99s-build-cluster), and its other steps conclude with that reason instead of running.
 
 A run can be placed on a cluster Ankra is still building: a playground requested a moment ago, or a development cluster you created and added an application to before it came online. The run waits for the cluster's agent, which usually takes a few minutes, and its waiting reason says so. If the cluster's setup stops before the agent is up, because your cloud provider refused the create for example, the waiting reason says that instead and asks you to open the cluster and retry it: the run starts as soon as the agent is up. If the agent is not up after 30 minutes, the run ends and its reason tells you to check the cluster's agent. A cluster you import is not waited for, because connecting its agent is yours to do.
+
+### Fill one cluster first
+
+Each cluster in the organisation's CI pool has a **priority** and a **weight**.
+
+- **Priority**, 0 to 100, decides which clusters a run can go to. A run goes to the highest priority that has a cluster with room for it: a CI worker free that the runs already pinned there are not about to take. A lower priority gets a run only when every cluster of every higher priority has no room or cannot run steps. Every cluster is at priority 0 until you give it another, so a pool that sets none chooses among all its clusters.
+- **Weight**, 1 to 1000, decides among the clusters of one priority. A cluster's load is the steps its pinned runs still have to run, never fewer than the steps running on it, over its CI workers and scaled by its weight: a cluster weighted 200 takes runs until it carries twice the load of one weighted 100. A weight is not a share of runs. An idle cluster's load is zero whatever its weight, so it takes the next run.
+- Of two clusters of one priority whose loads are close, the one where the repository ran last wins, because it holds the warm caches. A cluster of a lower priority never takes a run for its warm caches.
+
+So to run pipelines on a cluster of your own, and on a cloud cluster that scales to zero only when yours has no room for a run, give your own cluster the higher priority:
+
+<CliVersion since="0.100.0" command="org ci-settings pool add --priority" />
+
+```bash
+ankra org ci-settings pool add on-prem-ci --priority 10
+ankra org ci-settings pool add cloud-ci
+ankra org ci-settings pool list
+```
+
+Runs go to `on-prem-ci` while it has room for them, however idle `cloud-ci` is. When `on-prem-ci` has no room left, the next run goes to `cloud-ci`, and a run never moves once its first step has been sent. A write that names only `--priority` or only `--weight` keeps the other. The pipeline cluster is at priority 0 until you add it to the pool with another. Over the API, send `{"priority": 10}` to `PUT /api/v1/org/ci-settings/pool/{cluster_id}`. `PUT /api/v1/org/ci-settings/pool` replaces the whole pool instead, and a cluster it lists without a `priority` or `weight` gets the default (0 and 100), not the value it had. The portal does not set a priority yet. Ankra Workspaces are placed by the same priorities.
 
 A repository can also send its runs to one cluster of its own, whatever the organisation's settings say. Its next runs go there; runs already queued keep theirs:
 
@@ -52,6 +72,8 @@ In your cluster, steps run as Kubernetes Jobs in the cluster's `ankra-ci` namesp
 
 **What it costs:** the nodes your cluster already runs on. A step reserves the CPU and memory it asks for, so a busy hour needs room on those nodes, or a node group that can grow.
 
+**Is there enough room?** Open **Build & delivery** → **Builds and clusters**, on the **Capacity** tab. **Queue and running** charts how many of your runs waited to start and how many were running over the last 24 hours, 7 or 30 days; in a project, only that project's runs. A queue that climbs while running stays flat means every pipeline worker was taken: add workers or a cluster to the CI pool. The same figures are in `queued` and `running` on each bucket of `GET /api/v1/org/pipelines/outcomes`.
+
 ## Ankra's build cluster
 
 A `build` step builds a container image. Three things stop a run's own cluster from building one: the run has no cluster at all (a run started by hand, above), the cluster's agent does not run pipeline steps, or the nodes confine the rootless image builder (AppArmor or seccomp, common on Ubuntu and k3s nodes), which a step reports as `build_runtime_confined`. When that happens, Ankra can build the image on its own build cluster instead. A build for a pull request from a fork never goes there. When AppArmor is what confines the builder, you can keep the build in your cluster by [running the builder under an AppArmor profile](/guides/ankra-ci-troubleshooting#the-build-step-fails-before-the-dockerfile-is-read), which Ankra can load on your nodes for you.
@@ -61,10 +83,10 @@ A `build` step builds a container image. Three things stop a run's own cluster f
 
 Both of these must hold:
 
-- **The organisation's build fallback is on.** It is on until an owner or admin turns it off: **Build on Ankra when your cluster cannot**, under **Build rules** in **Build & delivery → Builds and clusters**. In the CLI it is `--build-fallback platform_builders`.
+- **The organisation's build fallback is on.** It is on until an owner or admin turns it off: **Build on Ankra when your cluster cannot**, under **Build rules** in **Build & delivery → Builds and clusters**, on the **Settings** tab. In the CLI it is `--build-fallback platform_builders`.
 - **Ankra has enabled platform builds for the organisation.** This is Ankra's grant, not a setting you can change. It is on for every organisation unless Ankra turned it off for yours. `ankra org ci-settings get` shows it.
 
-What the build cluster receives: the repository, the commit, a short-lived GitHub installation token to fetch it, the Dockerfile path, and the registry login the image is pushed with. The builder fetches the source at that commit, builds the image and pushes it. The step that ran there carries the notice **Built on Ankra platform builders**, with the reason and the command that brings the run back in your cluster.
+What the build cluster receives: the repository, the commit, a short-lived GitHub token to fetch it, the Dockerfile path, and the registry login the image is pushed with. The token is minted for that one build with `contents: read`. It reaches the repository and the same owner's private submodules, nested ones included, at the commit, and nothing else. The builder revokes it as soon as the build ends. A submodule the GitHub App installation cannot read stops the build before it starts, with a message naming its path and repository. The builder fetches the source at that commit, builds the image and pushes it. The step that ran there carries the notice **Built on Ankra platform builders**, with the reason and the command that brings the run back in your cluster.
 
 With the build fallback off, a build your cluster cannot run is refused with a message that says why, and no build or scan of that run goes to Ankra.
 
@@ -131,14 +153,15 @@ Wherever a step runs, on your cluster, Ankra's build cluster or a CI playground,
 | What | Where | How long |
 |---|---|---|
 | The step's live output, while it runs | Streamed through Ankra | 24 hours, for replay |
-| The step's complete log, its declared artifacts, test reports and scan reports | Your organisation's oldest ready [backup vault](/concepts/backup-vaults), or the Ankra-managed default vault when you have none, under a key prefix of your organisation's own | `ci_artifact_retention_days`: 30 days unless you change it |
+| The step's complete log, its declared artifacts, test reports and scan reports | The ready [backup vault](/concepts/backup-vaults) you chose as [`ci_vault_id`](/guides/ankra-pipelines#organisation-ci-settings), else your organisation's oldest ready vault, or the Ankra-managed default vault when you have none, under a key prefix of your organisation's own | `ci_artifact_retention_days`: 30 days unless you change it |
 | Cache archives | The same vault. On an older agent, caches are volumes in your CI cluster instead | `ci_cache_retention_days` after it was last used: 14 days unless you change it |
 | The run record: its steps, outcomes, error messages, step outputs, scan findings and test results | Ankra's database | `ci_run_retention_days`: 90 days unless you change it |
 
-Ankra counts what it holds in the Ankra-managed default vault; nothing in a vault of your own is counted. Change the retention on **Build & delivery → Builds and clusters**, under **How long to keep pipeline results**.
+Ankra counts what it holds in the Ankra-managed default vault; nothing in a vault of your own is counted. Change the retention on **Build & delivery → Builds and clusters**, on the **Settings** tab, under **How long to keep pipeline results**.
 
 ## Related
 
 - [Move to Ankra Pipelines](/guides/migrate-from-github-actions): choose the cluster and its workers once for the organisation.
 - [Troubleshooting](/guides/ankra-ci-troubleshooting): a step that waits, or a build that fails before the Dockerfile is read.
+- [Pipeline Build Security](/security/pipeline-builds): what contains a build in your cluster and on Ankra's build cluster.
 - [Cluster autoscaling](/guides/cluster-autoscaling): let the CI node group grow instead of queueing steps.

@@ -3,7 +3,7 @@ title: Managed Service Settings
 description: Every setting of the Ankra managed services, with its range, default and unit, and what it changes in the running service - and what Ankra checks for each service's health and readiness.
 ---
 
-You choose these settings when you [set up a service](/guides/set-up-a-managed-service). Each one is a whole number within its range, and a field left empty takes the default. **Managed services** cannot change a running service's settings, so size it for what you need from the start. Each section below describes the newest version of its package, which a new setup installs unless another version is named, and lists that version's settings.
+You choose these settings when you [set up a service](/guides/set-up-a-managed-service). Each one is a whole number within its range, and a field left empty takes the default. A running PostgreSQL service can be [resized](/guides/change-a-managed-postgresql-service#resize-the-service) with the API and MCP. The other services keep the settings they were set up with, so size them for what you need from the start. Each section below describes the newest version of its package, which a new setup installs unless another version is named, and lists that version's settings.
 
 Three rules hold for every service:
 
@@ -30,17 +30,18 @@ A PostgreSQL service [created from another one's backups](/guides/restore-a-mana
 
 ## PostgreSQL
 
-Package `postgresql` 1.11.0: PostgreSQL 18.6, run by the CloudNativePG operator.
+Package `postgresql` 1.12.0: PostgreSQL 18.6 or 17.12, run by the CloudNativePG operator.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
+| `postgresql_major` | 17 or 18 | 18 | The PostgreSQL major version: 18 runs 18.6, 17 runs 17.12. It is chosen at setup and kept for the life of the service: a resize refuses it, an upgrade keeps it, and a service [restored from another one's backups](/guides/restore-a-managed-postgresql-service) runs that service's version. A service set up before 1.12.0 runs 18. |
 | `instances` | 1 to 3 | 1 | One primary plus `instances - 1` streaming replicas, spread across nodes where the cluster has more than one. 1 is a single database with no failover; 3 survives the loss of one node, with automatic failover. Each instance has its own volume. |
 | `tier` | 0 or 1 | 0 | Where the instances run. 0 is Standard: each instance prefers a node of its own and shares one when the cluster has no other. 1 is Production: each instance requires a node of its own and prefers a zone of its own. |
 | `storage_gib` | 1 to 1000 GiB | 10 | Size of each instance's data volume. |
 | `memory_mib` | 256 to 16384 MiB | 512 | Memory for each instance. PostgreSQL's `shared_buffers` stays at its 128 MB default, so the rest serves as file cache and per-connection working memory. |
 | `cpu_millicores` | 100 to 8000 | 250 | CPU for each instance. |
 
-Setup refuses the Production tier with any instance count but 3, on a playground, when Ankra has no recent view of the cluster's nodes, and on a cluster with fewer than three nodes that can run them (Ready, not cordoned, and with no `NoSchedule` or `NoExecute` taint). The check runs only at setup: if the cluster later has fewer than three such nodes, the instance that lost its node stays Pending until a node is added, and draining a node that runs another instance waits too.
+Setup refuses the Production tier with any instance count but 3, on a playground, when Ankra has no recent view of the cluster's nodes, and on a cluster with fewer than three nodes that can run them (Ready, not cordoned, and with no `NoSchedule` or `NoExecute` taint). The check runs at setup and when a service is [resized](/guides/change-a-managed-postgresql-service#resize-the-service): if the cluster later has fewer than three such nodes, the instance that lost its node stays Pending until a node is added, and draining a node that runs another instance waits too.
 
 The Production tier is also refused when the database would come up without backups: in an organisation with no verified [backup vault](/guides/backups) of its own, or with backups not enabled. An organisation with more than one verified vault names the one to use at setup, with `--backup-vault <vault>` on `ankra services setup` from CLI 0.83.0 or `backup_vault` in the API and MCP, and the Production tier is refused until it does. The refusal lists the vaults the setup can name. The Standard tier is not refused for any of these: it comes up without backups and the installation says so.
 
@@ -158,7 +159,7 @@ Every service has a [readiness](/concepts/managed-services#readiness) check: a s
 
 | Service | Image | Credentials, by reference from the service's Secret |
 |---------|-------|------------------------------------------------------|
-| PostgreSQL | `postgres:16-alpine` | `password` of `postgresql-app` |
+| PostgreSQL | `postgres:16-alpine` | `username`, `password` and `dbname` of `postgresql-app` |
 | Valkey | `valkey/valkey:9.1.2-alpine` | `username` and `password` of `valkey-credentials` |
 | NATS | `natsio/nats-box:0.19.3` | `username` and `password` of `nats-credentials` |
 | OpenSearch | `curlimages/curl:8.16.0` | `username`, `password` and `ca.crt` of `opensearch-credentials` |
@@ -167,17 +168,17 @@ Every service has a [readiness](/concepts/managed-services#readiness) check: a s
 | VictoriaMetrics | `curlimages/curl:8.16.0` | `username` and `password` of `victoria-metrics-credentials` |
 | GPU chat | `curlimages/curl:8.16.0` | `api-key` and `model` of `gpu-chat-credentials` |
 
-Every check image, PostgreSQL's included, is pinned by digest as well as the tag shown, and the digest decides what the cluster pulls. What each check does is listed under [Readiness](/concepts/managed-services#readiness). The PostgreSQL check runs `psql -h postgresql-rw.<service>.svc.cluster.local -p 5432 -U app -d app -c "SELECT 1"`.
+Every check image, PostgreSQL's included, is pinned by digest as well as the tag shown, and the digest decides what the cluster pulls. What each check does is listed under [Readiness](/concepts/managed-services#readiness). The PostgreSQL check runs one `psql` session against `postgresql-rw.<service>.svc.cluster.local:5432`, with each statement limited to 5 seconds. It stops if the server is in recovery or read-only, creates the schema `ankra_canary` and its table `probe` when the table is missing, then inserts one row keyed by the check run, reads it back and deletes it. It also deletes any row older than an hour, which only a check cut short can leave. The schema and the table are owned by `app` and grant nothing to anyone else.
 
 | Property | Value |
 |----------|-------|
-| Pod label | `app.kubernetes.io/name=ankra-postgres-connection-test` for PostgreSQL, `app.kubernetes.io/name=ankra-service-canary` for the others. The pod is deleted when it finishes. |
+| Pod label | `app.kubernetes.io/name=ankra-service-canary`. The pod is deleted when it finishes. |
 | Credential values | Passed to the pod by reference. They never leave the cluster. |
 | Interval | About every 5 minutes, measured from the last attempt |
 | Result stands | 15 minutes |
 | Pod time limit | 60 seconds |
 | Grace window | While no check has passed yet: 10 minutes after a successful deployment for PostgreSQL, OpenSearch and packages your organisation publishes, 30.5 minutes for GPU chat, 5 minutes for the other services |
-| Agent | 2.1.1347 or later for a new service, which runs every check. On an older agent the checks for services other than PostgreSQL may not run: the service then reads `unverified` and `readiness_check.reason` says to upgrade the agent. |
+| Agent | 2.1.1347 or later for a new service, which runs every check. On an older agent the checks may not run: the service then reads `unverified` and `readiness_check.reason` says to upgrade the agent. |
 
 At most one check pod runs on a cluster at a time.
 

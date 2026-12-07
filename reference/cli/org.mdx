@@ -722,7 +722,7 @@ ankra org audit-logs export [flags]
 | `--cluster` |   | only entries for this cluster (name or id) |
 | `--file` |   | write the export to this file (default stdout) |
 | `--format` | `csv` | export format: csv or json |
-| `--outcome` |   | only succeeded or failed actions |
+| `--outcome` |   | only succeeded, failed or cancelled actions |
 | `--resource-type` |   | only this resource type |
 | `--search` |   | free-text search over the entries |
 | `--since` |   | start of the window: a span back from now (24h, 7d, 2w), a date, an RFC 3339 time, or all |
@@ -753,7 +753,7 @@ ankra org audit-logs list [flags]
 | `--agent-task` |   | only the runs of this agent id |
 | `--cluster` |   | only entries for this cluster (name or id) |
 | `--limit` | `50` | show at most this many of the newest entries (0 shows all) |
-| `--outcome` |   | only succeeded or failed actions |
+| `--outcome` |   | only succeeded, failed or cancelled actions |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--resource-type` |   | only this resource type |
 | `--search` |   | free-text search over the entries |
@@ -857,16 +857,30 @@ runs are spread across.
 ankra org ci-settings pool list
 ankra org ci-settings pool add ci-hel1-b
 ankra org ci-settings pool add ci-upcloud --weight 50
+ankra org ci-settings pool add ci-office --priority 10
 ankra org ci-settings pool remove ci-hel1-b
 ```
 
 The organisation's pipeline cluster ('ankra org ci-settings set `--cluster`') is
 always a member - the primary. Each run is pinned, when its first step is
-dispatched, to the least-loaded member whose agent can take a step: steps in
-flight over the member's CI workers, scaled by its weight, so a member weighted
-200 takes runs until it carries twice the load of a member weighted 100. When
-two members are close, the one where the repository ran last wins, because it
-holds the repository's warm caches. A run never moves between clusters.
+dispatched, to a member whose agent can take a step:
+
+1. Priority decides which members are considered. The run goes to the
+   highest priority that has a member with a CI worker free, and to a lower
+   priority only when every member of every higher one is full. Every member
+   is at priority 0 until you give it another.
+2. Among those members the least loaded wins: the steps the organisation's
+   runs pinned to the member still have to run, never fewer than the steps
+   running on it, over its CI workers, scaled by its weight. A member
+   weighted 200 takes runs until it carries twice the load of a member
+   weighted 100. An idle member's load is zero whatever its weight, so
+   weight alone cannot keep runs off an idle member: priority does that.
+3. When two of those members are close, the one where the repository ran
+   last wins, because it holds the repository's warm caches.
+
+A run never moves between clusters. To fill one cluster first and send runs
+to another only when it has no free CI worker, give the first a higher
+priority: 'ankra org ci-settings pool add ci-office `--priority` 10'.
 
 An organisation that lists no members runs every pipeline on its pipeline
 cluster exactly as before.
@@ -880,13 +894,21 @@ Reading requires organisation membership; changing requires organisation admin.
 ## ankra org ci-settings pool add
 
 Add a cluster (name or id) to the organisation's CI pool, or change the
-weight of one already in it.
+weight or priority of one already in it.
 
-`--weight` is the member's relative share of runs, 1 to 1000. Without it a new
-member gets 100 and a member already listed keeps its weight.
+`--priority` is the member's tier, 0 to 100. Runs go to the highest priority
+that has a member with a CI worker free, and to a lower one only when every
+member above it is full. Without it a new member gets 0 and a member already
+listed keeps its priority. The primary is at 0 until you add it with
+another.
 
-Runs queued after this land on the member as soon as it is the least loaded.
-Requires organisation admin.
+`--weight` scales the member's load against the other members of its
+priority, 1 to 1000. Without it a new member gets 100 and a member already
+listed keeps its weight.
+
+Runs queued after this land on the member as soon as it is the least loaded
+member of the highest priority with a CI worker free. Requires organisation
+admin.
 
 ```bash
 ankra org ci-settings pool add <cluster> [flags]
@@ -897,7 +919,8 @@ ankra org ci-settings pool add <cluster> [flags]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
-| `--weight` | `0` | The member's relative share of runs, 1-1000 (100 when new) |
+| `--priority` | `0` | The member's tier, 0-100 (0 when new): a higher priority is filled first |
+| `--weight` | `0` | Scales the member's load against the members of its priority, 1-1000 (100 when new) |
 
 ## ankra org ci-settings pool list
 
@@ -955,6 +978,9 @@ ankra org ci-settings set --always-run-stage security-scan --always-run-stage li
 ankra org ci-settings set --full-run-on-default-branch --skip-markers never
 ankra org ci-settings set --auto-playground=false
 ankra org ci-settings set --playground-idle-minutes 30
+ankra org ci-settings set --run-admission capacity
+ankra org ci-settings set --pull-request-ageing-minutes 120
+ankra org ci-settings set --run-budget-from-first-dispatch
 ```
 
 `--always-run-stage`, `--full-run-on-default-branch` and `--skip-markers` are the
@@ -964,6 +990,29 @@ sets the filters aside for every push there; `--skip-markers` decides where a
 [skip ci] marker in a pushed commit skips the run: everywhere,
 except_default_branch (Ankra's default) or never. A merge train car and a tag
 push never honour a marker.
+
+`--run-admission` decides when a queued run starts. fixed (Ankra's default)
+starts it whenever the organisation is under `--max-parallel-runs`. capacity
+keeps that number as a ceiling and also holds a queued run while the
+organisation's CI clusters have no step capacity left beside the runs already
+started, so started runs finish before new ones start. A push to a
+repository's default branch and a merge train car are never held by it.
+shadow starts runs as fixed does and counts what capacity would have decided,
+so you can see how often it would hold a run before you turn it on.
+
+`--pull-request-ageing-minutes` decides how long any other run waits behind
+default-branch work. A push to a repository's default branch and a merge
+train car go first in run admission, in the step claim and in the agent's job
+priority; a run that has waited this many minutes since it was queued goes
+first with them, the oldest ahead. 0 (Ankra's default) never ages a run; the
+most is 1440. It only reorders: under capacity an aged run still waits for
+room like any other.
+
+`--run-budget-from-first-dispatch` starts the clock of a run's overall time
+budget, after which a step still pending is concluded step_stranded, at the
+run's first dispatched step instead of at its creation, so time spent queued
+spends none of it. A run nothing ever started still ends 24 hours after it
+was created. It is off by default; =false counts from creation again.
 
 `--allowed-image-prefix` and `--egress-allowed-cidr` replace their whole list
 rather than adding to it, because a list you can only grow is one you cannot
@@ -1015,6 +1064,9 @@ ankra org ci-settings set [flags]
 | `--max-parallel-steps` | `0` | How many steps of one run may be in flight at once |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--playground-idle-minutes` | `5` | How many minutes an idle CI playground on a paid plan is kept before it is torn down (0-1440); it is billed for as long as it is kept |
+| `--pull-request-ageing-minutes` | `0` | Minutes a run that is not default-branch work waits, counted from when it was queued, before it goes first with default-branch pushes and merge train cars (0-1440; 0 never ages a run) |
+| `--run-admission` |   | When a queued run starts: fixed (default; whenever the organisation is under max parallel runs), shadow (as fixed; what capacity would decide is counted) or capacity (max parallel runs is a ceiling; a queued run also waits for free CI step capacity) |
+| `--run-budget-from-first-dispatch` | `false` | Count a run's overall time budget from its first dispatched step instead of its creation, so time queued spends none of it; =false counts from creation |
 | `--run-retention-days` | `0` | How long a repository's concluded run history survives (7-365) |
 | `--skip-markers` |   | Where a [skip ci] marker in a pushed commit skips the run: everywhere, except_default_branch (default) or never |
 
@@ -2587,4 +2639,419 @@ ankra org variables set <name> [value] [flags]
 |------|---------|-------------|
 | `--description` |   | Optional human-readable description |
 | `--secret` | `false` | Store the value as a secret that list and get never show (`--secret=false` makes an existing secret plain) |
+
+## ankra org waf
+
+Manage the edge WAF in front of your proxied hostnames: the policy for the organisation zone, each cluster zone and single hostnames (the most specific wins), a policy and rules per project, rules and exceptions, the review log of what it blocked, and the history of who changed it.
+
+## ankra org waf events
+
+Show the last seven days of what the edge WAF blocked (and, in monitor mode, detected) for hostnames at or below a zone. The rule ids are what a skip_rules exception takes: run the hostname in monitor mode, read what legitimate traffic trips, and skip exactly that on exactly that path. The path is shown without its query; no header, cookie or body is ever recorded.
+
+```bash
+ankra org waf events <zone> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf events prod.acme.ankra.cc --hostname sparql.prod.acme.ankra.cc
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--cursor` |   | Continue from the cursor a previous page printed |
+| `--hostname` |   | Only this hostname |
+| `--limit` | `50` | Events per page, 1 to 200 |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf get
+
+Show the edge WAF settings of a hosted zone: its own policy or that it inherits, the policy in effect and the zone it comes from, and every hostname with a policy of its own. &lt;zone&gt; is the organisation zone or a cluster zone; 'ankra org dns zone' and 'ankra cluster domain' print them.
+
+```bash
+ankra org waf get <zone> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf get prod.acme.ankra.cc
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf history
+
+Show the changes to a zone's edge WAF, newest first: the zone's own policy or its inheriting, a hostname's own policy, and rules and exceptions added, changed or removed, each with who made it (a member of your organisation, an Ankra Cloud user, or Ankra) and the setting before and after.
+
+```bash
+ankra org waf history <zone> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf history prod.acme.ankra.cc --limit 20
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--cursor` |   | Continue from the cursor a previous page printed |
+| `--limit` | `50` | Changes per page, 1 to 200 |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf hostname
+
+Give one hostname its own edge WAF policy
+
+## ankra org waf hostname remove
+
+Remove one hostname's own policy so it follows its zones again
+
+```bash
+ankra org waf hostname remove <zone> <hostname> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf hostname remove prod.acme.ankra.cc legacy.prod.acme.ankra.cc
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf hostname set
+
+Set one hostname's own WAF policy. It needs no DNS record yet and survives external-dns rewriting the hostname's records. Prefer a rule ('ankra org waf rules add') to turn the WAF off for a hostname: a skip_rules exception keeps the rest of the protection. Needs an organisation admin.
+
+```bash
+ankra org waf hostname set <zone> <hostname> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf hostname set prod.acme.ankra.cc legacy.prod.acme.ankra.cc --mode monitor
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--mode` |   | block (refuse attacks), monitor (log them, refuse nothing) or off (no inspection) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--sensitivity` | `standard` | standard (OWASP CRS paranoia level 1) or strict (level 2, flags more) |
+
+## ankra org waf inherit
+
+Make a zone follow the nearest zone above it: a cluster zone follows the organisation zone. Its own policy is kept for a later 'set'. Needs an organisation admin.
+
+```bash
+ankra org waf inherit <zone> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf inherit prod.acme.ankra.cc
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf project
+
+A project's policy covers every zone of the project without a policy of its own, ahead of the organisation zone. The most specific setting wins: a hostname's own policy, then the zone's own, then the project's, then the organisation zone's, then block/standard. &lt;project&gt; is a project's id or slug; 'ankra project list' prints them.
+
+## ankra org waf project get
+
+Show a project's edge WAF policy
+
+```bash
+ankra org waf project get <project> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf project get payments
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf project inherit
+
+Drop a project's WAF policy: its zones without a policy of their own follow the organisation zone again. The project's rules are kept. Needs an organisation admin.
+
+```bash
+ankra org waf project inherit <project> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf project inherit payments
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf project rules
+
+A project rule applies to every hostname of every zone of the project, or one hostname with `--hostname`. It is matched after the rules of the zones above and before the zone's own, and a matching block still wins.
+
+## ankra org waf project rules add
+
+Add a rule or exception for every zone of a project
+
+```bash
+ankra org waf project rules add <project> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf project rules add payments --action block --path /wp-admin
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--action` |   | block (refuse), allow (forward without inspection) or skip_rules (leave `--rule-id` rules out of inspection) |
+| `--description` |   | What the rule is for |
+| `--disabled` | `false` | Store the rule without applying it |
+| `--hostname` |   | Apply to this one hostname of the project's zones; left out, to every hostname of every zone of the project |
+| `--method` | `[]` | Match this request method; repeat for several |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--path` |   | Match this path and everything below it, such as /sparql |
+| `--rule-id` | `[]` | For skip_rules: an OWASP Core Rule Set rule id from 911000 to 944999; repeat for several |
+| `--source` | `[]` | Match clients in this CIDR prefix, such as 192.0.2.0/24; repeat for several |
+
+## ankra org waf project rules delete
+
+Delete a rule set at a project
+
+```bash
+ankra org waf project rules delete <project> <rule-id>
+```
+
+**Examples**
+
+```bash
+ankra org waf project rules delete payments 0b7c4d41-5f6a-4b8c-9d0e-1f2a3b4c5d6e
+```
+
+## ankra org waf project rules list
+
+List the rules set at a project, oldest first
+
+```bash
+ankra org waf project rules list <project> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf project rules list payments
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf project rules update
+
+Replace a rule set at a project; a flag left out takes its default
+
+```bash
+ankra org waf project rules update <project> <rule-id> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf project rules update payments 0b7c4d41-5f6a-4b8c-9d0e-1f2a3b4c5d6e --action block --path /wp-admin --disabled
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--action` |   | block (refuse), allow (forward without inspection) or skip_rules (leave `--rule-id` rules out of inspection) |
+| `--description` |   | What the rule is for |
+| `--disabled` | `false` | Store the rule without applying it |
+| `--hostname` |   | Apply to this one hostname of the project's zones; left out, to every hostname of every zone of the project |
+| `--method` | `[]` | Match this request method; repeat for several |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--path` |   | Match this path and everything below it, such as /sparql |
+| `--rule-id` | `[]` | For skip_rules: an OWASP Core Rule Set rule id from 911000 to 944999; repeat for several |
+| `--source` | `[]` | Match clients in this CIDR prefix, such as 192.0.2.0/24; repeat for several |
+
+## ankra org waf project set
+
+Give a project a WAF policy. Every zone of the project without a policy of its own follows it; a zone's or a hostname's own policy still wins. Needs an organisation admin.
+
+```bash
+ankra org waf project set <project> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf project set payments --mode block --sensitivity strict
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--mode` |   | block (refuse attacks), monitor (log them, refuse nothing) or off (no inspection) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--sensitivity` | `standard` | standard (OWASP CRS paranoia level 1) or strict (level 2, flags more) |
+
+## ankra org waf rules
+
+Rules tune the WAF without turning it off. A matching block answers 403 in every mode; otherwise a matching allow forwards the request uninspected; the rules of every matching skip_rules are left out of inspection together. A rule set at the organisation zone reaches every cluster zone.
+
+## ankra org waf rules add
+
+Add a rule or exception at a zone
+
+```bash
+ankra org waf rules add <zone> [flags]
+```
+
+**Examples**
+
+```bash
+# A SPARQL endpoint: its query functions read as SQL injection
+ankra org waf rules add prod.acme.ankra.cc --action skip_rules --hostname sparql.prod.acme.ankra.cc --path /sparql \
+  --rule-id 920420 --rule-id 933160 --rule-id 942100 --rule-id 942151 --description "SPARQL query functions"
+ankra org waf rules add acme.ankra.cc --action block --path /wp-admin
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--action` |   | block (refuse), allow (forward without inspection) or skip_rules (leave `--rule-id` rules out of inspection) |
+| `--description` |   | What the rule is for |
+| `--disabled` | `false` | Store the rule without applying it |
+| `--hostname` |   | Apply to this one hostname at or below the zone; left out, to every hostname |
+| `--method` | `[]` | Match this request method; repeat for several |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--path` |   | Match this path and everything below it, such as /sparql |
+| `--rule-id` | `[]` | For skip_rules: an OWASP Core Rule Set rule id from 911000 to 944999; repeat for several |
+| `--source` | `[]` | Match clients in this CIDR prefix, such as 192.0.2.0/24; repeat for several |
+
+## ankra org waf rules delete
+
+Delete a rule set at a zone
+
+```bash
+ankra org waf rules delete <zone> <rule-id>
+```
+
+**Examples**
+
+```bash
+ankra org waf rules delete prod.acme.ankra.cc 0b7c4d41-5f6a-4b8c-9d0e-1f2a3b4c5d6e
+```
+
+## ankra org waf rules list
+
+List the rules that apply at or below a zone: broadest zone first, then the zone's project, then the zone's own
+
+```bash
+ankra org waf rules list <zone> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf rules list prod.acme.ankra.cc
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra org waf rules update
+
+Replace a rule set at a zone; a flag left out takes its default
+
+```bash
+ankra org waf rules update <zone> <rule-id> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf rules update prod.acme.ankra.cc 0b7c4d41-5f6a-4b8c-9d0e-1f2a3b4c5d6e --action block --path /wp-admin --disabled
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--action` |   | block (refuse), allow (forward without inspection) or skip_rules (leave `--rule-id` rules out of inspection) |
+| `--description` |   | What the rule is for |
+| `--disabled` | `false` | Store the rule without applying it |
+| `--hostname` |   | Apply to this one hostname at or below the zone; left out, to every hostname |
+| `--method` | `[]` | Match this request method; repeat for several |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--path` |   | Match this path and everything below it, such as /sparql |
+| `--rule-id` | `[]` | For skip_rules: an OWASP Core Rule Set rule id from 911000 to 944999; repeat for several |
+| `--source` | `[]` | Match clients in this CIDR prefix, such as 192.0.2.0/24; repeat for several |
+
+## ankra org waf set
+
+Give a zone a WAF policy of its own, ending any inheritance. On the organisation zone it covers every cluster zone that inherits; on a cluster zone it covers that cluster's hostnames. Needs an organisation admin.
+
+```bash
+ankra org waf set <zone> [flags]
+```
+
+**Examples**
+
+```bash
+ankra org waf set acme.ankra.cc --mode block --sensitivity strict
+ankra org waf set prod.acme.ankra.cc --mode monitor
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--mode` |   | block (refuse attacks), monitor (log them, refuse nothing) or off (no inspection) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--sensitivity` | `standard` | standard (OWASP CRS paranoia level 1) or strict (level 2, flags more) |
 

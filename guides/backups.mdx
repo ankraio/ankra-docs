@@ -239,7 +239,9 @@ Only data the stack owns is listed as the stack's, and each asset says why: the 
         The page becomes *shop backups*, with **Backup policy**, **Restore points** and **Selected restore point**.
       </Step>
       <Step title="Configure protection">
-        Under **Backup policy**, click **Configure protection**. Choose the **Backup vault**, the **Schedule** (`hourly`, `daily`, `weekly`, or a cron expression such as `0 3 * * *`), and how many **Daily copies**, **Weekly copies** and **Monthly copies** to keep. Leave **Include databases** ticked; list volumes in **Persistent volumes to include**, one `namespace/claim-name` per line.
+        Under **Backup policy**, click **Configure protection**. Choose the **Backup vault** and the **Schedule**: **Every hour**, **Every day**, **Every week**, or **Custom cron expression** with an expression such as `0 3 * * *`. Set how many **Daily copies**, **Weekly copies** and **Monthly copies** to keep. Leave **Include databases** ticked, and under **Persistent volumes to include** tick the Stack's volumes to back up. Each shows its size, storage class and what mounts it, and only ticked volumes are backed up.
+
+        The list holds the Stack's own volumes. A database's volumes come with **Include databases**, and a volume in the Stack's namespaces that no part of the Stack owns is counted but not offered. When Ankra cannot read the Stack's volumes, the form asks for them one `namespace/claim-name` per line instead.
       </Step>
       <Step title="Save policy">
         Type the Stack's name into **Type *shop* to confirm** and click **Save policy**. Saving replaces the Stack's current backup policy. The page reads **Backup policy saved**, and the **Protection** table shows when the Stack is next backed up.
@@ -316,7 +318,7 @@ Four behaviours worth knowing before you rely on it:
 
 - **Databases are in by default; volumes are not.** Protecting a stack does not start copying every claim in its namespaces. Name the volumes you want with `--include-pvc` or `selection.persistent_volume_claims`. Excluding databases from a stack that runs them needs an explicit acknowledgement, and leaves the stack carrying a standing warning.
 - **An omitted block preserves protection.** A cluster file that does not mention `backup` leaves the stored policy alone, so an older CLI or a partial file cannot unprotect a stack. Removing protection is an explicit `enabled: false` or `ankra cluster stacks unprotect`, and the write warns about what stops being covered.
-- **Protecting a CloudNativePG cluster restarts its instances once.** Ankra adds the barman-cloud archiver to the `Cluster`, and CloudNativePG reconciles that by rolling the instances one at a time - a brief primary failover. Only `protect`, `unprotect` and a restore point you take yourself do this; a scheduled backup never changes a database. If a stack's clusters lost the archiver (an `ankra cluster apply` that replaced the stack from a file without it, say), scheduled backups are skipped with `archiver_not_wired` until you protect the stack again or take a restore point by hand, and the restore point's answer says the instances restart.
+- **Protecting a CloudNativePG cluster restarts its instances once.** Ankra adds the barman-cloud archiver to the `Cluster`, and CloudNativePG reconciles that by rolling the instances one at a time, replicas first; the primary is recreated in place, not switched over, so writes pause while it restarts. Only `protect`, `unprotect` and a restore point you take yourself do this; a scheduled backup never changes a database. If a stack's clusters lost the archiver (an `ankra cluster apply` that replaced the stack from a file without it, say), scheduled backups are skipped with `archiver_not_wired` until you protect the stack again or take a restore point by hand, and the restore point's answer says the instances restart.
 - **A CloudNativePG restore point needs the stack protected, and lands in the stack's own vault.** The cluster archives into the object store its policy wired, so a restore point of it cannot be written anywhere else: `restore-points create` on an unprotected stack, or into another vault, is refused with the reason, and nothing is created. A restore point taken in the same minute as the first protect can fail while the instances restart; the next one succeeds.
 - **Retention counts the schedule's restore points, not the ones you take by hand.** `daily=7` keeps the newest scheduled restore point of each of the last seven days. A restore point you take yourself - **Back up now**, or `restore-points create` - is kept for the policy's longest period (seven days under `daily=7`), and the safety restore point Ankra takes before an in-place restore is kept for seven days, so a restore stays undoable for a week. Neither one replaces that day's scheduled restore point, and taking another does not delete the one before it.
 
@@ -344,9 +346,23 @@ ankra cluster addons settings set cnpg-cluster --backup-enabled=false
 
 The vault is resolved in order: `--vault`, then the stack's own policy, then the organisation's single ready vault. With more than one ready vault and nothing naming which, the request is refused rather than chosen for.
 
-For a Velero restore point, choose the vault configured on the cluster's backup stack. If the storage location differs from the requested vault, the run fails before creating the Velero backup.
-
 The selection resolves the same way - the request's own `--include-pvc` / `--exclude-databases`, then the stack's stored selection, then the default of databases in and volumes only where named. A request that carried no selection never widens to everything.
+
+### Kubernetes metadata in a volume backup
+
+On a cluster whose Ankra agent is 2.1.1352 or later, a restore point's volume copies carry only the Kubernetes objects their restore uses: the Pods and PersistentVolumeClaims in the namespaces of the volumes it copies, and their PersistentVolumes. The namespaces' Secrets, ConfigMaps and workload definitions, such as Deployments, are not swept into it. Database backups keep their own capture, and restore points taken before this change can still be read.
+
+The filter is by kind, not by volume: it takes every Pod, claim and volume object in those namespaces, not only the selected volumes'. A Pod object can hold configuration written into it, such as environment values, and a volume's data can be sensitive. Leaving kinds out is not encryption at rest, and not a backup of the whole application: keep the application's configuration and keys where your recovery process can reach them, and prove a restore on an isolated cluster.
+
+### A cluster takes its restore points into one vault
+
+A cluster's backup data plane writes into one vault at a time: the vault its protected stacks are protected into, or, while a clone or a restore onto the cluster is running, the vault that run reads from. A cluster with no protected stack keeps writing to the vault its data plane was last installed for. A restore point taken into any other vault is refused before anything is captured, and the message names the vault the cluster writes to.
+
+Take the restore point into that vault instead. To keep a stack's restore points in the other vault, [protect it](#protect-a-stack) into that vault when it is the only protected stack on the cluster, or [clone it with its data](#clone-a-stack-with-its-data) onto a cluster that backs up into it.
+
+A [clone with its data](/guides/clone-stack) takes its restore point on the source cluster, so it is refused the same way when its **Backup vault** is not the one the source cluster writes to: clone through the vault the message names, or protect the stack into the vault you chose first. A clone from the latest restore point (`--from latest`) is checked against the vault that restore point is in, so after the source cluster has moved to another vault, clone from a fresh restore point (`--from fresh`, the default) through the vault the message names.
+
+Protecting a stack into a new vault moves the cluster to it within a minute or two. A restore point taken in that window waits for the move, for up to ten minutes, rather than being refused. A clone waits the same way. If the cluster has still not moved when the ten minutes are up, the restore point is refused with the reason: the message names the vault the cluster did not move to and the vault it still writes to. The usual cause is that the new vault is not `ready`, which holds the move. Check it with `ankra backup vaults list`, then take the restore point again.
 
 ## See what a restore point holds
 
@@ -363,10 +379,23 @@ ankra backup restore-points list --cluster production              # across ever
 `get` adds the manifest, every asset in it, and the run that produced it. `list` pages with `--cursor`; `--vault` narrows to one vault, and `ankra backup restore-points list` takes `--cluster` and `--stack`.
 
 <Warning>
-**Read the `Not carried` list before you rely on a restore point.** Every listing and every detail read prints it, next to what the restore point does contain - a volume outside the selection, a data engine no adapter covers, an external service that lives outside the cluster - each with the reason and the remedy. An omission nobody read is the same as an omission nobody was told about.
+**Read the `Not carried` list before you rely on a restore point.** Every listing and every detail read prints it, next to what the restore point does contain - a volume outside the selection, a selected volume Velero copied no data from, a data engine no adapter covers, an external service that lives outside the cluster - each with the reason and the remedy. An omission nobody read is the same as an omission nobody was told about.
 </Warning>
 
 An id prefix is resolved against the stack's 200 most recent restore points, so it is checked for ambiguity only within that window. The full id is what addresses an older restore point with certainty.
+
+### Volumes no running pod mounts
+
+Ankra copies a stack's volumes with Velero's filesystem backup, which reads a volume's data through a running pod that mounts it. A selected volume that no running pod mounts when the backup runs gets no copy: one only a CronJob's pods mount, one whose workload is scaled to zero, or one nothing mounts. Its asset stays in the list of what the restore point carries, because the claim itself is in the capture; its data is not.
+
+Where the restore point says so depends on the cluster:
+
+- **Ankra found no volume snapshot class on the cluster.** The volume is listed under `Not carried` (**Left out of this restore point** in the portal), with the reason and the remedy.
+- **Ankra found one.** The volume is not listed there. `ankra cluster stacks restore-points get` names it under `Warnings` instead, and the portal does not show these warnings. Treat a volume named there as not copied.
+
+`Warnings` also names a volume when Ankra cannot tell whether it was copied, because Velero copied from a pod that Ankra's record of the cluster does not hold. A restore point taken with an older agent, or whose agent could not report what Velero copied, says nothing about such a volume.
+
+To carry it, mount the volume in a pod that keeps running. Read-only is enough, and a ReadWriteOnce volume needs that pod on the volume's node. Then take the restore point again.
 
 ## Restore a stack in place
 
@@ -414,6 +443,8 @@ A restore is also refused against a cluster that is offline or stopped - the seq
 ## Clone a Stack with its data
 
 **Clone with data** on the Stack's backups page copies the Stack and its data to another cluster as a draft. Pick the **Target cluster** and the **Data source** - **Take a new restore point now** or **Use the newest complete restore point** - and click **Clone with data**. The source Stack keeps running and is not changed, and captured application workloads stay stopped until you deploy the reviewed target draft after the data copy. Temporary recovery Pods and the database recovery engine may run to recover the selected data. [Clone Stacks](/guides/clone-stack) covers cloning in full, including from the CLI.
+
+A CloudNativePG database cloned with its data keeps archiving on the target cluster, into the vault under `database-archives/cnpg/<cluster-id>/namespaces/<namespace>`, one folder for each namespace of the target cluster. That is outside `clusters/<cluster-id>`, where the target cluster's volume backups are kept, so the archive does not make them fail validation. A database cloned before 4 December 2026 archives under `clusters/<cluster-id>/cnpg` and keeps doing so, and the target cluster's volume backups can then fail validation: do not move or delete those objects, and contact Ankra support. A database whose target namespace is not a valid DNS label is left out of the clone, with the reason.
 
 ## Unprotect a stack
 
@@ -467,6 +498,10 @@ An organisation with no vault at all gets a call to action rather than a report 
 | `This backup vault has not verified; re-verify it before taking a restore point.` | The vault's last credential check failed or never ran | `ankra backup vaults verify <name>`, and [When verification fails](#when-verification-fails) for what the excerpt means |
 | `This organisation has more than one ready backup vault; name the one to write to.` | The request named no vault, the stack has no policy, and there is more than one candidate | Pass `--vault <name>`, or protect the stack so its policy names one |
 | `This organisation has no ready backup vault to write a restore point to.` | No vault is `ready` | Register or provision one, above |
+| `Backup vault '<name>' cannot take this restore point: this cluster's backup data plane writes to backup vault '<other>'` | The cluster backs up into another vault, and [a cluster takes its restore points into one vault](#a-cluster-takes-its-restore-points-into-one-vault). That vault is the one its protected stacks are protected into or, when no stack on it is protected, the one its data plane was last installed for | Take the restore point into the vault the message names, or protect the stack into the vault you asked for when it is the only protected stack on the cluster |
+| `Backup vault '<name>' cannot carry this clone: the source cluster's backup data plane writes to backup vault '<other>'` | The clone's vault is not the one the source cluster backs up into, and [a cluster takes its restore points into one vault](#a-cluster-takes-its-restore-points-into-one-vault) | Clone through the vault the message names, or protect the stack into the vault you chose first, when it is the only protected stack on the source cluster |
+| `backup data plane is writing to backup vault '<other>' for a data run onto the cluster` | A clone or a restore onto this cluster is reading from another vault, and the cluster writes there until that run settles | Take the restore point, or the clone, into the vault the message tells you to. When the message says the cluster returns to a vault once that run settles, wait until the run has settled (`ankra runs list --cluster <name>` shows it), then use that vault |
+| `This cluster's backup data plane did not move to backup vault '<name>' within the 10 minutes a restore point waits for it` | The stack was protected into a new vault, but the cluster had not moved to it [by the end of the wait](#a-cluster-takes-its-restore-points-into-one-vault), so the restore point was refused rather than written through the vault the cluster still uses. A clone says `The source cluster's backup data plane did not move` | Check that the vault the message names is `ready` with `ankra backup vaults list`, and re-verify it if it is not. Then take the restore point, or the clone, again |
 | `This selection covers none of the stack's data, so the restore point would carry nothing.` | The selection excluded everything the stack holds | `ankra cluster stacks data list <stack>` to see the asset names, then widen the selection |
 | `Where this stack's data lives could not be established: a member's namespace refers to a variable the stack does not define.` | An add-on or manifest names its namespace with a `${{ ankra.NAME }}` reference that no stack, cluster or organisation variable answers, and nothing else in the stack holds data. The message ends with the reference | Set the variable, for example `ankra cluster stacks variables set <stack> <name> <value>`, then try again. `ankra cluster stacks data list <stack>` reads `custom_resource_scan: unavailable` while a reference is unanswered |
 | A CloudNativePG restore point fails with `exit status 1`, and the instance's log says `XAmzContentSHA256Mismatch` | The stack was protected into an UpCloud vault before 20 November 2026. Its object store does not turn off the uploader's default checksums, which UpCloud Object Storage refuses, so no write-ahead log and no base backup is stored | Protect the stack again, which rewrites the object store, then restart the database's instances once, one pod at a time: `ankra cluster delete pod <instance> -n <namespace>`. CloudNativePG starts each one again, and an instance reads the setting when it starts |

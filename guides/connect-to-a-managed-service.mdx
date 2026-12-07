@@ -15,7 +15,7 @@ Ankra connects your application for you when it runs on the same cluster as the 
 
 Every application environment a service was set up for, on the service's cluster, receives the service's connection in two parts:
 
-1. A Secret named `<service>-connection` in the application's namespace, with `<service>` standing for the service name. Ankra copies its values inside the cluster from the service's own credentials Secret.
+1. A Secret named `<service>-connection` in the application's namespace, with `<service>` standing for the service name. Ankra copies its values inside the cluster from the service's own credentials Secret, or, for an application with a PostgreSQL role of its own, from that role's Secret: see [Which credential your application connects with](#which-credential-your-application-connects-with).
 2. A reference to that Secret, which a deploy of the application adds to every container and init container of its Deployments, StatefulSets and DaemonSets through `envFrom`, so each of the Secret's keys becomes an environment variable. The names are listed under [Variable names](#variable-names). A deploy adds the reference while the service is still being set up too. The reference is optional, so the application starts while the Secret does not exist yet.
 
 Once the service has generated its credentials, Ankra writes the Secret by itself, without redeploying or restarting anything, but only while no running pod of the application references the Secret: pods restarting one by one would otherwise read different values. What the application needs then depends on its state:
@@ -68,6 +68,21 @@ To take one application off a service that keeps running for its other applicati
 **Do not also set a delivered variable as an environment secret.** If the application already has, say, `DATABASE_URL` as an [environment secret](/reference/cli/application#ankra-application-env-secrets), Ankra does not deliver the connection, on its own or in a deploy, and `name_collisions` names the variable. Delete the copy with `ankra application env-secrets delete <application-id> DATABASE_URL` and apply the secrets again with `ankra application env-secrets apply <application-id>`, or choose another service, or none, to provide `DATABASE_URL`. If a name is set twice after the connection was delivered, `reason` says how to resolve it.
 </Warning>
 
+## Which credential your application connects with
+
+A PostgreSQL service gives each application you connect to it a database role of its own, unless you ask for the shared owner credential. The role is named `ankra_` followed by an id, logs in with a password Ankra generates in the cluster, and each of its sessions acts as `app`, the owner of the database `app`. The application therefore reads and writes the same tables as on the owner credential, and what it creates belongs to `app`. Disconnecting the application switches its role off and removes it, so it can no longer log in, and [rotating the owner credential](/guides/change-a-managed-postgresql-service#rotate-the-owner-credential) does not affect it.
+
+A service can carry a role when it runs `postgresql` 1.8.0 or later, on a cluster with the [native deployment engine](/concepts/deployment-engines) and an Ankra agent 2.1.1166 or later, with CloudNativePG 1.25.3 or a later 1.25 release, 1.26.1 or a later 1.26 release, or 1.27.0 or later. Connecting to a service that cannot carry one gives the owner credential, which every application on the service shares. When Ankra cannot tell yet, for example because it cannot read the operator or the database has not settled, the connect is refused and says why, rather than giving the owner credential. The other services have one shared credential each.
+
+| Where you connect | What the application gets | To ask for the owner credential |
+|-------------------|---------------------------|---------------------------------|
+| API, [Connect an application to a managed service](/api-reference/services/connect-an-application-to-a-managed-service) | A role of its own where the service can carry one. The answer names it in the consumer's `credential` | `"credential": "owner"` |
+| MCP and Ask Ankra, `connect_service_consumer` | A role of its own where the service can carry one | `credential` set to `owner` |
+| CLI 0.91.0 or later, [`ankra services connect`](/reference/cli/services) | A role of its own where the service can carry one, and the command prints which credential the application got | `--credential owner` |
+| Web app, **Connect another app** | A role of its own where the service can carry one. The page does not show which credential the application got, and offers no choice | Connect through the API, CLI or MCP instead |
+
+An application keeps the credential it was connected with.
+
 ## Variable names
 
 Each service delivers the variables its kind of client conventionally reads:
@@ -107,9 +122,10 @@ Open **Managed services**, choose the service in **My services**, and open **Con
 - the namespace, which is the service name;
 - each address, with a **Copy** button;
 - the name of the Secret that holds the credentials;
-- under **Read a credential yourself**, for each key in that Secret, an Ankra CLI command that prints its value, with a **Copy** button. The command names the service's cluster and also uses `jq`, as in [Read a value](#read-a-value).
+- **Show credentials**, which shows each value in that Secret with a **Copy** button. The values are hidden again after 30 seconds, or when you leave the window. See [Read a value](#read-a-value) for who can show them.
+- under **Read a credential with the CLI**, for each key in that Secret, an Ankra CLI command that prints its value, with a **Copy** button. The command names the service's cluster and also uses `jq`, as in [Read a value](#read-a-value).
 
-The portal never shows the values themselves. The details are derived from the service's package, not observed on the cluster, so they are shown as soon as the service is set up: the addresses answer once the service is running. The section is not shown for a deleted service or while a service is being deleted.
+The details are derived from the service's package, not observed on the cluster, so they are shown as soon as the service is set up: the addresses answer once the service is running. The section is not shown for a deleted service or while a service is being deleted.
 
 The same details are on the service in the API, as `connection` on [Get a managed service instance](/api-reference/services/get-a-managed-service-instance): the `namespace`, the named `endpoints` and the `secret` with its `name` and `keys`. They follow a fixed pattern for each service, below, with `<service>` standing for the service name.
 
@@ -134,14 +150,16 @@ Resolving is not reaching: on their current package versions, PostgreSQL, Valkey
 
 <CliVersion since="0.21.1" command="cluster get secrets --reveal" />
 
-You need a value only to connect something Ankra does not connect for you. Select the service's cluster, then read the Secret by name with `--reveal`, using the Secret and namespace from the table:
+You need a value only to connect something Ankra does not connect for you. In the portal, open the service's connections and select **Show credentials**.
+
+With the CLI, select the service's cluster, then read the Secret by name with `--reveal`, using the Secret and namespace from the table:
 
 ```bash
 ankra cluster select <cluster>
 ankra cluster get secrets <secret> -n <service> --reveal -o json
 ```
 
-Without `--reveal`, every value comes back as a `sha256:` digest. `--reveal` needs the `kubernetes.secrets_reveal` permission on the cluster, which the operator, admin and owner roles carry, and every reveal is recorded in the organisation's audit log. Values under `data` stay base64-encoded.
+Without `--reveal`, every value comes back as a `sha256:` digest. **Show credentials** and `--reveal` both need the `kubernetes.secrets_reveal` permission on the cluster, which the operator, admin and owner roles carry, and every reveal is recorded in the organisation's audit log. Values under `data` stay base64-encoded.
 
 For a PostgreSQL service named `orders-db`, this prints its password:
 
@@ -172,11 +190,11 @@ Storing a value does not reach a running workload: `env-secrets apply` seals the
 
 For a workload that is not an Ankra application, keep the Secret in Git and encrypt it with [SOPS](/guides/sops).
 
-A value you copy this way is yours: [deleting the service](/guides/delete-a-managed-service) does not remove it from the application. Delete it yourself once the application no longer uses the service.
+A value you copy this way is yours: [deleting the service](/guides/delete-a-managed-service) does not remove it from the application. Delete it yourself once the application no longer uses the service. A copy of the `postgresql-app` password stops working when the owner credential is [rotated](/guides/change-a-managed-postgresql-service#rotate-the-owner-credential): copy the new value after a rotation.
 
 ## Notes per service
 
-- **PostgreSQL.** `DATABASE_URL` and `JDBC_DATABASE_URL` carry the operator's `fqdn-uri` and `fqdn-jdbc-uri`. The operator also writes `uri`, `jdbc-uri` and `host` keys, but they name the short host `postgresql-rw`, which resolves only inside the service's own namespace. You connect as `app`, the owner of the database `app`, and superuser access is off. The read-only address reaches replicas only, so it answers only when `instances` is above 1, and no variable names it. The image includes the pgvector and pgaudit extensions. A service that delivers `DATABASE_CA_CERT` accepts encrypted connections only: see [PostgreSQL and TLS](#postgresql-and-tls).
+- **PostgreSQL.** `DATABASE_URL` and `JDBC_DATABASE_URL` carry the operator's `fqdn-uri` and `fqdn-jdbc-uri`. The operator also writes `uri`, `jdbc-uri` and `host` keys, but they name the short host `postgresql-rw`, which resolves only inside the service's own namespace. On the owner credential you connect as `app`, the owner of the database `app`. With a [role of its own](#which-credential-your-application-connects-with) the application logs in as that role, and its sessions act as `app`. Superuser access is off. The read-only address reaches replicas only, so it answers only when `instances` is above 1, and no variable names it. The image includes the pgvector and pgaudit extensions. A service that delivers `DATABASE_CA_CERT` accepts encrypted connections only: see [PostgreSQL and TLS](#postgresql-and-tls).
 - **Valkey.** Authenticate as the `app` user, which `REDIS_USERNAME` carries, with `REDIS_PASSWORD`; `REDIS_URL` is a complete `redis://` URL that carries both. Write to the primary address. The read-replicas address serves reads from every pod.
 - **NATS.** Connect as `app`. `NATS_URL` carries no credentials, so pass `NATS_USER` and `NATS_PASSWORD` separately. JetStream is on; memory-backed streams are disabled.
 - **OpenSearch.** Use HTTPS with basic auth as `admin`, the only user. The certificate is signed by a private CA generated in the cluster: have your client trust `OPENSEARCH_CA_CERT`, which holds that CA's certificate.

@@ -12,7 +12,7 @@ In the portal, you disconnect an application from the service's page, as under [
 </Note>
 
 <Warning>
-**Disconnecting does not revoke a shared credential.** The applications connected to a service share one credential, unless Ankra gave an application a PostgreSQL role of its own. An application on the shared credential keeps the one it has, and it can still use the service from any namespace the network still admits. To make sure it can no longer authenticate, rotate the service's credential, which changes it for every connected application. Ankra has no credential rotation for managed services. Where Ankra gave the application a PostgreSQL role of its own, disconnecting switches that role off and removes it, so no rotation is needed. See [What disconnecting can and cannot do](#what-disconnecting-can-and-cannot-do).
+**Disconnecting does not revoke a shared credential.** The applications connected to a service share one credential, unless Ankra gave an application a PostgreSQL role of its own. An application on the shared credential keeps the one it has, and it can still use the service from any namespace the network still admits. To make sure it can no longer authenticate, rotate the service's credential, which changes it for every application on it. Ankra rotates the owner credential of a PostgreSQL service, as under [Rotate the owner credential](/guides/change-a-managed-postgresql-service#rotate-the-owner-credential), and has no credential rotation for the other services. Where Ankra gave the application a PostgreSQL role of its own, disconnecting switches that role off and removes it, so no rotation is needed. See [What disconnecting can and cannot do](#what-disconnecting-can-and-cannot-do).
 </Warning>
 
 ---
@@ -48,7 +48,7 @@ Ankra checks for readers only while the application's cluster is online, while n
 **A workload whose reference to the Secret was written by hand keeps it in place.** Ankra removes only the reference a deploy attached. A workload that reads `<service>-connection` through a reference someone wrote keeps the disconnection waiting, and with it the Secret, because removing the Secret is the change that would break that workload. Nothing times out: change or remove such workloads yourself. Ankra also cannot see a workload deployed some other way that has no running pod, such as a CronJob between runs or a Deployment scaled to zero. Once the Secret is gone, such a workload starts without its values.
 </Warning>
 
-Disconnecting at once, before the next deploy, is not offered. The application would keep the shared credential it has, so cutting it off at once would only break it without revoking anything. A request with `timing` set to `now` is refused.
+Disconnecting at once, before the next deploy, is offered only for an application with a PostgreSQL role of its own: `timing` set to `now` switches its role off at once, so the application can no longer log in. It is refused when the cluster's Ankra agent cannot run a command in the database pod, and while the service's database has a change that has not settled. For an application on a shared credential `now` is refused: the application would keep the credential, so cutting it off at once would only break it without revoking anything.
 
 ---
 
@@ -65,7 +65,7 @@ The review is a plan the platform resolved for this environment. Each part carri
 | `workloads` | The deployed workloads that read the Secret. Those in `attached_by_ankra` read it through the reference a deploy attached: the next deploy removes it and rolls them. Those in `written_by_hand` read it through a reference someone wrote: change them yourself, or they start without its values once it is gone, and a reference that is not optional keeps them from starting at all. `state` reads `not_stored` when Ankra has no copy of the deployed manifest and so cannot list them, and `not_deployed` when nothing is deployed in the environment. |
 | `network` | Whether the namespace loses access to the service's client port, and why, as under [Network access](#network-access). |
 | `data` | That nothing is deleted from the service. |
-| `timing` | That the disconnection takes effect with the next deploy. `deploy_now_offered` is `true` when the environment has a deployment to deploy again. |
+| `timing` | When the disconnection takes effect: with the next deploy, or at once (`now`). `deploy_now_offered` is `true` when the environment has a deployment to deploy again, and `now_offered` is `true` for an application with a PostgreSQL role of its own whose role can be switched off at once. |
 | `kept` | What stays after the disconnection has finished, as under [What stays](#what-stays). |
 
 Beside the plan, `running_pods` lists the pods that read the Secret right now, read when the answer is served. It is not part of the plan, so it can change without the review changing.
@@ -76,11 +76,11 @@ An environment on another cluster than the service never received a connection f
 
 ## What disconnecting can and cannot do
 
-Every service Ankra publishes gives all the applications connected to it one shared credential. A disconnection removes the connection Ankra delivered, the workloads' reference to it and, for most services, the namespace's network access. It never changes the credential.
+Every service Ankra publishes has one shared credential. A PostgreSQL service gives each application a role of its own instead, unless the application was connected with the owner credential or the service cannot carry a role: see [Which credential your application connects with](/guides/connect-to-a-managed-service#which-credential-your-application-connects-with). For an application on a shared credential, a disconnection removes the connection Ankra delivered, the workloads' reference to it and, for most services, the namespace's network access. It never changes the credential. For an application with a role of its own, it also switches the role off and removes it.
 
 | Service | The shared credential | Disconnecting removes | Disconnecting cannot guarantee |
 |---------|-----------------------|-----------------------|--------------------------------|
-| PostgreSQL | The password of `app`, the owner of the database | The delivered connection, the workloads' reference to it, and the namespace's access to port 5432 | The application keeps the owner's password and its full rights from any namespace the network still admits. The data it wrote stays in the database. |
+| PostgreSQL | The password of `app`, the owner of the database, for an application connected with the owner credential | The delivered connection, the workloads' reference to it, and the namespace's access to port 5432. An application's role of its own is switched off and removed | On the owner credential, the application keeps the owner's password and its full rights from any namespace the network still admits. The data it wrote stays in the database, owned by `app`. |
 | Valkey | The password of the `app` user | The delivered connection, the reference, and the namespace's access to port 6379 | The password does not change, and the keys the application wrote stay. |
 | NATS | The password of the `app` user | The delivered connection, the reference, and the namespace's access to port 4222 | The password does not change, and the streams and consumers the application created stay. |
 | OpenSearch | The `admin` password | The delivered connection, the reference, and the namespace's access to port 9200 | The admin password does not change, so from a namespace the network still admits the application could still administer the search cluster. Its indices stay. |
@@ -90,7 +90,7 @@ Every service Ankra publishes gives all the applications connected to it one sha
 
 For every service:
 
-- **Rotating a shared credential affects every connected application.** It is the only way to make sure an application disconnected from a shared credential can no longer authenticate, and Ankra has no credential rotation for these services. An application with a PostgreSQL role of its own needs no rotation: disconnecting switches its role off and removes it.
+- **Rotating a shared credential affects every application on it.** It is the only way to make sure an application disconnected from a shared credential can no longer authenticate. Ankra rotates PostgreSQL's owner credential, as under [Rotate the owner credential](/guides/change-a-managed-postgresql-service#rotate-the-owner-credential), and has no credential rotation for the other services. An application with a PostgreSQL role of its own needs no rotation: disconnecting switches its role off and removes it.
 - **The network change holds only where the cluster's network plugin enforces NetworkPolicy.** New connections from the namespace are then refused. Connections already open may stay open until they close, depending on the plugin. A service installed on a package version older than the one that narrowed its client port (`postgresql` 1.5.0, `valkey` 1.4.0, `nats` 1.2.0, `opensearch` 1.4.0, `seaweedfs` 1.4.0) admits every namespace on it, so nothing changes on the network.
 - **Nothing is deleted from the service.** For PostgreSQL the database and everything the application wrote stay. For the other services Ankra cannot tell which keys, streams, indices, objects, logs or metrics the application wrote, so nothing is deleted.
 
@@ -272,7 +272,7 @@ ankra cluster get secrets -n <namespace>
 | `The service changed since it was read; reload it and review the disconnection again` | The service's `generation` moved | Read the service again and prepare a new review |
 | `The disconnection review has expired; review it again` | The 10-minute window passed | Prepare a new review |
 | `The disconnection changed since it was reviewed; review it again` | Something the review covers changed, or the digest is not the one prepared | Prepare a new review |
-| `Disconnecting now is not available: ...` | `timing` was `now` | Use `after_next_deploy` |
+| `Disconnecting now is not available: ...` | `timing` was `now` for an application on a shared credential, or the role of its own cannot be switched off at once: the cluster's Ankra agent cannot run a command in the database pod, or the service's database has a change that has not settled | Use `after_next_deploy`, or update the agent, or wait until the service's deploy has settled |
 | `This service gives the application its conventional connection names (such as DATABASE_URL) and another service of the same kind is connected; ...` | The review asks for a choice and none was made | Prepare the review again with a choice |
 | `Choose one of the services the disconnection review lists for the connection names, or none, and only when the review asks for it` | The choice is not one the review offers, or the review asks for none | Prepare the review again without it, or with one of `choices` |
 | `Too many open disconnection reviews; confirm one or let it expire before preparing another` | 10 reviews of yours, or 50 in the organisation, are waiting | Confirm one, or let them expire after 10 minutes |
