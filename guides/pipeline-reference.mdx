@@ -142,7 +142,7 @@ concurrency:
 | Key | Fields | Fires on |
 |-----|--------|----------|
 | `on.push` | `branches`, `paths` | A push to a matching branch whose changed files match `paths`. Empty `branches` matches every branch; empty `paths` matches every change. |
-| `on.pull_request` | `branches`, `paths`, `fork_policy` | A pull request opened, synchronised or reopened against a matching **base** branch, or retargeted to one: a change of base branch plans a new run for the same head against the new base, and its check replaces the old one. `fork_policy` is `none` (refuse), `read_only` (the default: no secrets, no credentials, no identity beyond reading the run) or `trusted`; it is a protected section. A run that ends up restricted is also budget-clamped - at most 8 matrix legs per stage, a 60-minute step timeout, 2 CPU and 4Gi per step, no sidecar services, no shared caches and 256 MiB of artifacts and logs per run - and the clamps are applied to the plan, so what a reviewer reads is what executes. See [Forks](/guides/ankra-pipelines#what-a-step-runs-as). |
+| `on.pull_request` | `branches`, `paths`, `drafts`, `fork_policy` | A pull request opened, synchronised or reopened against a matching **base** branch, or retargeted to one: a change of base branch plans a new run for the same head against the new base, and its check replaces the old one. `drafts` is `true` by default, which runs a draft pull request like any other; see [Draft pull requests](#draft-pull-requests). `fork_policy` is `none` (refuse), `read_only` (the default: no secrets, no credentials, no identity beyond reading the run) or `trusted`; it is a protected section. A run that ends up restricted is also budget-clamped - at most 8 matrix legs per stage, a 60-minute step timeout, 2 CPU and 4Gi per step, no sidecar services, no shared caches and 256 MiB of artifacts and logs per run - and the clamps are applied to the plan, so what a reviewer reads is what executes. See [Forks](/guides/ankra-pipelines#what-a-step-runs-as). |
 | `on.tag` | `patterns` | A pushed tag matching one of the glob patterns |
 | `on.schedule` | list of `cron`, `branch`, `stages` | A five-field cron expression, numeric fields only (`MON` and `JAN` are refused, because the scheduler evaluates the fields numerically). `branch` defaults to the repository's default branch; `stages` restricts the run to a subset, which is how a nightly runs only the expensive suites. Schedules fire from a stored watermark, through the same trigger every push and pull request uses. |
 | `on.manual` | `inputs` | A dispatch from the CLI or the API with the declared inputs |
@@ -590,6 +590,25 @@ The `checkout` stage's own credential helper is not available to later stages, o
 
 `credentials` is protected like `secrets`: a pull request run receives the block on the default branch's approved definition, not the one on its own head.
 
+### Draft pull requests
+
+With `drafts: false`, a pipeline leaves draft pull requests alone and runs once one is ready:
+
+```yaml
+on:
+  pull_request:
+    branches: ["main"]
+    drafts: false
+```
+
+- **An event for a draft starts no run.** Opening a draft or pushing to one is recorded `skipped` with the sentence "This pull request is a draft and this pipeline's on.pull_request.drafts is false, so no run was planned; marking it ready for review starts one." The pull request's check waits instead of passing: unlike other skips, a draft's skip does not pass a required check, and the run that marking the pull request ready starts takes the check over.
+- **Marking it ready for review runs its head**, even when no commit was pushed since. GitHub sends that as its own event, GitLab as an update that takes the draft flag off, and Bitbucket Cloud as an update whose draft flag is now false; each runs the head the same way.
+- **Turning a pull request back into a draft starts nothing**, and its next push is skipped again.
+- **A pipeline that runs drafts** (no `drafts` key, or `drafts: true`) runs a draft's events like any other pull request's. On GitHub and GitLab, marking it ready then starts nothing new, unless the pipeline reads `event.pull_request.draft`: then marking it ready runs the head again, with the flag false.
+- **A re-run of a draft's run still runs**, as a re-run of a pull request outside `branches` or `paths` does.
+
+To run a draft but leave some stages for later, keep drafts running and read the flag in a condition instead: `if: "!event.pull_request.draft"` keeps a stage out of every draft's run. `event.pull_request.draft` is the provider's answer when the event arrived (GitLab's `work_in_progress` on older versions), is `false` outside a pull request, and is stored with the run, so a re-run reads what the original read.
+
 ### What a git token reaches
 
 On GitHub, a `git` binding's token is minted for the step that receives it and for no other step. It reaches the run's own repository with `contents: read`, and GitHub adds `metadata: read`. It lives for an hour and is never shared with another step or run.
@@ -627,7 +646,7 @@ Any string field may embed expressions between `${{` and `}}`; the text inside i
 | Context | Paths |
 |---------|-------|
 | `ankra` | `organisation`, `repository.owner`, `repository.name`, `repository.provider` (the stored provider: `github`, `gitlab` or `bitbucket_cloud`), `application` (empty for a bare repository), `ref` (the full git reference the run identifies itself by: `refs/heads/main` for a push, `refs/tags/v1.2.0` for a tag, and `refs/pull/<n>/head` for a pull request, so a concurrency group keyed on it serialises each pull request on its own; the base branch a pull request targets is `event.ref`), `sha`, `sha_short` (7 characters), `run.id`, `run.number`, `environment.name`, `environment.url`, `environments` (list of strings: the application environments a push of the run's branch deploys to - see [Where a push deploys](#where-a-push-deploys)), `urls.run`, `urls.portal` |
-| `event` | `kind` (`push`, `pull_request`, `tag`, `schedule`, `manual`, `api`), `provider` (`github`, `gitlab`, `bitbucket` - Bitbucket Cloud is `bitbucket` here, where `ankra.repository.provider` spells it `bitbucket_cloud`), `pull_request.number`, `pull_request.is_fork`, `pull_request.head_repo`, `ref`, `before_sha`, `changed_files` |
+| `event` | `kind` (`push`, `pull_request`, `tag`, `schedule`, `manual`, `api`, `agent`, `rerun`), `provider` (`github`, `gitlab`, `bitbucket` - Bitbucket Cloud is `bitbucket` here, where `ankra.repository.provider` spells it `bitbucket_cloud`), `pull_request.number`, `pull_request.is_fork`, `pull_request.head_repo`, `pull_request.draft` (see [Draft pull requests](#draft-pull-requests)), `ref`, `before_sha`, `changed_files` |
 | `inputs.<name>` | The validated dispatch inputs |
 | `matrix.<name>` | The current matrix leg |
 | `vars.<name>` | Organisation, cluster and environment variables |
@@ -673,12 +692,13 @@ Every event that reaches the trigger is decided in order, and the answer is reco
 | `enqueued` | One run was queued | Yes |
 | `already_queued` | A run for this event is still queued; the redelivery joined it | No new run |
 | `already_recorded` | A run for the same commit, trigger, reference and pull request exists inside the recent-run window - running, or concluded skipped; the redelivery joined it | No new run |
-| `skipped` | The trigger matched but its branch, tag or path filter excluded the event, or a pushed commit carries a [skip marker](#skipping-a-push-with-skip-ci) the organisation honours on that branch | Yes, concluded with outcome `skipped` and the planner's sentence, or error class `skip_marker` and a sentence naming the marker |
+| `skipped` | The trigger matched but its branch, tag or path filter excluded the event, the pull request is a draft and `on.pull_request.drafts` is `false`, or a pushed commit carries a [skip marker](#skipping-a-push-with-skip-ci) the organisation honours on that branch | Yes, concluded with outcome `skipped` and the planner's sentence, or error class `skip_marker` and a sentence naming the marker |
 | `refused` | A dispatch the planner refused - an undeclared `on.manual`, an input outside its declared type | No; the diagnostics go back to the caller |
 | `repository_not_onboarded` | The repository is not connected to a pipeline | No |
 | `no_ci_cluster` | The organisation has nowhere to run: no repository override, no CI pool member, no pipeline cluster, no AI staging cluster, no cluster confirmed as non-production and no playground | No, for a provider event; a dispatch still gets its run row |
 | `no_definition` | The repository has no stored definition | No |
 | `trigger_not_declared` | The definition's `on:` block does not declare this event kind | No |
+| `ready_for_review_ignored` | A draft pull request was marked ready for review on GitHub or GitLab, and the pipeline runs drafts without reading `event.pull_request.draft`, so the draft's own events already ran its head | No |
 | `fork_policy_pending` | Reserved in the metric's stable label set; no longer returned in the ordinary case. A pull request whose head lives in a fork, or whose provenance could not be established, is enqueued and runs restricted today - see [Forks](/guides/ankra-pipelines#what-a-step-runs-as) | No |
 
 A run the trigger meets while the organisation's billing standing pauses pipeline runs is recorded `skipped` with error class `billing_restricted`. Its message names the remedy, and the check run and commit status settle it as action required, never as a skip a required check would pass on.
