@@ -1,6 +1,6 @@
 ---
 title: ankra.yaml reference
-description: Every key of .ankra/ankra.yaml, the application descriptor - metadata, the deploy options that drive the deploy form, the components block that declares a monorepo's deployable apps, and the health block the readiness gate reads.
+description: Every key of .ankra/ankra.yaml, the application descriptor - metadata, the deploy options that drive the deploy form, the components block that declares a monorepo's deployable apps, the charts block that declares the Helm charts a repository releases itself, and the health block the readiness gate reads.
 ---
 
 `.ankra/ankra.yaml` is an [application's](/concepts/applications) descriptor. Ankra writes it into the setup pull request beside `.ankra/manifests/` and [`.ankra/pipeline.yaml`](/guides/pipeline-reference), and reads it back from the tracked branch on every analysis run, so what the file says in Git is what the application is:
@@ -8,6 +8,7 @@ description: Every key of .ankra/ankra.yaml, the application descriptor - metada
 - **`metadata`** describes the application, in the shape of a Helm `Chart.yaml`.
 - **`options`** is the application's deploy-time contract: the inputs the deploy form asks for and the deploy endpoint validates.
 - **`components`** (optional) declares the application's deployable components, for a repository whose layout Ankra cannot infer correctly on its own.
+- **`charts`** (optional) declares the Helm charts the repository releases itself, so the application owns the add-ons they run as.
 - **`health`** (optional) declares the application's liveness and readiness routes and a latency budget. The readiness gate, a platform setting, reads the readiness routes and the budget.
 
 ## Full example
@@ -62,6 +63,7 @@ A generated descriptor lists all fifteen default options (below); the example sh
 | `metadata` | block | required | See [Metadata](#metadata). `metadata.name` is required. |
 | `options` | list | none | The deploy options - see [Options](#options) |
 | `components` | list | none | The declared components - see [Components](#components) |
+| `charts` | list | none | The Helm charts the repository releases itself - see [Charts](#charts) |
 | `health` | block | none | The health routes and latency budget - see [Health](#health) |
 
 Any other top-level key is ignored.
@@ -70,7 +72,7 @@ Keep the file at `.ankra/ankra.yaml`, outside `.ankra/manifests/`: the files in 
 
 ### A file Ankra cannot read
 
-A descriptor does not parse when it is empty or not valid YAML, has the wrong `apiVersion` or `kind`, has an `options` value that is not a list, has an option without a name or whose name uses anything but letters, digits and underscores, has an option whose `default` or `description` is not a single value, or has a value of the wrong type, such as a list where a string belongs. A refused `components` or `health` block does not stop the rest of the file parsing (see [A declaration Ankra cannot honour](#a-declaration-ankra-cannot-honour) and [Health](#health)).
+A descriptor does not parse when it is empty or not valid YAML, has the wrong `apiVersion` or `kind`, has an `options` value that is not a list, has an option without a name or whose name uses anything but letters, digits and underscores, has an option whose `default` or `description` is not a single value, or has a value of the wrong type, such as a list where a string belongs. A refused `components`, `charts` or `health` block does not stop the rest of the file parsing (see [A declaration Ankra cannot honour](#a-declaration-ankra-cannot-honour), [A charts block Ankra cannot honour](#a-charts-block-ankra-cannot-honour) and [Health](#health)).
 
 Every analysis run reads the file from the tracked branch, and what the run could read decides the deploy options and the components:
 
@@ -247,6 +249,63 @@ When Ankra rewrites the descriptor, for example to change the generated options,
 
 Each declared component gets its own build in `.ankra/pipeline.yaml`, attributed by its `build-<component>` stage name or by [`build.component`](/guides/ankra-pipelines#which-component-a-build-belongs-to). `ankra pipeline validate` reports two `kind: build` stages that publish to the same repository as a fatal `pipeline_build_component:` finding when both always run, because each run's commit tag would be overwritten by whichever stage publishes last. When at least one of them runs only under a condition (`if`, `when` or `matrix`, or an `on_failure` or `finally` stage), the finding is a warning. See [Validation](/guides/pipeline-reference#validation).
 
+## Charts
+
+`charts` declares the Helm charts the repository builds and releases itself, with its own workflow, and that run as [add-ons](/platform/addon-catalog). Each declared chart is one component of the application: every add-on installed from that chart is a place the application runs, and the [application page](/platform/application-page#components) shows it under the chart's name.
+
+```yaml
+charts:
+  - path: deploy/charts/cluster-api
+    repository: oci://registry.example.com/platform
+  - path: deploy/charts/cluster-maintenance
+    repository: oci://registry.example.com/platform
+  - path: .
+    repository: https://charts.example.com/stable
+    name: platform-gateway
+```
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `path` | string | required | The chart's directory, relative to the repository root. `.` is the root. A path to the chart's `Chart.yaml` names its directory. |
+| `repository` | string | required | Where the chart is published: an OCI repository (`oci://<registry>/<project>`) or an HTTP chart repository (`https://<host>/<path>`). It must be a literal URL. |
+| `name` | string | the directory's name | The chart's name, as its `Chart.yaml` declares it: lower-case letters and digits joined by hyphens. A chart at the repository root needs it. |
+
+The block is separate from `components`. A component is an image the application builds, with its own build stage and image repository. A chart is something that deploys, and it can run an image built somewhere else: one image can ship as several charts.
+
+### Which add-ons a chart claims
+
+An add-on is a place the application runs when its chart has the declared `name` and it was installed from the declared `repository`. Either spelling of the source counts: the repository itself (`oci://registry.example.com/platform`) or the repository followed by the chart's name (`oci://registry.example.com/platform/cluster-api`). Case and a trailing slash do not matter.
+
+A declared chart does not claim an add-on of the same name installed from another source: CloudNativePG publishes a chart called `cluster`, and a chart you declare as `cluster` with your own `repository` does not claim it. This is why `repository` is required. An application also claims add-ons whose chart carries its own name. When the repository declares charts, such an add-on counts only when it came from the registry project or account one of them is published to, such as `registry.example.com/platform` or `ghcr.io/acme`, or records no source: one of that name from anywhere else is somebody else's chart. This does not apply when the repository's own chart, or the chart the application publishes, carries that name. A repository that declares no charts claims add-ons of the application's name from any source, so do not name such an application after a chart it does not release.
+
+Ankra does not deploy a declared chart. The repository's own workflow releases it, the add-on is managed on its cluster's stack, and the application page shows the chart's places read only, with no Deploy, Park or Remove.
+
+### When the declaration is read
+
+Every analysis run reads the block from the tracked branch. On a GitHub repository, every push to the default branch that changes `.ankra/ankra.yaml` reads it too, at the pushed commit, so the charts follow the file without running setup again.
+
+| `.ankra/ankra.yaml` | The charts the application records |
+|---|---|
+| Has a `charts` block Ankra can honour | The declared charts, in the order written |
+| Has no `charts` key, or is removed | None. The application page shows no declared charts. |
+| Could not be read, does not parse, or its `charts` block is refused | The charts recorded before. Nothing is cleared. |
+
+### A charts block Ankra cannot honour
+
+The block is validated on its own and is refused as a whole, never partly applied. Ankra refuses it when:
+
+- `charts` is not a list, or is an empty list (remove the key instead)
+- an entry is not a mapping, or has a key other than `path`, `repository` and `name`
+- an entry has no `path`, or its `path` is absolute or leaves the repository with `..`
+- a `name` is not lower-case letters and digits joined by hyphens, or the directory a missing `name` defaults to is not one
+- a chart at the repository root has no `name`
+- an entry has no `repository`, or its `repository` is not a literal URL starting with `oci://`, `https://` or `http://` and naming a host
+- two entries share a name, or name the same directory
+
+Ankra reports the first problem it finds. An analysis run reports a refused block as the failed setup task `read_declared_charts`, with the reason, and keeps the charts it recorded before. Fix the block and reconcile the application. A successful read reports the same task as `Using the 3 chart(s) declared in .ankra/ankra.yaml: cluster-api, cluster-maintenance, platform-gateway`.
+
+When Ankra rewrites the descriptor, it keeps your `charts` block, refused or not: the same entries and values in the same order, though comments inside the block are not kept and its layout can change.
+
 ## Health
 
 `health` declares the application's liveness and readiness routes and a latency budget. The readiness gate, a platform setting, reads the readiness routes and the budget; liveness routes are kept on the application's contract.
@@ -295,6 +354,7 @@ Before Ankra commits a descriptor itself, in the setup pull request or in a comm
 | `descriptor_kind:` | The wrong `apiVersion` or `kind` |
 | `descriptor_options:` | An `options` value that is not a list, an option without a name, an option name that uses anything but letters, digits and underscores |
 | `descriptor_components:` | A refused `components` block - see [A declaration Ankra cannot honour](#a-declaration-ankra-cannot-honour) |
+| `descriptor_charts:` | A refused `charts` block - see [A charts block Ankra cannot honour](#a-charts-block-ankra-cannot-honour) |
 | `descriptor_health:` | A refused `health` block - see [A health block Ankra cannot honour](#a-health-block-ankra-cannot-honour) |
 
 The same validation applies to a file directly under `.ankra/` whose name ends in `-ankra.yaml`, such as `.ankra/web-ankra.yaml`, the per-component descriptor of a multi-app setup. An analysis run reads only `.ankra/ankra.yaml`.

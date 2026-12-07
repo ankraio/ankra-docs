@@ -87,6 +87,30 @@ stateDiagram-v2
 
 A car whose run concludes **skipped** counts as passing. For example, every changed file is outside `on.pull_request.paths`. A skipped car is never a promotion source, though.
 
+## See which pull requests are aboard
+
+<Warning>
+**Closed beta.** The **Trains** view is enabled per organisation on request. [Contact support](/platform/support) to have it turned on for your organisation.
+</Warning>
+
+Open **Trains**, then the repository junction. The roster lists the admitted pull requests from front to rear. Each car shows its PR number, phase and author when available. **PR checks** has a separate queue. A PR can appear there while its car is already on the train.
+
+Select a car to see its source commit, target branch, position and linked test batch. Several cars can share one run. If a car is waiting, look for its recorded reason. You can open the car immediately ahead to see what it is waiting for, or follow a batch job into the logs for that attempt. **Replay** lets you step through recorded movements. **Latest** returns to the current observation.
+
+### Track a commit through release
+
+Open **Train tracks** to see queue order and which PRs share a test run. Select a carriage to inspect its PR or an engine to follow its run. If Ankra can read CI runs while queue positions are unavailable, the engines still link to their runs. Expand **Queue positions and batch details** for the full roster. **Failures and retries** shows failed attempts and their logs. **Completed batches** shows what each run tested and what reached the release queue.
+
+On the Trains overview, **Recent check failures** shows the newest failures for each repository. Select **View job logs** to open the failing attempt at its first failure line. When the job is unavailable, **Inspect run** opens the run.
+
+To find a change, enter a PR number such as `#415` or a commit SHA in **Track a commit or PR**. A prefix of at least seven hexadecimal characters searches observed revisions. Use the full 40-character SHA to also check repository history.
+
+- **Find the right head.** A SHA can match a PR head, a built car, a merge commit or a pipeline run. For a commit inside a PR, the tracker can also check which PR head contained it. If the result shows an associated PR, inspect the head SHA before following a test. When a PR has several heads, use **Track head** to narrow the results.
+- **Follow the batch.** The pull request's own checks, its train admission and its batch run have separate records. **Completed test batches** lists finished runs with their verdict, finish time, recorded pull requests and logs. A passed batch can still have cars waiting to merge.
+- **Confirm delivery.** After a car merges, the tracker links the default-branch release whose head matches its squash merge commit. The cluster rollout shows the deployment job's recorded status when its application, cluster, release run and commit all match. A release can be linked before a rollout is recorded.
+
+A partial-history message means Ankra could check only some records. If a full search finishes without a match, it found no linked PR or run for that revision in this repository.
+
 ## Several cars at once
 
 With `--max-cars 3`, the train tests three pull requests as one batch. Each car is built on the ones ahead, and one pipeline run, on the last car, tests all three.
@@ -201,6 +225,20 @@ There are four ways in, and they all lead to the same queue: by hand (portal or 
 **Who may add a pull request.** You need `pipelines.operate` and must be a person, not a service token. You also need one of these: organisation administrator, the pull request's author, or write access to the repository on GitHub through your verified GitHub identity. You can always remove an entry you added yourself. When GitHub cannot be asked, nothing changes and the command says so.
 
 **Pushing to a pull request in the train takes it out** (`head_changed`). The train merges the head a person put in it, never one that arrived later. Push your fix, then add it again.
+
+### A head that already left the train
+
+Ankra refuses to add a pull request at a head that left the train for a reason the same head meets again: `stale_against_main` or `merge_conflict`, or a car that failed there twice. It refuses whichever way a person asks: by hand, over the API or MCP, with the label or with merge when green. The refusal names the departure and its detail. Answer it with a push: merge the base branch, fix what failed, and push. Re-running the pull request's own run does not help, because a re-run tests the base the run was created on, not the base the train tests against now.
+
+A car that failed once may go back at the same head, because a flaky test or a car ahead that broke it can pass the second time. Every other departure, such as `dequeued`, `run_untested` or `merge_declined`, leaves the head free.
+
+When the cause is gone without a push, for example the base branch was fixed since or the runs died on infrastructure, say so and the head goes back in. The reason takes 10 to 500 characters, and the audit log records it with the departure it overrode.
+
+```bash
+ankra pipeline train add 412 --readd-reason "main fixed the coverage gate in #7380"
+```
+
+Over the API the field is `readd_reason`, and the MCP `add_to_merge_train` tool takes the same name. The `ankra:merge-train` label and merge when green cannot give a reason, so the refused pull request gets a note naming the departure and the command above.
 
 ## Auto-admit: let Ankra add pull requests
 
@@ -495,12 +533,13 @@ curl -X PUT https://platform.ankra.app/api/v1/org/pipeline-repositories/<reposit
 
 | Reason | Status | What it means and what to do |
 |---|---|---|
-| `run_failed` | evicted | The car's run did not pass. Open the linked run, fix, and add it again |
+| `run_failed` | evicted | The car's run did not pass. Open the linked run, fix, push, and add it again. The same head may go back once; a [second failure there](#a-head-that-already-left-the-train) needs a push |
+| `stale_against_main` | evicted | The pull request changes Go packages the base branch has changed since its own run, and the fresh run Ankra started against the current base failed. The detail names the step. Merge the base branch in, fix and push: a re-run of its own run replays its old base. The same head is [not taken again](#a-head-that-already-left-the-train) |
 | `run_untested` | evicted | Three of its car's runs ended without testing it: a step never got a CI node, the car's commit could not be fetched, or Ankra failed. With [infrastructure recovery](#infrastructure-recovery) on, such runs went on for 12 hours. Nothing failed against the pull request. Add it again |
 | `head_check_failed` | evicted | With [infrastructure recovery](#infrastructure-recovery) on, its car passed but its own required pipeline check failed on the change. Fix it and push, or re-run the check, then add it again |
 | `head_check_untested` | evicted | With [infrastructure recovery](#infrastructure-recovery) on, its own required pipeline check ended without testing the change, and so did the re-run Ankra started. Add it again |
 | `run_cancelled` | evicted | The car's run was cancelled |
-| `merge_conflict` | evicted | It does not merge cleanly onto the base and the pull requests ahead. Rebase or merge `main` in, then add it again |
+| `merge_conflict` | evicted | It does not merge cleanly onto the base and the pull requests ahead. Rebase or merge `main` in, push, then add it again. The same head is [not taken again](#a-head-that-already-left-the-train) |
 | `head_changed` | evicted | Pushed to after it entered the train. Add it again to test the new head |
 | `base_branch_changed` | evicted | The pull request now targets a branch that is neither the base branch nor the branch of the pull request it is stacked on, or the repository's default branch changed |
 | `parent_left` | evicted | The pull request it is [stacked on](#stacked-pull-requests) left the train without merging. The detail names it and why, such as `#74: run_failed`. Add it again once that pull request is back in the train |
@@ -574,7 +613,7 @@ In a batch, only the last pull request's merge is a tree the batch's run tested,
 | `ankra pipeline train enable [--max-cars 1-8]` | Turn the train on, or change how many cars test at once | `pipelines.manage` |
 | `ankra pipeline train enable --parallel-cars <1-4\|auto> [--parallel-cars-ceiling 1-8]` | Test several batches at once, or let the train choose how many from free CI ([Several batches at once](#several-batches-at-once)) | `pipelines.manage` |
 | `ankra pipeline train disable` | Turn it off. The train empties on the next pass | `pipelines.manage` |
-| `ankra pipeline train add <pr> [--head-sha <sha>]` | Put a pull request at the end of the train. A stacked one needs the pull request below it in the train | `pipelines.operate`, and author, writer or admin |
+| `ankra pipeline train add <pr> [--head-sha <sha>] [--readd-reason <why>]` | Put a pull request at the end of the train. A stacked one needs the pull request below it in the train. `--readd-reason` puts back a [head that already left](#a-head-that-already-left-the-train) | `pipelines.operate`, and author, writer or admin |
 | `ankra pipeline train list` | The train in order: pull request (a stacked one shows `(on #N)`, CLI 0.51.0+), status, attempt, car, run (`-` for a car tested by the run of the last car in its batch), entry id. Then what recently left, with why | Membership |
 | `ankra pipeline train remove <entry-id>` | Take one entry out | `pipelines.operate` |
 | `ankra pipeline train front <pr or entry-id>` (CLI 0.47.0+) | Move a pull request ahead of every car still queued, building or testing. Cars it passes are rebuilt. The bottom of a stack moves with the whole stack, in order; a pull request whose parent is still in the train is refused | Organisation administrator with `pipelines.operate` |
