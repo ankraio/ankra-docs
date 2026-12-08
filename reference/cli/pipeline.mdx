@@ -1627,6 +1627,14 @@ the commit you reviewed. A push to the pull request after it entered takes it
 out of the train again. A pull request already in the train is answered with
 its entry.
 
+A head that already left the train as stale_against_main or merge_conflict, or
+whose car failed there twice, is refused with the departure named: the same
+head would only leave again. Merge the base branch, fix and push instead. A
+rerun of the pull request's own run replays the base it was created on, so it
+passes without proving anything. When the cause is gone without a push (the
+base branch was fixed since, the runs died on infrastructure), say so with
+`--readd-reason` and the head goes back in; the audit log records the reason.
+
 You must be an organisation administrator, the pull request's author, or have
 write access to the repository on GitHub (through the GitHub identity you
 linked from the Ankra portal), as well as pipelines.operate.
@@ -1642,6 +1650,7 @@ ankra pipeline train add <pull request number> [flags]
 | `--application` |   | Application name or id whose pipeline to act on |
 | `--head-sha` |   | Full commit sha to pin as the head the train tests and merges |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--readd-reason` |   | Why a head that already left the train for a reason the same head meets again will pass now (10 to 500 characters) |
 | `--repository` |   | Pipeline repository id to act on (mutually exclusive with `--application`) |
 
 ## ankra pipeline train disable
@@ -1664,6 +1673,13 @@ ankra pipeline train disable [flags]
 
 Switch the merge train on and set how it runs. A flag you leave out keeps its
 current value.
+
+`--max-cars` &lt;n&gt;|auto sets how many pull requests are tested at once, each
+stacked on the ones ahead of it, from 1 to 8. auto has the train pick it on
+every pass as the batch size that merges the most per car run, from the share
+of the last 30 pull requests to leave the train that failed on their own work;
+with fewer than 10 of them it keeps the number last set. A number takes it out
+of auto. enable and list print the number in use with "(auto: &lt;reason&gt;)".
 
 `--auto-admit` off|shadow|on decides whether the train adds pull requests by
 itself. shadow only records which ones it would add.
@@ -1775,6 +1791,36 @@ get; every batch, and a car whose base branch moved since that run, runs those
 stages in full. The car's check says why. A service account token may switch
 it on but not off.
 
+`--side-lanes` &lt;n&gt; sets how many suspects of a failed car run the train tests
+alone at once, beside the train, from 0 to 8. 0, the default, is no side lane:
+a car whose run failed on its own work leaves the train, and a failed batch is
+split in two and tested again half by half. Above 0, the train names the pull
+requests the failure can be (those whose changed files match the paths of a
+stage that failed; every pull request in the batch when a failed stage has no
+paths or its paths cannot be read), sets them aside (suspect_set_aside) and
+rebuilds the others at once as one batch, and tests each suspect alone on the
+base branch head, up to n at once. A suspect that passes alone goes back in the
+train behind its cars (suspect_cleared); one that fails alone leaves as
+run_failed. When every suspect of a failed run had already passed alone, the
+last of them leaves as run_failed, failing only together with the others. A run
+that gave no verdict sets nobody aside. Setting it back to 0 puts every suspect
+back in the train (side_lane_closed). `--side-lanes` auto has the train pick it on
+every pass: one lane for each suspect set aside, bounded by the organisation's
+free pipeline run slots less one kept for the train's own car, from 1 to 8. A
+number takes it out of auto.
+
+`--parallel-cars` &lt;n&gt; tests n batches of `--max-cars` pull requests at once, from 1
+to 4: each batch is built on the last car of the batch ahead of it and its run
+starts at once, and batches still merge in order. `--parallel-cars` auto lets the
+train choose n itself on every pass: the batches already holding a car, plus as
+many more as the CI pool's free step slots hold at the repository's measured
+peak steps per car run, beside a tenth of the pool kept for pull request runs,
+up to `--parallel-cars-ceiling` (1 to 8, 4 by default). It adds no batch while a
+step waits on a CI slot, while the CI pool is losing runs or while the pool
+cannot be read, and it never cuts a batch already testing, so a full pool only
+stops new batches. 'ankra pipeline train list' shows the number it chose and
+why; a number for `--parallel-cars` takes the train out of auto.
+
 ```bash
 ankra pipeline train enable [flags]
 ```
@@ -1783,6 +1829,7 @@ ankra pipeline train enable [flags]
 
 ```bash
 ankra pipeline train enable --max-cars 4
+ankra pipeline train enable --max-cars auto --side-lanes auto
 ankra pipeline train enable --auto-admit on --auto-admit-criterion ready_shadow
 ankra pipeline train enable --auto-admit-criterion ready
 ankra pipeline train enable --auto-admit-protected-paths 'alembic/**,deploy/**'
@@ -1797,6 +1844,9 @@ ankra pipeline train enable --auto-admit-stale-green admit
 ankra pipeline train enable --infrastructure-recovery on
 ankra pipeline train enable --trusted-head-run on
 ankra pipeline train enable --tree-verified-cars on
+ankra pipeline train enable --side-lanes 3
+ankra pipeline train enable --parallel-cars 2
+ankra pipeline train enable --parallel-cars auto --parallel-cars-ceiling 6
 ```
 
 **Flags**
@@ -1819,9 +1869,12 @@ ankra pipeline train enable --tree-verified-cars on
 | `--auto-admit-protected-paths-none` | `false` | Protect no path, so migrations and deploy values enter at ready too |
 | `--auto-admit-stale-green` |   | What auto-admit does with a pull request whose own run passed more than 24 hours ago: hold (it waits for a newer run) or admit (it enters and its car tests it); omitted keeps the current rule |
 | `--infrastructure-recovery` |   | Whether the train recovers from CI infrastructure outcomes itself (parks a passed car whose own check did not finish, rebuilds a car whose run gave no verdict, holds new cars while the CI pool loses runs): on or off; omitted keeps the current value |
-| `--max-cars` | `1` | How many pull requests are tested at once (1-8), each stacked on the ones ahead of it |
+| `--max-cars` |   | How many pull requests are tested at once, each stacked on the ones ahead of it: 1-8, or auto for the train to pick it on every pass from how often recent pull requests failed; omitted keeps the current value |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--parallel-cars` |   | How many batches of `--max-cars` pull requests are tested at once, each built on the one ahead (1-4), or auto to let the train choose from free CI capacity; omitted keeps the current value |
+| `--parallel-cars-ceiling` | `0` | The most batches `--parallel-cars` auto may choose (1-8); omitted keeps the current value |
 | `--repository` |   | Pipeline repository id to act on (mutually exclusive with `--application`) |
+| `--side-lanes` |   | How many suspects of a failed car run are tested alone at once on the base branch head while the train goes on: 0-8 (0 for no side lane), or auto for the train to pick it on every pass from the suspects and free run slots; omitted keeps the current value |
 | `--tree-verified-cars` |   | Whether a car counts on its pull request's own run only when that run tested exactly the car's tree: on or off; omitted keeps the current value |
 | `--trusted-head-run` |   | Whether the first car may merge on its pull request's own run when it is exactly that head: on or off; omitted keeps the current value |
 
