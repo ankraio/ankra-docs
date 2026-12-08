@@ -139,7 +139,45 @@ curl -X DELETE https://cloud.ankra.app/v1/object-storage/se-sto1/bucket-keys/med
 
 Your account's own key keeps working unchanged and reads what the new key writes. A zone whose `backend` is `ankra-s3-single` has no such keys and answers 409.
 
-On Kubernetes, the [Ankra Cloud COSI driver](https://github.com/ankraio/ankra-cloud-csi#object-storage-cosi) makes one for every `BucketAccess` from chart 0.3.0 and revokes it when the `BucketAccess` is deleted. A Secret granted by an earlier chart holds your account's key: create its `BucketAccess` again, then rotate the account's key in the zone (`POST /v1/object-storage/{zone}/rotate-keys`). The old key stops working at once wherever it is used, and keys to one bucket keep working. Ankra keeps a copy of the old key for each bucket and backup vault it created in that zone and does not pick up the new one, so after the rotation Ankra can no longer read or write them.
+On Kubernetes, the [Ankra Cloud COSI driver](#buckets-from-kubernetes-with-cosi) makes one for every `BucketAccess` from chart 0.3.0 and revokes it when the `BucketAccess` is deleted; from chart 0.3.2 a key made for a `BucketAccess` deleted while its key was being made is revoked too, within about twenty minutes. A Secret granted by an earlier chart holds your account's key: create its `BucketAccess` again, then rotate the account's key in the zone (`POST /v1/object-storage/{zone}/rotate-keys`). The old key stops working at once wherever it is used, and keys to one bucket keep working. Ankra picks up the new key for each bucket and backup vault it created in that zone within ten minutes, so its backups and buckets there keep working.
+
+## Buckets from Kubernetes with COSI
+
+On a Kubernetes cluster, the Ankra Cloud COSI driver creates a bucket for every `BucketClaim` and a key to it for every `BucketAccess`. It needs the Kubernetes COSI controller and its CRDs on the cluster first, from the `cosi-controller` chart; both charts are in [Ankra's catalogue](/concepts/chart-sources) and on Ankra's Helm repository, which the commands below use. Install `cosi-controller` once per cluster, then the driver with an Ankra Cloud API token that has the operate scope (**Read and write**, the default, or **Operate servers (no billing)**) and whose user can operate object storage:
+
+```bash
+helm repo add ankra https://ankraio.github.io/ankra-charts
+helm repo update
+helm install cosi-controller ankra/cosi-controller --version 0.2.2 \
+  -n container-object-storage-system --create-namespace
+kubectl -n kube-system create secret generic ankra-cloud-csi-api --from-literal=token=<token>
+helm install ankra-cloud-cosi ankra/ankra-cloud-cosi --version 0.3.2 -n kube-system \
+  --set api.existingSecret=ankra-cloud-csi-api --set bucketClass.zone=se-sto1
+```
+
+`cosi-controller` 0.2.2 carries COSI release v0.2.2, whose API (`objectstorage.k8s.io/v1alpha1`) the driver speaks. Uninstalling it keeps the CRDs, because deleting a CRD deletes every `BucketClaim`, `Bucket` or `BucketAccess` of its kind. With the CRDs in place, the `ankra-cloud-cosi` chart creates the BucketClass `ankra-objects` in the zone you set and the BucketAccessClass `ankra-objects-key`; both names are chart values. Claim a bucket and a key to it:
+
+```yaml
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClaim
+metadata:
+  name: uploads
+spec:
+  bucketClassName: ankra-objects
+  protocols: ["S3"]
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccess
+metadata:
+  name: uploads
+spec:
+  bucketClaimName: uploads
+  bucketAccessClassName: ankra-objects-key
+  credentialsSecretName: uploads-s3
+  protocol: S3
+```
+
+The Secret `uploads-s3` holds one key, `BucketInfo`: a JSON document with the zone's endpoint, the key and the bucket's name. The [`ankra-cloud-cosi` README](https://github.com/ankraio/ankra-charts/tree/main/ankra-cloud-cosi#readme) lists the chart's values, what a key opens and the driver's limits.
 
 ## Terraform and Ankra's AI
 
