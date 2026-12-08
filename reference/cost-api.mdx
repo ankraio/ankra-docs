@@ -1,6 +1,6 @@
 ---
 title: Cost API fields
-description: Field meanings for scripts that read cloud cost - readiness states, cost settings, the what-if estimate, and how provider comparisons pick sizes.
+description: Field meanings for scripts that read cloud cost - readiness states, cost settings, a cluster's monthly parts, the what-if estimate, how provider comparisons pick sizes, and what a change to an application costs.
 ---
 
 This page lists what the cost fields mean when you read cost from a script. It complements [Cloud Cost](/platform/cloud-cost), which explains the feature, and the [API Reference](/api-reference/introduction), which lists every cost endpoint with its full schema. Every money figure is an estimate in cents, in the currency the response names.
@@ -22,7 +22,7 @@ A cluster's cost read carries `readiness.state`, which says whether an estimate 
 | `awaiting_pricing` | Nodes are known; pricing is still resolving |
 | `estimate_pending` | Inventory and pricing are present; the first estimate is being computed |
 
-A priced estimate whose nodes or volumes were not all priced sets `coverage_incomplete`, so the figure understates the real cost.
+A cluster's cost sets `coverage_incomplete` when a part it bills was not priced: a node, a volume or disk, a network resource such as a load balancer or public IP, a bastion or standalone VM, or the managed control plane, which also counts when its tier is not known and its fee is charged at the lowest one. The figure then understates the real cost.
 
 ---
 
@@ -149,6 +149,89 @@ The `like_for_like` rule keeps each node group on the same vCPU class, shared or
 | AWS | Every current family except T | T |
 | Google Cloud | Every Compute Engine family except E2 | E2 |
 | Azure | D, E and F series | - |
+
+---
+
+## A cluster's monthly parts
+
+`GET /api/v1/org/clusters/{cluster_id}/cost` returns the cluster's current bill in `summary`. Its hourly members (`hourly_cost_cents`, `compute_on_demand_cents`, `storage_cents` and the rest) are each rounded to a whole cent an hour, so one of them times 730 is not its month. Read the month from the monthly members.
+
+| Field | Meaning |
+|-------|---------|
+| `monthly_cost_estimate_cents` | The month: the hourly cost times 730, at full precision where the snapshot records it |
+| `compute_on_demand_monthly_cents`, `compute_spot_monthly_cents`, `storage_monthly_cents`, `network_monthly_cents`, `control_plane_monthly_cents`, `infrastructure_monthly_cents` | The bill's parts over a month. They add up to `monthly_cost_estimate_cents`, except on a bill whose total is not the sum of its parts, such as a playground's plan. Infrastructure is the bastion and standalone VMs |
+| `idle_monthly_cents` | The part of compute no pod requests. It overlaps the compute parts, so it is not added to them. `0` when it was not recorded |
+| `unallocated_monthly_cents` | The part of the bill no namespace is allocated. It overlaps the other parts. `0` when it was not recorded |
+
+---
+
+## Application change estimate
+
+`POST /api/v1/org/applications/{application_id}/cost/estimate` prices one proposed change to an application as the monthly change to its cost, before you make it. Nothing is changed or saved. `ankra application cost-estimate` sends the same request.
+
+```bash cURL
+curl -X POST "https://platform.ankra.app/api/v1/org/applications/<application-id>/cost/estimate" \
+  -H "Authorization: Bearer <your-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"change": "replicas", "cluster_id": "<cluster-id>", "namespace": "<namespace>", "replicas": 4}'
+```
+
+### Request
+
+| Field | Meaning |
+|-------|---------|
+| `change` | Required. The kind of change: `replicas`, `resources`, `park`, `promote`, `new_environment` or `database` |
+| `cluster_id`, `namespace` | The deployment the change applies to, required for `replicas`, `resources`, `park` and `promote`. For `new_environment` and `database`, `cluster_id` is the cluster the new workload would run on and `namespace` is not read; without `cluster_id` the answer is not priced |
+| `replicas` | For `replicas`, the new count, 0 to 1000. For `new_environment`, optional, 1 to 1000, in place of the application's own count |
+| `cpu_request`, `memory_request` | Per-pod requests as Kubernetes quantities, such as `500m` and `512Mi`. `resources` needs one or both. For `new_environment`, optional, in place of the application's own |
+| `service` | For `database`, the managed service engine: `service-postgresql` when omitted |
+| `parameters` | For `database`, the plan's parameters as names and integers, such as `{"instances": 2}`. The engine's defaults fill the rest. At most 32 |
+
+### Response
+
+| Field | Meaning |
+|-------|---------|
+| `priced` | `false` when Ankra cannot price the change: `unpriced_reason` says why and the figures are `null`. A priced `0` is a change that costs nothing |
+| `monthly_delta_cents` | How much more (positive) or less (negative) the application would cost a month |
+| `current_monthly_cents` | What the deployment costs a month today, compute and storage. `null` when it is not known, and always for `new_environment` and `database` |
+| `parked_storage_monthly_cents` | Only on a priced `park`: what the deployment's storage keeps costing a month once it is parked |
+| `confidence` | `high`, `medium` or `low`: the pricing coverage of the cluster's cost snapshot the figure comes from |
+| `coverage_incomplete` | `true` when the figure is a floor. Always `true` for `new_environment` and `database`, which price compute only |
+| `basis` | One or two sentences on how the figure was reached |
+| `change`, `application_id`, `cluster_id`, `namespace`, `currency` | The request echoed, and the display currency every `*_cents` figure is in |
+
+The figure is the application's share of its cluster, as its cost shows it; the cloud bill itself moves only when the cluster needs a server more or one fewer. A `promote` is priced at `0`. `replicas`, `resources` and `park` move the deployment's share of its namespace's compute, so they are not priced when the namespace is shared with another application or also runs StatefulSets, DaemonSets or CronJobs: Ankra meters a namespace whole. `new_environment` and `database` are priced as the share the target cluster's latest cost snapshot would give the new pods, and are not priced when the cluster has no room for them without another server. The answer is a `404` when the application is not deployed to the named cluster and namespace.
+
+---
+
+## Application cost and what moved it
+
+`GET /api/v1/org/cloud-cost/objects/application/{application_id}` (`ankra cost object application`) returns what the application costs a month across the namespaces it runs in, with `change`, which compares two weeks of its daily cost and names what moved it. A namespace the application shares with another one is counted whole for each of them. `GET /api/v1/org/cloud-cost/objects/application` lists every application with the same figures, without the daily trend, `change` and the split by environment, and adds `fleet`: the fleet's month split into the namespaces applications run in (`applications_monthly_cents`), the rest of the clusters whose latest cost snapshot attributed namespaces, such as idle capacity, network, the control plane and namespaces no application runs in (`outside_applications_monthly_cents`), and the clusters whose snapshot attributed none (`unattributed_monthly_cents`). The three add up to the fleet's `monthly_cents`.
+
+| `change` field | Meaning |
+|----------------|---------|
+| `state` | One of the states below |
+| `earlier_from`, `earlier_to`, `later_from`, `later_to` | The two weeks compared: the first seven and the last seven complete UTC days of the 30-day trend |
+| `monthly_delta_cents` | The later week's month minus the earlier week's, each week's daily average times 30.4375 days |
+| `causes` | What moved it, largest first. Only when `state` is `explained` |
+| `reason` | Why Ankra cannot say what moved it. Only when `state` is `unknown` |
+
+| `state` | Meaning |
+|---------|---------|
+| `not_enough_history` | Fewer than 14 complete days, or a compared day on which a cluster went unmetered. The weeks and the figure are `null` |
+| `no_clear_change` | The change is under 5% of the earlier week's month, or under 100 minor units of the display currency when that is larger |
+| `explained` | The causes add up to between half and one and a half times the change |
+| `unknown` | Ankra cannot tell what moved it: most of the change is in a namespace the application shares, the compared days predate the split between compute and storage, the change may predate the 14 days of replica changes Ankra keeps, a namespace runs several workloads or none Ankra can see, or what changed could not be read |
+| `unexplained` | The change is clear and no change Ankra records explains it |
+
+| Cause field | Meaning |
+|-------------|---------|
+| `kind` | `environment_added` (an installation created during the period compared), `parked`, `woken`, `scaled` (the namespace's one Deployment or StatefulSet changed how many copies it runs) or `storage_changed` |
+| `environment_name`, `cluster_id`, `cluster_name`, `namespace` | Where it happened. `null` for `storage_changed`, which covers the whole application |
+| `workload`, `from_replicas`, `to_replicas` | Only for `scaled` |
+| `from_monthly_cents`, `to_monthly_cents` | Only for `storage_changed`: the application's storage a month in each week |
+| `at` | When it happened. `null` for `storage_changed` |
+| `monthly_delta_cents` | The cause's own effect on the month |
 
 ## Routes and the CLI commands that read them
 
