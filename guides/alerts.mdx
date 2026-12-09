@@ -68,7 +68,7 @@ A worked example, from a Slack channel to a rule that watches manifest deploymen
     ankra alerts rules list
     ```
 
-    For **What runs on clusters**, set `resource_type: cluster_resource` and name the kinds in `cluster_resource_types` (for example `[manifest]`). `min_failure_duration_minutes` is **Wait before firing** and `cooldown_minutes` is **Quiet time after firing**.
+    For **What runs on clusters**, set `resource_type: cluster_resource` and name the kinds in `cluster_resource_types` (for example `[manifest]`). `min_failure_duration_minutes` is **Wait before firing** and `cooldown_minutes` is **Quiet time after firing**. A metric condition names the metric in `condition_value` and the number it is compared with in `threshold_value`. The [rule file reference](#rule-file-reference) lists every field and the values each takes.
 
     `ankra alerts rules get <alert-id>`, `update <alert-id> -f changes.yaml`, `disable <alert-id>`, `enable <alert-id>` and `delete <alert-id> --yes` manage it afterwards. Creating, changing and deleting need `alerts.manage`; `disable` and `enable` need `alerts.write`.
   </Tab>
@@ -83,7 +83,7 @@ To change a rule, open its options menu (**…**) and choose **Change…**. The 
 
 ## Conditions
 
-These are the conditions Ankra's rule evaluator implements, and the only ones the portal offers. MCP and Ankra AI refuse any other; from the CLI or the API, a condition outside them saves without complaint and never fires.
+These are the conditions Ankra's rule evaluator implements, and the only ones the portal offers. MCP and Ankra AI refuse any other. The CLI, the API and Terraform refuse a condition the evaluator can never read and name the field: a condition type the rule's `resource_type` does not take, an operator the evaluator does not compare with, a number without `threshold_value`, or a metric it does not know. They do not check a state, so spell `offline` or `failed` as listed: a misspelt one saves and never matches.
 
 ### Watch: Clusters
 
@@ -116,6 +116,100 @@ A cluster metric can watch part of the cluster: add `@any_node` (the busiest nod
 | **Quiet time after firing (minutes)** | After it fires, the alert does not fire or tell anyone again for this long, so an ongoing problem is not sent over and over. | 1 to 1440, 15 for a new rule |
 
 So a rule on **Cluster connection** **Is** **Offline** with no wait set fires after the cluster has been offline for 5 minutes, not the moment it drops.
+
+## Rule file reference
+
+The CLI (`ankra alerts rules create -f` and `update -f`), the API (`POST /api/v1/org/alerts/alerts`) and the Terraform resource `ankra_alert_rule` take the same fields. Terraform names `integration_names` `destination_names`.
+
+This rule fires when any node in any cluster has not been ready for 5 minutes:
+
+```yaml node-not-ready.yaml
+name: node-not-ready
+enabled: true
+integration_names: [platform-alerts]
+rules:
+  - name: a node is not ready
+    resource_type: cluster
+    all_clusters: true
+    severity: critical
+    min_failure_duration_minutes: 5
+    conditions:
+      - condition_type: metric_threshold
+        condition_operator: gt
+        condition_value: nodes_not_ready
+        threshold_value: 0
+```
+
+### The alert
+
+| Field | What it is |
+|-------|------------|
+| `name` | Required. The alert's name, unique in the organisation. |
+| `description` | Shown with the alert when it fires. |
+| `enabled` | `true` unless set. `false` keeps the alert and stops it firing. |
+| `integration_names` | The names of the destinations to tell. Leave it out and only [notification routes](/guides/notification-routing) decide who is told. |
+| `rules` | Required. One or more rules; the alert fires when any one of them fires. |
+
+### A rule
+
+| Field | What it is |
+|-------|------------|
+| `name` | Required. |
+| `description` | Free text about the rule. |
+| `enabled` | `true` unless set. `false` stops this rule and keeps the others. |
+| `resource_type` | Required. `cluster` (**Watch: Clusters**) or `cluster_resource` (**Watch: What runs on clusters**). |
+| `all_clusters` | `true` watches every cluster, including clusters added later. |
+| `cluster_ids` | The ids of the clusters to watch, when `all_clusters` is not set. |
+| `environments` | Watch every cluster in these environments, such as `production`. |
+| `cluster_resource_types` | For `cluster_resource`: `addon`, `manifest`, `stack`, `github_repository`, `bitbucket_cloud_repository` or `bitbucket_dc_repository`. Leave it out to watch every kind. |
+| `resource_id` | The id of one resource to watch, instead of a name or kinds. |
+| `resource_name_pattern` | For `cluster_resource`: watch only resources whose name contains this text, in any case (**Name contains**). |
+| `severity` | `critical`, `warning` or `info`. `warning` unless set. |
+| `min_failure_duration_minutes` | **Wait before firing**, 0 to 1440. Leave it out for Ankra's default, see [Timing](#timing). |
+| `cooldown_minutes` | **Quiet time after firing**. 5 unless set. |
+| `conditions` | Required. One or more. |
+
+### A condition
+
+| Field | What it is |
+|-------|------------|
+| `condition_type` | What the condition reads, from the table below. |
+| `condition_operator` | `eq` or `neq` for a state. `gt`, `gte`, `lt`, `lte`, `eq` or `neq` for a number. |
+| `condition_value` | The state to compare with, or for a number, what is read: a metric, a CVE count or `platform_metrics`. |
+| `threshold_value` | The number the reading is compared with. Required for `metric_threshold`, `metric_absence` and `security_findings`. |
+| `logical_operator` | `AND` (both must match) or `OR` (either one is enough), joining this condition to the one before. `AND` unless set. |
+
+| `condition_type` | `resource_type` | `condition_value` | `threshold_value` |
+|------------------|-----------------|-------------------|-------------------|
+| `cluster_state` | `cluster` | `offline`, `online` | - |
+| `gitops_sync` | `cluster` | `failing`, `degraded`, `healthy` | - |
+| `metric_threshold` | `cluster` | A metric key, below | The number to compare with |
+| `metric_absence` | `cluster` | `platform_metrics` | Minutes without metrics, with `gt` |
+| `security_findings` | `cluster` | A CVE count, below | The number to compare with |
+| `resource_state` | `cluster_resource` | `all_up`, `up`, `creating`, `updating`, `stopping`, `down` | - |
+| `job_status` | `cluster_resource` | `blocked`, `failed`, `pending`, `running`, `success`, `timeout`, `cancelling`, `cancelled` | - |
+
+Metric keys for `metric_threshold`:
+
+| Key | In the portal |
+|-----|---------------|
+| `cpu_utilisation_pct` | **CPU use (%)** |
+| `memory_utilisation_pct` | **Memory use (%)** |
+| `disk_utilisation_pct` | **Disk use (%)** |
+| `node_disk_utilisation_max_pct` | **Disk use on the fullest node (%)** |
+| `pod_restarts_15m` | **Pod restarts in 15 minutes** |
+| `oom_kills_15m` | **Out-of-memory kills in 15 minutes** |
+| `nodes_not_ready` | **Nodes not ready** |
+| `nodes_disk_pressure` | **Nodes under disk pressure** |
+| `pods_pending` | **Pending pods** |
+| `pods_failed` | **Failed pods** |
+| `http_failed_pct` | **Requests that failed (%)** |
+
+Some keys can watch part of the cluster, as described under [Conditions](#conditions): `cpu_utilisation_pct@any_node`, `memory_utilisation_pct@node:<name>` or `pods_pending@namespace:<name>`.
+
+CVE counts for `security_findings`: `critical`, `high`, `severe` (critical and high), `fixable_critical`, `fixable_high`, `new_severe_cves` (new critical or high since the last scan), `risk_score`, `kev` (known exploited, CISA KEV) and `new_kev_cves`.
+
+A condition the evaluator can never read is refused with status 400 and the field, for example `rules[0].conditions[0].threshold_value is required for metric_threshold - it is the number the live sample is compared against`.
 
 ## Alert on one application
 
@@ -190,7 +284,7 @@ An Alertmanager you already run can post its alerts into Ankra through an alert 
 - **Where** does not cover the cluster. Open **Change…** and check **Clusters** and **Environments**.
 - The conditions have not matched for the whole **Wait before firing** time, or the alert fired less than **Quiet time after firing** ago.
 - The row says **No conditions yet, so it never fires**. Add a condition.
-- A rule made outside the portal uses a condition the evaluator does not implement. Its form says **Its conditions use a form this page cannot show, so they stay as they are and cannot be changed here yet.** Such a condition never fires: recreate the rule with the [conditions](#conditions) above.
+- A rule made outside the portal uses a condition the evaluator does not implement. Its form says **Its conditions use a form this page cannot show, so they stay as they are and cannot be changed here yet.** Such a condition never fires: recreate the rule with the [conditions](#conditions) above. Ankra refuses such a condition now, but a rule saved before it did keeps it.
 
 **It fires, but nobody hears about it.** The row says **Only through notification routes** and no route matches alert firings, or every destination it tells is **Off**. Tick a destination with **Change…**, or check with **Where would it go?** on **Notification routes**.
 
