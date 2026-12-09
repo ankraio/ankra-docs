@@ -1,0 +1,114 @@
+---
+title: The Ankra Baseline
+sidebarTitle: Baseline score
+description: The ten checks behind a cluster's Ankra Baseline score, what each one reads and what passes it, how the score is computed, and how to read it from the CLI, the API and MCP.
+---
+
+import { CliVersion } from "/snippets/cli-version.jsx";
+
+The Ankra Baseline is a nightly score of how well a cluster is built to run in production. Ten checks read what Ankra already knows about the cluster: the Kubernetes inventory the agent syncs, the add-ons in its Stacks, its connected metrics and log sources, its backups and its security scan findings. Nothing reaches the cluster to compute it. Each check answers pass, fail or unknown with one line of evidence naming what it found, so a failing check says what to change.
+
+The score is read from the CLI, from the API, and from the MCP server or the AI Assistant. No page in the Ankra web app shows it yet.
+
+## How the score is computed
+
+Every check has a weight, and the ten weights add up to 77. The score is the passed weight over the decided weight, as a percentage: `100 * passed / (passed + failed)`.
+
+- **Unknown is not a pass.** A check whose data is absent or stale answers unknown. Its weight leaves the denominator, and the response reports it as missing coverage: `coverage` is the decided weight over 77, from 0 to 1. A cluster the platform cannot see answers unknown on every check and has no score (`score` is null), which is not a score of zero.
+- **Not scored yet is not zero either.** A cluster the recorder has not scored answers `computed: false`, with `score: null`, `coverage: 0` and every check unknown. The CLI says "not scored yet".
+- **Once a day, online clusters only.** The recorder runs every 15 minutes and scores each online cluster that has no row for the current UTC day, so the fleet is scored in the first pass after 00:00 UTC, and a cluster that comes online later in the day is scored at the next pass. A fix you make today shows in tomorrow's score. Offline, stopped, archived and deleted clusters are not scored; an offline cluster keeps its last score, with its `computed_at`.
+- **The latest night only.** Scores are kept for 400 days, but the CLI, the API and the MCP tool return the most recent one. There is no history and no way to request a rescore.
+- **Gaps come heaviest first.** The response lists the failed checks as `gaps`, heaviest first (ties keep the order of the table below), and the unknown checks as `unknowns`. The first gap is the one to fix first.
+
+The score is a number, not a band: the response carries no label such as good or poor.
+
+## The ten checks
+
+A check reads an inventory type (Deployments, StatefulSets, DaemonSets, CronJobs, PodDisruptionBudgets, PersistentVolumeClaims) only once the agent has fully synced it; until then the checks that need it answer unknown. Every freshness window below fails closed: a time Ankra never recorded is never recent.
+
+| Check | Weight | What it reads | What passes |
+|-------|--------|---------------|-------------|
+| **Metrics and logs are collected** | 10 | Add-ons in the cluster's Stacks, connected metrics and log sources, hosted log shipping, and monitoring or logging workloads in the inventory | One metrics signal (an add-on or workload such as kube-prometheus-stack, VictoriaMetrics, Mimir, Thanos, Datadog or New Relic, or a connected metrics source) and one logs signal (an add-on or workload such as Loki, VictoriaLogs, Vector, Fluent Bit, Fluentd, Elasticsearch or OpenSearch, hosted log shipping, or a connected log source) |
+| **Alerts watch the service, not only the nodes** | 8 | PrometheusRule and VMRule objects in the inventory, and deliveries from the cluster's own Alertmanager to Ankra | One rule about error rate, error budget, latency, availability, SLO, probe success or request duration, or an Alertmanager delivery through an alert ingest credential within the last 7 days. Ankra's own alert rules on the cluster do not count: they are infrastructure thresholds |
+| **Backups run and a restore has been tested** | 10 | PersistentVolumeClaims in the inventory, backup vaults and their verification, restore points | No PersistentVolumeClaims, or a protected Stack whose vault is ready and has been verified, with a complete restore point no older than 7 days. The restore test is reported but not yet required (see below) |
+| **Workloads declare resource requests and limits** | 8 | Pod templates of Deployments, StatefulSets and DaemonSets | Every container declares a CPU request, a memory request and a memory limit. A CPU limit is not required, and init containers are not checked |
+| **Workloads have readiness and liveness probes** | 7 | Pod templates of Deployments, StatefulSets and DaemonSets | Every container has a readiness probe and a liveness probe. Init containers, Jobs and CronJobs are not checked |
+| **Multi-replica workloads have a PodDisruptionBudget that lets a drain through** | 5 | Deployments and StatefulSets with two or more replicas, and PodDisruptionBudgets with their `minAvailable` and `maxUnavailable` | Every such workload is selected by a budget in its namespace (matched on `matchLabels`, or a budget with an empty selector), and no budget allows zero disruption (`maxUnavailable: 0`, or a `minAvailable` that reaches the replica count). Judged from the spec, not from the live `disruptionsAllowed` |
+| **Container images are pinned** | 6 | Container and init container images of Deployments, StatefulSets, DaemonSets and CronJobs | Every image reference carries a digest or a tag other than `latest` |
+| **Kubernetes and addons are on supported versions** | 8 | The control plane version against the supported window, and each installed add-on's chart version against the latest stable version of its chart in the catalogue | The Kubernetes minor version is in the supported window and no add-on is a whole major version behind. The window is known for k3s and kubeadm clusters; on imported and provider-managed clusters that half reads unknown. A chart the catalogue does not carry is not judged |
+| **Certificates are issued and renewed automatically** | 5 | cert-manager as an add-on, cert-manager workloads, and Certificate, Issuer and ClusterIssuer objects in the inventory | Any of them is present. Only cert-manager is detected |
+| **No unpatched critical or known-exploited CVEs** | 10 | The cluster's scan findings with CISA KEV intelligence, after dispositions | The scans are current and no open finding is critical or on the KEV list. Only a finding dispositioned as accepted risk is removed. A cluster never scanned reads unknown; when scans stop, the last scan's findings still fail the check for 7 days, then it reads unknown |
+
+The check titles are the ones the API returns. Each check in the response also carries `why`, the reason it matters, and `data_source`, what it reads.
+
+### What is not scored yet
+
+- **The restore test.** Nothing on the platform runs a restore test yet, so the backups check reports "restore test: not instrumented yet" and passes on the backup, the verified vault and the recent restore point alone. The check is named for what it will require.
+- **Alert rules Ankra has not seen.** PrometheusRule and VMRule objects reach Ankra through the agent's watch, so a rule the agent has not reported does not count.
+- **Selectors beyond `matchLabels`.** A PodDisruptionBudget that selects by `matchExpressions` is read as selecting nothing.
+- **Issuers other than cert-manager**, and metrics or logging stacks outside the lists above: a stack Ankra does not recognise reads fail, or unknown while the inventory syncs.
+
+## Read the score
+
+<CliVersion since="0.74.0" />
+
+```bash
+ankra cluster baseline
+ankra cluster baseline --cluster my-cluster -o json
+```
+
+Without `--cluster` the command reads the cluster `ankra cluster select` saved. The human output prints the score as a rounded percentage, the decided weight with its pass, fail and unknown split, when the score was computed, and every check in the order above with its evidence. `-o json` prints the platform's answer as it is. The command exits 0 on any read, whatever the score, so a script that wants a threshold reads the JSON.
+
+The same evaluation is served by the API. With a [personal access token](/reference/tokens) the route is `GET /api/v1/org/clusters/{cluster_id}/baseline`; the web app's session route is `GET /org/clusters/{cluster_id}/baseline`. Reading needs no permission beyond membership of the cluster's organisation. A token whose scopes are MCP scopes is refused here (403): it uses the MCP tool instead. A cluster of another organisation, or one that is deleted, archived or still a draft, answers 404.
+
+```bash
+curl -sS -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+  https://platform.ankra.app/api/v1/org/clusters/<cluster-id>/baseline
+```
+
+Over MCP the tool is [`get_cluster_baseline`](/platform/mcp-tools) (scope `mcp:read`), which returns the same evaluation with the cluster's id and name and a `next_step_hint`. The AI Assistant in the product calls it when you ask how well a cluster is built or what to fix first.
+
+The answer, trimmed from a real read of one of Ankra's own clusters on 9 December 2026 (`checks` carries all ten; two are shown):
+
+```json
+{
+  "cluster_id": "<cluster-id>",
+  "catalogue_version": 2,
+  "computed": true,
+  "computed_at": "2026-12-09T00:02:52Z",
+  "score": 42.857142857142854,
+  "coverage": 1,
+  "weights": { "passed": 33, "failed": 44, "unknown": 0, "total": 77 },
+  "checks": [
+    {
+      "id": "metrics_and_logs",
+      "title": "Metrics and logs are collected",
+      "why": "Without metrics and logs a failure is diagnosed from memory and guesswork. Every other safeguard (alerts, right-sizing, verification of a fix) reads from them.",
+      "data_source": "stack addon inventory, connected metrics and log sources, hosted log shipping, Kubernetes inventory (monitoring and logging workloads)",
+      "weight": 10,
+      "status": "pass",
+      "evidence": "metrics: kube-prometheus-stack (addon), victoria-metrics-single (addon), connected metrics source and 10 more; logs: victoria-logs-single (addon), connected log source, monitoring-infrastructure/fluent-bit-collector (workload) and 3 more"
+    },
+    {
+      "id": "requests_and_limits",
+      "title": "Workloads declare resource requests and limits",
+      "why": "Without requests the scheduler packs blindly and one noisy pod starves its neighbours; without limits a leak takes the node down with it.",
+      "data_source": "Deployment, StatefulSet and DaemonSet pod templates in the Kubernetes inventory",
+      "weight": 8,
+      "status": "fail",
+      "evidence": "32 of 76 workloads have a container without CPU and memory requests and a memory limit: ankra/cluster-autoscaler, cert-manager/cert-manager, cert-manager/cert-manager-cainjector and 29 more"
+    }
+  ],
+  "gaps": [ "the failed checks, heaviest first" ],
+  "unknowns": []
+}
+```
+
+A cluster the recorder has not scored answers `"computed": false`, `"computed_at": null`, `"score": null`, `"coverage": 0` and `"weights": { "passed": 0, "failed": 0, "unknown": 77, "total": 77 }`, with every check unknown and the evidence "not computed yet: the nightly Baseline recorder has not scored this cluster".
+
+## Next steps
+
+- [Cluster security](/guides/cluster-security): the scan findings, dispositions and the known-exploited list behind the CVE check.
+- [Backups](/guides/backups): protect a Stack into a vault and take the restore points the backups check looks for.
+- [Alerts](/guides/alerts): the service-level rules the alerts check counts, and how the cluster's own Alertmanager delivers to Ankra.
+- [Kubernetes upgrades](/guides/kubernetes-upgrades): move a cluster back into the supported window.
