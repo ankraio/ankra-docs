@@ -1,14 +1,14 @@
 ---
 title: "From Claude Design to a live application"
-description: "Export a canvas from Claude Design, import it into Ankra, and get a repository, a setup pull request, a build and a public URL without writing a Dockerfile."
+description: "Import a Claude Design export into Ankra and deploy it to a cluster. Ankra hosts the site itself: no repository, no Dockerfile and no build."
 ---
 
 import { CliVersion } from "/snippets/cli-version.jsx";
 
-A design you made in [Claude Design](https://claude.ai/design) can be a running application on one of your clusters in a few minutes. Ankra takes the export, turns the artboards into a static site, creates a GitHub repository for it, commits the site with a Dockerfile, and registers it as an [application](/concepts/applications) - from there it is the same setup pull request, build and deploy flow every application goes through.
+A design you made in [Claude Design](https://support.claude.com/en/articles/14604416-get-started-with-claude-design) can be a running site on one of your clusters in a few minutes. Ankra takes the export, turns it into a static site and registers it as an [application](/concepts/applications) that Ankra hosts itself: there is no GitHub repository, no setup pull request and no build, so the application can be deployed as soon as the import answers.
 
 <Note>
-Applications connect to **GitHub** through a [GitHub credential](/integrations/github). The import creates the repository under that credential's account (or an owner you name), so the credential needs the Ankra GitHub App installed there.
+Claude Design now lives in Claude, where a new design is an artifact. The standalone Claude Design site at `claude.ai/design` closes on 14 December 2026, as [Anthropic's notice](https://support.claude.com/en/articles/17440474-move-from-standalone-claude-design-to-claude) says. The import takes exports from both.
 </Note>
 
 <Tip>
@@ -20,50 +20,34 @@ Applications connect to **GitHub** through a [GitHub credential](/integrations/g
 ```mermaid
 flowchart LR
     Export[Claude Design export] -->|import| Ankra[Ankra]
-    Ankra -->|create + commit| Repo[GitHub repository]
-    Repo -->|register| App[Application]
-    App -->|"analyze + generate (PR)"| PR[Setup pull request]
-    PR -->|merge| Build[Build]
-    Build -->|deploy| Cluster[Live on a cluster]
+    Ankra -->|register| App[Application hosted by Ankra]
+    App -->|deploy| Cluster[Live on a cluster]
 ```
 
-Every artboard (`<Name>.dc.html`) becomes a page under `site/` in the repository: `Main.dc.html` is `index.html`, the rest take their name (`Pricing.dc.html` becomes `pricing.html`), and a canvas with several artboards gets a `canvas.html` front door listing them by their canvas titles and pages. Images travel along under `site/assets/`. The Dockerfile serves the site with busybox `httpd` on port 8080 as a non-root user, which is what the generated Kubernetes manifests expect. A `.ankra/design-import.json` file records what was imported, so running the same import again registers the same repository without a second commit.
+Ankra keeps the site with the application. Its manifests serve the site with busybox `httpd` on port 8080 as a non-root user, behind a Service and the generated Ingress, so a deploy needs no image of your own.
+
+- **The HTML (.zip) export from Claude** carries the runtime that renders the design (`support.js` and the scripts under `vendor/`). Ankra serves it exactly as it was downloaded, every file at its own path, with `Main.dc.html` (or the only artboard) also served as `index.html`, so the site renders as the export does.
+- **Every other export** is converted into plain pages: `Main.dc.html` becomes `index.html`, the other artboards take their name (`Pricing.dc.html` becomes `pricing.html`), and a canvas with several artboards also gets a `canvas.html` page listing them by their canvas titles. Images travel along under `assets/`.
 
 ## 1. Export the design
 
-In Claude Design, export the canvas. Any of these shapes work:
+In Claude Design, export the design. Any of these shapes work:
 
+- the **HTML (.zip)** export, holding the artboard as `Main.dc.html`, `support.js`, the `vendor/` scripts and a README;
 - a folder holding the artboards (`Main.dc.html`, `Pricing.dc.html`, …), `canvas.json` and any images;
 - a zip of that folder;
 - a single artboard file;
 - a saved canvas page (`.html`) - the page Claude Design publishes, which carries the artboards inside it.
 
-Files over 2 MiB and exports over 16 MiB are refused; those are the editor's own limits, so an export that came out of it fits.
+Text files (`.md`, `.markdown` and `.txt`, such as the export's README) are skipped with a note. Any other kind of file in a folder or a zip is refused, with the file named.
+
+Limits: a file over 2 MiB, an export over 16 MiB, more than 500 files or more than 200 artboards is refused. A site Ankra hosts must also compress to 448 KiB or less; a larger design is refused with its size, so remove large images from it and import again.
 
 ## 2. Import it
 
-The portal has no Claude Design import: its **New application** form connects an existing GitHub repository. Use the CLI or the API.
+The portal has no Claude Design import. On claude.ai, the [Ankra - Chat & Deploy](https://chromewebstore.google.com/detail/kokhaickophpnkjahapgekldncdjjegh) extension for Chrome imports the design you are looking at when you press **Put it online**, and deploys it to the cluster you choose. Without the extension, use the API.
 
 <Tabs>
-  <Tab title="CLI">
-    <CliVersion since="0.15.2" />
-
-    ```bash
-    ankra application import claude-design ./my-design-export --name my-site
-    ```
-
-    With one GitHub credential in the organisation the command picks it and creates the repository under that credential's account. Name them yourself when there is a choice:
-
-    ```bash
-    ankra application import claude-design my-design-export.zip \
-      --credential my-github --owner my-org --repository my-site \
-      --source-url https://claude.ai/design/p/<project-id> --wait
-    ```
-
-    The repository is created private unless you pass `--visibility public`. `--wait` follows the analysis and prints the setup pull request when it opens. `-o json` returns the application id, the repository, the pages and any warnings as one document.
-
-    Check: the application appears under **Applications** in the portal.
-  </Tab>
   <Tab title="API">
     ```bash
     curl -X POST "$ANKRA_API/api/v1/org/applications/imports/claude-design" \
@@ -71,40 +55,57 @@ The portal has no Claude Design import: its **New application** form connects an
       -H "Content-Type: application/json" \
       -d '{
         "name": "my-site",
-        "app_repo_credential_name": "my-github",
-        "app_repo_owner": "my-org",
+        "source_url": "https://claude.ai/artifact/<id>",
         "files": [
           {"path": "Main.dc.html", "content_base64": "..."},
-          {"path": "canvas.json",  "content_base64": "..."}
+          {"path": "support.js",   "content_base64": "..."}
         ]
       }'
     ```
 
-    The answer has the create route's `id` and `errors`, plus `repository`, `pages` and `warnings`. A refusal you can act on - a repository name that is taken, a file the importer does not recognise - comes back in `errors` with a 200; see the [API reference](/api-reference/applications/import-a-claude-design-application).
+    `name` and `files` are required; every file is its path in the export and its content in base64. `source_url` is the design's own address. Give it: importing the same design again is recognised by it (see [Importing again](#importing-again)).
+
+    The answer has the application `id`, `hosting` set to `ankra`, `replaced`, and the conversion's `pages`, `warnings` and `notes`; `repository` is `null`. A refusal you can act on - a name another application already has, a design too large to host, a file the importer does not take - comes back in `errors` with a 200. See the [API reference](/api-reference/applications/import-a-claude-design-application).
+
+    Check: the application appears under **Applications** in the portal.
+  </Tab>
+  <Tab title="CLI">
+    <CliVersion since="0.15.2" />
+
+    <Warning>
+    `ankra application import claude-design` was written for the earlier import, which created a GitHub repository. Up to CLI v0.104.0 it needs a GitHub credential in the organisation, and once Ankra has hosted the design it stops with `platform response did not name the repository` although the application was created. Find it with `ankra application list --search <name>` and deploy it as below, or import with the API.
+    </Warning>
+
+    ```bash
+    ankra application import claude-design ./my-design-export.zip --name my-site
+    ```
   </Tab>
 </Tabs>
 
-## 3. Merge, build, deploy
+## 3. Deploy it
 
-From here the application is an ordinary one. Ankra opens the setup pull request with the manifests, chart and build workflow (it keeps the committed Dockerfile), the merge builds and publishes the image, and you deploy it to a cluster:
+The import does not deploy anything. Deploy the application to a cluster like any other:
 
 ```bash
-ankra application get <application-id>
 ankra application deploy <application-id> --cluster <cluster>
 ```
 
-The [applications concept](/concepts/applications) walks through the setup pull request, secrets and deployment in full.
+The [applications concept](/concepts/applications) covers deployments in full, including how to [remove one from a cluster](/concepts/applications#remove-a-deployment-from-one-cluster).
 
 ## Artboards that use template logic
 
-An artboard is served as it was authored. Artboards that only use markup and styles look exactly as they did on the canvas. Artboards that depend on the Claude Design runtime - `{{ }}` holes, `sc-for` or `sc-if` blocks, `dc-import` components, or a `data-dc-script` logic block - are imported too, but the import reports each of them as a warning: without the runtime they may not render as they did in the editor. Replace the logic with plain markup in Claude Design and import again, or edit the page under `site/` in the repository; every push builds and deploys.
+This applies to the converted exports only: the HTML (.zip) export carries its runtime and renders as it did in Claude Design. A converted artboard is served as it was authored. Artboards that only use markup and styles look exactly as they did on the canvas. Artboards that depend on the Claude Design runtime - `{{ }}` holes, `sc-for` or `sc-if` blocks, `dc-import` components, or a `data-dc-script` logic block - are imported too, but the import reports each of them as a warning: without the runtime they may not render as they did in the editor. Export the design as HTML (.zip) instead, or replace the logic with plain markup and import again.
 
 ## Importing again
 
-The repository keeps `.ankra/design-import.json`, a record of the files the import was built from. Running the import again with the same export finds that record and registers without committing; running it with a changed export is refused. Import into a new repository name, or edit the pages in the repository directly.
+Import the changed design with the same `name` and the same `source_url`: Ankra replaces the site the application holds and answers `replaced: true`, and an unchanged design is kept as it is, with a note saying so. The new version is served once you deploy the application again; a deployment you do not deploy again keeps the previous one. An import with the name of another application, or of this one without the same `source_url`, is refused on the name.
+
+## Keep the site in a GitHub repository instead
+
+Add `"save_to_github": true` to the request, with `app_repo_credential_name` and `app_repo_owner` (both required then), and optionally `app_repo_name` and `visibility` (`private` unless you pass `public`). Ankra then creates the repository, commits the site under `site/` with a Dockerfile, and registers the application from it; the setup pull request, build and deploy follow as for any application. Creating a repository needs GitHub's **Administration** permission, which the [Ankra GitHub App](/integrations/github) does not ask for, so GitHub can refuse it; the import Ankra hosts needs nothing from GitHub. To keep the site in a repository you manage, create the repository yourself and [connect it](/concepts/applications) like any other application.
 
 ## Related
 
 - [Applications](/concepts/applications)
-- [Ankra Pipelines](/guides/ankra-pipelines)
+- [Ankra Pages](/concepts/pages)
 - [Preview a branch](/guides/branch-demos)
