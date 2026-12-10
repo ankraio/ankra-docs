@@ -259,6 +259,55 @@ ankra cluster ankracloud start my-cluster --restore-snapshot-id <id> --restore-o
 
 `--restore-snapshot-id` takes a snapshot id (a UUID; anything else exits 2 before any request is made) and implies `--restore-state=true`. On Scaleway, AWS EC2 and Ankra Cloud a stop keeps the servers, so a start restores nothing by itself and refuses a named snapshot too: the kept control planes still hold their etcd, and a restore would reset it. When those machines are lost, their etcd with them, add `--restore-over-kept-etcd` to confirm it. The first control plane's install still refuses to restore over an etcd it finds alive, so a wrong confirmation cannot overwrite a live cluster.
 
+### Restore a running k3s cluster in place
+
+You can put a running k3s cluster's Kubernetes state back to one of its own Cluster State Snapshots without stopping it: Ankra resets etcd on the servers the cluster has now. This works on k3s clusters Ankra built on Hetzner, UpCloud, DigitalOcean, Proxmox and HPE Morpheus.
+
+A restore throws away every change made to the Kubernetes API after the snapshot, Secrets included. So only an owner or an admin of the organisation can start one, with the `clusters.restore` permission:
+
+- An API token starts a restore only when its scopes name `clusters.restore`. A token scoped `*`, or with no scopes, is refused.
+- From your own MCP client, `get_cluster_state_restore_plan` reads the plan and `restore_cluster_state_snapshot` starts the restore, with a token whose scopes name `clusters.restore`.
+- Service accounts and Ankra's AI lanes are refused. Ankra chat can read the plan but never starts a restore.
+
+**1. Pick the snapshot.** List the cluster's snapshots with their ids:
+
+<CliVersion since="0.95.0" command="cluster state-snapshots list" />
+
+```bash
+ankra cluster state-snapshots list --cluster my-cluster
+```
+
+A snapshot can be restored in place when it was captured by a stop, a power schedule, the 6-hourly schedule, before an upgrade, or before an earlier restore; when its data is still in the vault; and when the servers run the k3s release it was taken at. The plan in the next step checks all of this.
+
+**2. Read the plan.** Anyone who can see the cluster's snapshots can read it:
+
+```bash
+curl -s -H "Authorization: Bearer $ANKRA_TOKEN" \
+  https://platform.ankra.app/api/v1/clusters/hetzner/<cluster-id>/state-snapshots/<snapshot-id>/restore-plan
+```
+
+Use `upcloud`, `digitalocean`, `proxmox` or `morpheus` in place of `hetzner` for those providers. The plan says whether the restore may run and, when it may not, why and what to do. It gives `data_loss_from`, the moment after which changes are lost, and how many hours of changes that is. It also lists the servers, estimates the API downtime, and names the PersistentVolumes created after the snapshot. Its `statements` say what the restore does. In short:
+
+- Every Kubernetes object goes back to how it was at the snapshot. Objects created since are removed, and objects changed or deleted since come back as they were.
+- The Kubernetes API is unavailable while the servers restart. Pods keep running, but nothing can be scheduled, scaled or changed until it is back.
+- Data on volumes is not changed. A volume created after the snapshot keeps its data at the provider, but the cluster no longer has its PersistentVolume and claim. Ankra lists those volumes and deletes none of them.
+- Stacks Ankra manages are applied again from their current definitions. Objects applied outside Ankra stay as they were at the snapshot.
+- TLS certificates issued since the snapshot are issued again.
+
+**3. Start it.** Send the cluster's name exactly as Ankra shows it, and the plan's `data_loss_from`:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $ANKRA_TOKEN" -H "Content-Type: application/json" \
+  -d '{"confirm_name": "my-cluster", "accept_data_loss_from": "<data_loss_from from the plan>"}' \
+  https://platform.ankra.app/api/v1/clusters/hetzner/<cluster-id>/state-snapshots/<snapshot-id>/restore
+```
+
+The answer is `202` with `restore_id` and `operation_id`. A name or a `data_loss_from` that does not match is refused with `409`, and nothing changes. Follow the restore in `ankra cluster operations list`, or read `GET .../state-restores/<restore-id>` for its phase and what it did on each server. Ankra notifies the organisation when the restore starts, finishes or fails (`cluster_state_restore_started`, `cluster_state_restore_finished` and `cluster_state_restore_failed`), and you can route those like any other notification.
+
+Before anything stops, Ankra checks the servers again and takes a verified copy of the cluster as it is now, captured as `pre_restore`. To undo the restore, restore that copy the same way. In a test on Hetzner, the whole restore took about 40 seconds on a one-server cluster and about 85 seconds on a three-server one.
+
+Until Ankra has listed the restored cluster again, usually within ten minutes, its resource lists say they are resyncing and can still show objects the restore removed. Read a single resource by name for its live state.
+
 ### Apply conflicts after a restore
 
 After a restore Ankra applies the cluster's Stacks again. An object you changed directly through the Kubernetes API after its Stack deployed - for example with `ankra cluster patch` - can make that apply report server-side apply conflicts. The object itself is correct. Re-apply the Stack, or reconcile it, so Ankra takes the object back under its management; and put lasting changes into the Stack rather than patching live.
