@@ -74,6 +74,53 @@ In your cluster, steps run as Kubernetes Jobs in the cluster's `ankra-ci` namesp
 
 **Is there enough room?** Open **Build & delivery** → **Builds and clusters**, on the **Capacity** tab. **Queue and running** charts how many of your runs waited to start and how many were running over the last 24 hours, 7 or 30 days; in a project, only that project's runs. A queue that climbs while running stays flat means every pipeline worker was taken: add workers or a cluster to the CI pool. The same figures are in `queued` and `running` on each bucket of `GET /api/v1/org/pipelines/outcomes`.
 
+## GPU steps
+
+A stage that needs a GPU says so in `resources`:
+
+```yaml
+stages:
+  - name: train
+    kind: run
+    image: ghcr.io/acme/trainer:1.4
+    run: python train.py
+    resources:
+      cpu: "8"
+      memory: 32Gi
+      gpu: "1"
+      gpu_type: NVIDIA-L4
+```
+
+`gpu` is the number of GPUs on one node, from 1 to 4. `gpu_type` is optional and names the model: the value of the `nvidia.com/gpu.product` label that NVIDIA GPU feature discovery puts on each GPU node, such as `NVIDIA-L4` or `NVIDIA-H100-80GB-HBM3`. Without it any GPU node will do. `gpu_type` without `gpu` is refused when the file is validated, and a service cannot ask for either.
+
+Ankra renders the step with an `nvidia.com/gpu` limit and the toleration GPU node groups carry (`nvidia.com/gpu`, `NoSchedule`), and adds the `nvidia.com/gpu.product` node selector when you set `gpu_type`. You do not write a `runs_on` for it. A `runs_on.node_selector` or toleration of your own for the same key is kept as you wrote it. `gpu` and `gpu_type` are protected sections, like the rest of `resources`.
+
+### Which cluster a GPU run goes to
+
+Ankra reads which nodes a cluster has from the Kubernetes agent: a node counts when it is Ready, not cordoned, admitted by the cluster's CI placement with the GPU toleration, and its `allocatable` includes `nvidia.com/gpu` devices (and, when you set `gpu_type`, its `nvidia.com/gpu.product` label is that model). A node group the autoscaler has parked at zero counts when its definition carries the GPU taint or label.
+
+- In an organisation with a CI pool, a run whose steps need a GPU goes only to a member that has one, whatever its load.
+- A run on a cluster with no such node, or in a pool where no member has one, is refused at once instead of waiting Pending until it times out. The step concludes `step_refused` and says which request nothing could meet: "This pipeline asks for 1 NVIDIA-L4 GPU, but no cluster in the organisation's CI pool has a node that advertises nvidia.com/gpu devices a step can be scheduled on."
+- A cluster whose nodes Ankra could not read, and one whose GPU node has not yet registered its devices, is never counted as having none, so a brief gap does not refuse a run.
+
+<CliVersion since="0.105.0" command="org ci-settings get" note="The GPUs list is new in this release; the CI settings API returns it today." />
+
+`ankra org ci-settings get` lists the GPUs each CI cluster offers:
+
+```text
+GPUs (for stages that set resources.gpu):
+  ci-gpu                 6 across 2 node(s), NVIDIA-L4
+  ci-main                none (a GPU stage cannot run here)
+```
+
+`-o json` carries the same under `gpus`, and `GET /api/v1/org/ci-settings/capacity/resources` returns `gpu_state`, `gpu_nodes`, `gpu_allocatable`, `gpu_capacity`, `gpu_pending_nodes` and `gpu_types` for each member.
+
+<Note>
+A GPU stage needs a GPU node group in one of your CI clusters. Ankra does not add one. Windows and macOS runners are not available.
+</Note>
+
+A run shares one workspace volume between its steps, so a GPU step that selects a model puts the whole run on that node unless the pipeline uses `workspace.mode: per_step`.
+
 ## Ankra's build cluster
 
 A `build` step builds a container image. Three things stop a run's own cluster from building one: the run has no cluster at all (a run started by hand, above), the cluster's agent does not run pipeline steps, or the nodes confine the rootless image builder (AppArmor or seccomp, common on Ubuntu and k3s nodes), which a step reports as `build_runtime_confined`. When that happens, Ankra can build the image on its own build cluster instead. A build for a pull request from a fork never goes there. When AppArmor is what confines the builder, you can keep the build in your cluster by [running the builder under an AppArmor profile](/guides/ankra-ci-troubleshooting#the-build-step-fails-before-the-dockerfile-is-read), which Ankra can load on your nodes for you.
