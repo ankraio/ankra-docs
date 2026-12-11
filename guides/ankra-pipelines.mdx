@@ -705,7 +705,7 @@ The run limit caps throughput: every run past it waits as `queued`. The step lim
 
 **What a step reserves.** A step reserves half of its `resources.cpu` and all of its `resources.memory` (250m and 1Gi when the stage sets no `resources`), and its own container may use CPU up to twice its declared figure while the node has it free; the services and helper containers beside it are not raised. An image `build` that declares no `resources` gets a ceiling of 2 CPU and 6Gi, held under what the cluster and policy allow. Memory is set aside in full, so on most nodes it decides how many steps fit: padded `memory` costs a step's worth of concurrency, and too little is killed with exit status 137.
 
-**Sizing a stage from what it used.** `ankra pipeline get <run> -o json` carries each step's requests and usage (`memory_peak_bytes`, `cpu_usage_usec`, `memory_request_bytes`, `cpu_request_millicores` and more). `ankra pipeline resource-suggestions <run>` turns them into one suggestion per stage from its latest 20 successful attempts under the same definition: the 95th percentile plus 25% headroom, once a stage has at least 5 attempts. A stage whose memory peak reached its limit is reported `at_limit` with no suggestion, because page cache fills whatever room a step has. Nothing is applied for you.
+**Sizing a stage from what it used.** `ankra pipeline get <run> -o json` carries each step's requests and usage (`memory_peak_bytes`, `cpu_usage_usec`, `memory_request_bytes`, `cpu_request_millicores` and more). `ankra pipeline resource-suggestions <run>` turns them into one suggestion per stage from its latest 20 successful attempts under the same definition, and the attempts the kernel killed for memory: the 95th percentile plus 25% headroom, once a stage has at least 5 attempts. A stage whose memory peak reached its limit is reported `at_limit` with no suggestion, because page cache fills whatever room a step has. Nothing is applied for you.
 
 **A run can reserve its room before it starts.** With `ankra cluster agent ci set --run-reservation on --cluster <name>`, Ankra works out from the plan how much CPU and memory the run's steps need side by side at their peak, and holds that room on one node with a placeholder pod before the first step starts. While a reserved run is in progress it keeps that room between steps, which can **add a node** or **keep one from scaling down**. `shadow` records each run's reservation without holding room; `off` reserves nothing. The run page shows it under **Reservation**.
 
@@ -1000,6 +1000,7 @@ A sidecar is not a container with every Docker option. It runs as uid 65532 like
 
 Every failed step carries an error class, and the class decides whose failure it is.
 
+- **Killed for memory, run once more with more.** `out_of_memory` is a step the kernel killed at its memory limit. It is run once more with more memory: see [A step killed for memory](#a-step-killed-for-memory).
 - **Yours, never retried.** `step_failed` (the script exited non-zero), `step_refused` (the definition asked for something the policy or the renderer refuses - an image outside the allow-list, a missing script, too much compute, or a `build` whose push target cannot be resolved), and `timeout`. A non-zero exit is final.
 - **An image with no build for your nodes.** When the step's image, or a service's, has no variant for the node's platform (the runtime says `no matching manifest for linux/arm64/v8`), the step fails on the first try, naming the image and the platform, and is not retried. Use an image published for that platform, or run on a cluster whose nodes match.
 - **`build_emulation_missing`: a build for a platform its node does not run.** The `build` declares a platform its node neither runs natively nor has an emulator for, in its `binfmt_misc` or in the builder, so it stops before the image build starts and is not retried. Place the stage on a node of that architecture with `runs_on.arch` and drop `platforms`, or register QEMU for the platform on the node; see [CPU architecture](#cpu-architecture).
@@ -1012,6 +1013,17 @@ Every failed step carries an error class, and the class decides whose failure it
 - **Cancel.** **Cancel run** on the run (or **Force cancel**), `ankra pipeline cancel <run>`, or the **Cancel** button on the check run. A cancelled run concludes with outcome `cancelled`.
 - **Re-run.** **Re-run → Re-run failed steps** or **Re-run all steps** on the run, `ankra pipeline rerun <run>` (add `--failed-only`), or GitHub's **Re-run** button on the check. A re-run is a new run with `rerun_of_run_id` pointing at the old one, and re-plans from the **original run's own definition**. A re-run of a push is planned as that push, so its push-only stages such as `publish` run again and the image it publishes can still become the application's deployment candidate.
 - **Failed-only re-runs start from an empty workspace.** `--failed-only` re-runs the checkout and every upstream step whose output a repeated step reads, together with the failed steps and their dependents. Steps that succeeded and that nothing repeated needs are not repeated.
+
+### A step killed for memory
+
+When the kernel kills a step at its memory limit (exit status 137), Ankra runs it once more with more memory instead of failing the run:
+
+- **How much.** The limit it was killed at plus 25%, rounded up to 256Mi: a step killed at `3Gi` runs again with `3840Mi`. It gets less when that is all the room the CI cluster's largest node has for it, or the organisation's pipeline policy `max_memory` allows, and never more than 32Gi.
+- **The run waits for it.** The killed attempt stays on the run as the record, with the error class `out_of_memory`. The run does not fail on it, `fail_fast` does not stop the run's other steps, and a merge train car waits for the retry rather than being evicted.
+- **The raised attempt says so.** It starts with "Memory raised from 3Gi to 3840Mi for this attempt" and keeps that line when it concludes, pass or fail. Set the stage's `resources.memory` to that figure so the first attempt has it.
+- **Once per run.** A step killed again after the raise fails as `step_failed`, naming both limits. A retry that no node could give more memory is not run: it fails at once, naming what held it. A `continue_on_error` step is not retried.
+
+Every attempt killed for memory counts as a sample for `ankra pipeline resource-suggestions`, which reports its stage `undersized`.
 
 ### What a failed run shows
 
@@ -1047,7 +1059,7 @@ A step that failed for a reason Ankra recognises, or that has waited more than t
 
 | `code` | What it means | What to do |
 |--------|---------------|------------|
-| `out_of_memory` | The kernel killed the step at its memory limit | Raise the stage's `resources.memory`. When the run did not take the stage's resources because the definition is not approved, approve it |
+| `out_of_memory` | The kernel killed the step at its memory limit. On a step's first kill in a run, Ankra ran it once more with more memory and the next attempt has its result | Raise the stage's `resources.memory`, to at least what the raised attempt was given. When the run did not take the stage's resources because the definition is not approved, approve it |
 | `stage_exceeds_node_size` | The stage asks for more CPU or memory than any node of the CI cluster offers | Lower the stage's `resources`, or add a node group with a larger node type |
 | `build_runtime_confined` | The cluster's node runtime stops the rootless image builder | Keep `--build-fallback platform_builders`, or build on a cluster whose runtime allows the builder |
 | `image_pull_auth`, `image_pull_failed` | As above, for a step that gave up on its image | As above |
