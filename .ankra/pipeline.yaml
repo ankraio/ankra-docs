@@ -15,11 +15,10 @@ on:
     branches:
       - "master"
     fork_policy: "read_only"
-  # Nightly on master's tip: build and scan the image as the next pull request
-  # would, so an advisory published while nobody merges reaches the image gate,
-  # and master's failure card in Slack, the next morning instead of as one red
-  # pull request after another. It also asks YouTube whether every embedded film
-  # is still public (film-check). Publish is push-only, so this never publishes.
+  # Nightly on master's tip: export the whole site and scan the source as a
+  # push does, so a page that stopped rendering or a new finding shows as
+  # master's failure card in Slack the next morning. It also asks YouTube
+  # whether every embedded film is still public (film-check).
   # The platform fires a schedule only from a schedules row: after changing the
   # cron here, change it there too (`ankra pipeline schedules list --application
   # ankra-docs`).
@@ -28,7 +27,8 @@ on:
       branch: "master"
       stages:
         - "checkout"
-        - "build"
+        - "script-tests"
+        - "export"
         - "scan"
         - "gate"
         - "film-check"
@@ -59,62 +59,83 @@ defaults:
   network: "egress-https"
 permissions:
   contents: "read"
-# A pull request that touches nothing but changelog entries does not export the
-# site. The export renders all ~2,400 pages (about 40 minutes), and from 12-01
-# to 12-02 113 pull request runs spent about 115 CI hours on it, most of them
-# for one entry of 80 words whose format Docs CI already checks, MDX syntax
-# included (scripts/check_changelog.py). The push to master still builds, scans
-# and gates every commit before it publishes, and the nightly does the same.
-path_sets:
-  site:
-    - "**"
-    - "!changelog.mdx"
+# No run builds or publishes an image. docs.ankra.ai is served by Mintlify on
+# Vercel straight from master, and the image this pipeline used to build,
+# scan and push to registry.ankra.cloud was deployed nowhere. Building it put
+# a 30-79 minute site export on every pull request: from 12-09 12:30Z to
+# 12-10 12:05Z, 17 of 33 red docs runs were that build cut off at its 75-minute
+# budget, and docs builds held CI nodes for 55 hours (ankra-8stwgi). A pull
+# request now runs the script tests and the source scan, a few minutes; Docs
+# CI already checks every page's MDX and links on it (mint broken-links). The
+# full export runs on pushes to master and nightly.
 stages:
   - name: "checkout"
     kind: "checkout"
-  - name: "build"
-    kind: "build"
+  # The tests of the repository's scripts, Node built-ins only, so nothing is
+  # installed. They ran inside the image build before; every event runs them.
+  - name: "script-tests"
+    kind: "run"
+    image: "node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402"
     needs:
       - "checkout"
-    timeout: "75m"
-    # when.paths skips the chain: scan and gate are skipped with the build.
+    run: |
+      set -eu
+      work=$(mktemp -d /workspace/.ankra-script-tests.XXXXXX)
+      trap 'rm -rf "$work"' EXIT
+      export HOME="$work/home" TMPDIR="$work/tmp"
+      mkdir -p "$HOME" "$TMPDIR"
+      node --test scripts/serve.test.mjs scripts/check_flow_parity.test.mjs
+  # Renders every page (mint export, about 2,900 pages) to prove master still
+  # builds as a whole site. Pushes to master and the nightly only, never a pull
+  # request: the export takes 30 to 60 minutes and peaks at about 9 GiB working
+  # set, page cache on top (ankra-1ewprz). Not on rerun either: a rerun of a
+  # pull request run would plan it too. Re-try a failed master export with
+  # `ankra pipeline run --ref master`. The export is written to a scratch
+  # directory and thrown away; nothing is published.
+  - name: "export"
+    kind: "run"
+    image: "node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402"
+    needs:
+      - "checkout"
     when:
-      pull_request:
-        paths:
-          - set: "site"
-      push: {}
-      schedule: {}
-      manual: {}
-    # The site export (mint export) grows with the site. At ~2,400 pages it
-    # peaked at 4-6 GB and 6Gi killed it (exit 137, ankra-docs#794). At ~2,650
-    # pages 8Gi killed 4 of 28 builds in 10 hours on 12-06, one of them a push
-    # to master, and the builds that passed peaked at 7.7-7.9 GiB working set
-    # (ankra-1ewprz). 12Gi leaves about half again; a ci-large node
-    # (16 cores, 32 GB) still fits two builds.
+      events:
+        - "push"
+        - "schedule"
+        - "manual"
+    timeout: "90m"
     resources:
       cpu: "4"
       memory: "12Gi"
     network: "egress-https"
-    build:
-      provenance: true
-      sbom: true
+    run: |
+      set -eu
+      work=$(mktemp -d /workspace/.ankra-export.XXXXXX)
+      trap 'rm -rf "$work"' EXIT
+      export HOME="$work/home" TMPDIR="$work/tmp" COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+      mkdir -p "$HOME" "$TMPDIR" "$work/src"
+      tar --exclude=./.git --exclude='./.ankra-*' -cf - . | tar -xf - -C "$work/src"
+      cd "$work/src"
+      corepack pnpm install --frozen-lockfile
+      corepack pnpm exec mint export --output "$work/docs.zip"
+      unzip -l "$work/docs.zip" | awk '$4 == "index.html" { found = 1 } END { exit !found }' \
+        || { echo "FAILED: the export has no index.html"; exit 1; }
+      echo "export OK: $(unzip -l "$work/docs.zip" | grep -c '\.html$') pages"
+  # The source scan: Semgrep over the scripts and workflows, Checkov over the
+  # Dockerfile and manifests. There is no image, so no Trivy image leg.
   - name: "scan"
     kind: "scan"
     with:
-      image_gate: "app"
       semgrep_config: "p/default p/docker p/github-actions p/javascript"
     needs:
-      - "build"
+      - "checkout"
     network: "egress-https"
     scan:
       scanners:
         - "semgrep"
         - "checkov"
-        - "trivy"
       fail_on:
         checkov: "none"
         semgrep: "error"
-        trivy: "app"
   - name: "gate"
     kind: "gate"
     needs:
@@ -122,17 +143,6 @@ stages:
     gate:
       require_stages:
         - "scan"
-  - name: "publish"
-    kind: "publish"
-    with:
-      image: "registry.ankra.cloud/org-3b7dccca-0788-4470-9910-19478ae345ae/ankra-docs"
-    needs:
-      - "gate"
-    publish:
-      promote_from: "pull_request"
-    when:
-      events:
-        - "push"
   # Every film the docs embed goes through snippets/youtube.jsx as
   # <YouTube id="..." />. A film made private on the channel keeps rendering,
   # as 'Video unavailable', until someone notices: 13 of 16 were private when
