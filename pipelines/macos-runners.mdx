@@ -1,0 +1,101 @@
+---
+title: Run pipeline steps on a Mac
+sidebarTitle: macOS runners
+description: Join a Mac to one of your clusters as a macOS runner, choose whether jobs run on the Mac itself or in a virtual machine per job, and declare runs_on macos in a pipeline.
+---
+
+A macOS runner makes a Mac a node of one of your clusters, so a pipeline stage declared with `runs_on: macos` runs on that Mac: an Xcode build, a Swift test suite, signing an app. The Mac runs `ankra-macos-runner` as a launchd service. It registers a node labelled `kubernetes.io/os=darwin` and `kubernetes.io/arch=arm64`, tainted so that nothing but macOS steps lands on it. It runs each step natively and sends its log and exit code back like any other step.
+
+<Warning>
+**A CI job on a Mac executes repository code on that Mac.** Whoever can change a pipeline that reaches the runner can run commands there. Choose the mode below with that in mind, and keep anything you would not hand to that code off the Mac.
+</Warning>
+
+macOS runners are in preview. Ankra turns them on for your organisation (the `pipelines_macos_runners` flag). Until then a `runs_on: macos` stage is refused when the run is dispatched, with the reason in the step.
+
+## Choose where jobs run
+
+| Mode | Where a job runs | Which repositories |
+|---|---|---|
+| `vm` (the default) | In a macOS virtual machine that [Tart](https://tart.run) clones for the job and deletes when it ends. Only the job's own directory is shared into it | Any, forks included |
+| `host` | On the Mac itself, as an unprivileged account (never root), in a fresh directory that is removed when the job ends | Only the repositories you allow-list, never a fork. Anything else fails with `RepositoryNotAllowedOnHost` |
+| `hybrid` | Allow-listed repositories on the Mac itself, everything else in a virtual machine | Any |
+
+Host mode is fastest and suits a Mac that does nothing else and runs only your own repositories. A fork's step is only ever placed on a runner that runs virtual machines, and the runner checks the repository and the fork again before it starts a job.
+
+## Install a runner
+
+<Steps>
+  <Step title="Prepare the Mac">
+    The Mac needs Apple silicon, a cluster it can reach (an imported cluster running on the Mac, such as OrbStack, works), and the `ankra` CLI.
+
+    For `vm` or `hybrid` mode, install Tart:
+
+    ```bash
+    brew install cirruslabs/cli/tart
+    ```
+
+    For `host` or `hybrid` mode, create the unprivileged account jobs run as:
+
+    ```bash
+    sudo sysadminctl -addUser _ankrarunner -fullName "Ankra runner" -password - -home /var/empty
+    sudo dscl . -create /Users/_ankrarunner IsHidden 1
+    ```
+  </Step>
+  <Step title="Install the service">
+    Find the ids of the repositories that may run on the Mac itself with `ankra pipeline repositories list`, then run:
+
+    ```bash
+    sudo ankra pipeline runners macos install --cluster my-cluster --mode hybrid \
+        --allow-repository <repository-id> \
+        --node-address <address the API server reaches the Mac at> \
+        --admin-kubeconfig <kubeconfig of the cluster> \
+        --binary ./ankra-macos-runner-darwin-arm64
+    ```
+
+    The install copies the runner to `/usr/local/bin/ankra-macos-runner` and writes `/Library/Application Support/Ankra/macos-runner/config.yaml`. It uses `--admin-kubeconfig` once to create the runner's own least-privilege service account, then loads `/Library/LaunchDaemons/io.ankra.macos-runner.plist`. On OrbStack the node address is `0.250.250.254` and the kubeconfig is `~/.orbstack/k8s/config.yml`. Add `--dry-run` to print every step without changing anything.
+  </Step>
+  <Step title="Add the cluster to the CI pool">
+    ```bash
+    ankra org ci-settings pool add my-cluster
+    ```
+
+    A run with a macOS stage goes to a cluster of the pool that has a macOS runner, and is refused with `macos_runner_unavailable` when none has.
+  </Step>
+  <Step title="Check the node">
+    ```bash
+    ankra pipeline runners macos status
+    ankra cluster get nodes
+    ```
+
+    The node `my-cluster-macos-runner` shows `Ready` within a minute. The service logs to `/Library/Logs/Ankra/macos-runner.log`.
+  </Step>
+</Steps>
+
+## Declare a macOS stage
+
+```yaml
+stages:
+  - name: checkout
+    kind: checkout
+    runs_on: macos
+  - name: test
+    kind: run
+    runs_on: macos
+    run: xcodebuild test -scheme MyApp -destination 'platform=macOS'
+```
+
+`runs_on: macos` is shorthand for `runs_on: {os: macos}`, and `macos-arm64` also sets `arch: arm64`, the only architecture a runner offers. A macOS stage:
+
+- is a `run` or `checkout` stage. Image builds, scans and service containers need Linux.
+- runs no `services` and sets no `runtime_class`.
+- shares the workspace with every other workspace stage, so every `checkout`, `run`, `scan`, `verify` and `bundle build` of the pipeline runs on the Mac. `workspace: per_step` is refused.
+
+`runs_on.os` is protected: a pull request cannot add or change it, so a branch cannot move its own steps onto your Mac.
+
+## Remove a runner
+
+```bash
+sudo ankra pipeline runners macos uninstall
+```
+
+This stops the service and removes the binary and the launchd plist. The configuration stays, and the node stays in the cluster until you delete it.
