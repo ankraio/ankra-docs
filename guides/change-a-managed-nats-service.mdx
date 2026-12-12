@@ -1,0 +1,122 @@
+---
+title: Change a Managed NATS Service
+description: Resize a running NATS service, upgrade it to a newer package version, roll back an upgrade whose roll failed, and back it up.
+---
+
+A managed NATS service that Ankra runs in your cluster can change after setup: its CPU and memory can be resized, and it can be upgraded to a newer version of the `nats` package. From package 1.3.0 it is also backed up. Its number of servers and its storage cannot change, and its password cannot be changed yet.
+
+A resize and an upgrade each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its streams, its credentials and its connections.
+
+Both are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI and the web app have no command or page for them yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, and `upgrade`, `rollback` and `backups` say whether it can be upgraded, rolled back and is backed up.
+
+---
+
+## Before you start
+
+- **The service is a NATS service Ankra runs in one of your clusters**, and its installation has finished.
+- **Your role allows it:** `applications.deploy` in the project of the service's cluster, and `clusters.read` and `clusters.operate` on the service's cluster. The built-in `owner`, `admin` and `operator` roles hold all of them. See [Roles and access](/guides/roles-and-access).
+- **You have the service's id and generation.** Read the service with [Get a managed service instance](/api-reference/services/get-a-managed-service-instance), or `get_service_instance` over MCP, for its `id` and `generation`. A review of any other generation is refused, so read the service again after it changed.
+
+Each person can hold at most 10 reviews of each kind waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
+
+---
+
+## Resize the service
+
+A resize changes either of these settings and keeps the other. The ranges are the package's, as under [Managed Service Settings](/reference/managed-services#nats):
+
+| Setting | What it can become |
+|---------|--------------------|
+| `memory_mib` | Larger than now, up to 16384. Memory never shrinks |
+| `cpu_millicores` | 50 to 4000 |
+
+The NATS server restarts once with the new values. Its clients are disconnected and reconnect once it is back, and JetStream recovers its streams from its volume before it serves them, which takes longer the more it stores. The server's Go runtime keeps its memory under 80% of the new memory.
+
+Memory never shrinks: JetStream rebuilds an index of every stream in memory when the server starts, so a limit below what the streams need would stop it from starting.
+
+`replicas` cannot change: the number of servers is fixed when the service is set up, because NATS cannot turn a single server's JetStream into a cluster's, or back, without losing streams. `storage_gib` cannot change yet. To run on more storage or less memory, set up a new NATS service with that size and move the applications to it. A review that asks for either is refused and says so.
+
+<Tabs>
+  <Tab title="API">
+    [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the settings to change, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes:
+
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "parameters": {"memory_mib": 512, "cpu_millicores": 200}}'
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations/<reconfiguration-id>/confirm \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"digest": "<digest>"}'
+    ```
+
+    The review's `effects` say what happens to the running server. The confirmation writes the new size to the service's stack and deploys it, and `operation_id` is that deployment.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+---
+
+## Upgrade the service
+
+An upgrade moves the service to a newer version of the `nats` package. Package 1.3.0 runs NATS 2.15.3 from an image pinned by its digest, and is the first version that backs the service up. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+
+How far an upgrade may move NATS:
+
+- **A newer release of the same minor version**, such as 2.15.0 to 2.15.3, is upgraded in place and can be rolled back.
+- **A newer minor version** may move the JetStream store to a format an older NATS cannot read, so it is forward-only: it is prepared and confirmed only while the service has a complete restore point younger than 24 hours, and once the server ran the new version it is not rolled back. The restore point is the way back.
+- **Another major version** is refused in place.
+
+The review shows the package version, profile version and NATS image the service moves from and to, the changelog between them, what happens to the running server, the applications connected, and the stack's backup policy. The server restarts once onto the new image; its clients reconnect once it is back. No backup is taken first.
+
+Upgrading a service from package 1.2.0 or earlier to 1.3.0 decides its backups as setting up a new service would, and the review's `plan.protection` says which: backed up into the organisation's verified backup vault, or the reason it is not.
+
+<Tabs>
+  <Tab title="API">
+    [Prepare a managed-service upgrade review](/api-reference/services/prepare-a-managed-service-upgrade-review), then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-upgrade-by-its-digest) within the 10 minutes:
+
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/upgrades \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>}'
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/upgrades/<upgrade-id>/confirm \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"digest": "<digest>"}'
+    ```
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_upgrade` with the service's `instance_id` and the `expected_generation` you read, and `target_version_id` for a version other than the newest, returns the review. `confirm_service_upgrade` with its `upgrade_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+### Roll back an upgrade whose roll failed
+
+The roll of an upgrade failed when its deployment failed or was cancelled, or when the deployment succeeded and the NATS server was still not ready on the new image within its start window. Ankra reads the server itself, because a deployment that succeeded is not proof it moved. While the roll stands as failed, prepare an upgrade again back to the version the service ran before, naming it as `target_version_id` (`plan.from.package_version_id` in the review of the upgrade that failed). The review then carries `plan.rollback: true`. A rollback does not restore data: the service keeps its streams as they are.
+
+---
+
+## Backups
+
+A NATS service set up from package 1.3.0 or later is backed up daily into the organisation's verified [backup vault](/guides/backups), and the last 7 daily restore points are kept. A restore point carries the JetStream volume of every server. With more than one verified vault, name the one to use at setup: `--backup-vault <vault>` on `ankra services setup`, or `backup_vault` in the API and MCP. On a playground cluster, or when the organisation has no verified vault, the service is set up without backups, and the review says why.
+
+The copy is taken while NATS runs, without pausing it. When it is restored, JetStream rebuilds its streams from it as it does after a crash, so messages stored in the last moments before the copy may be missing. Take a restore point now with `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`, and restore one over the running service with `ankra cluster stacks restore-points restore <service> <restore-point-id> --cluster <cluster>`: the service's server stops, its volume is replaced by the copy, and the server starts on it.
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Managed Services" icon="database" href="/concepts/managed-services">
+    What a managed service is, and what it can and cannot do after setup.
+  </Card>
+  <Card title="Managed Service Settings" icon="sliders" href="/reference/managed-services#nats">
+    NATS's settings and their ranges.
+  </Card>
+</CardGroup>
