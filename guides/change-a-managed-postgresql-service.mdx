@@ -1,20 +1,21 @@
 ---
 title: Change a Managed PostgreSQL Service
-description: Resize a running PostgreSQL service, upgrade it to a newer version of its package, roll back an upgrade whose roll failed, and rotate its owner credential, each through a review you confirm.
+description: Resize a running PostgreSQL service, change its PostgreSQL parameters, upgrade it to a newer version of its package, roll back an upgrade whose roll failed, and rotate its owner credential, each through a review you confirm.
 ---
 
-A managed PostgreSQL service that Ankra runs in your cluster can change after setup in four ways:
+A managed PostgreSQL service that Ankra runs in your cluster can change after setup in five ways:
 
 - **Resize** it: more or fewer instances, the Standard or Production tier, more storage, other CPU or memory.
+- **Change its PostgreSQL parameters**, such as `work_mem`, `max_connections` or `log_min_duration_statement`.
 - **Upgrade** it to a newer version of its package within the same PostgreSQL major.
 - **Roll back** an upgrade whose roll failed, to the version the service ran before.
 - **Rotate its owner credential**, the password of the database owner `app`.
 
-Each change takes two steps. Preparing it stores a review that says what will happen to the running database, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its data and its connections through all four.
+Each change takes two steps. Preparing it stores a review that says what will happen to the running database, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its data and its connections through all five.
 
-Resizing and upgrading are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. Rotating the owner credential is available through the API. The Ankra CLI and the web app have no command or page for these changes yet.
+Resizing, changing parameters and upgrading are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. Rotating the owner credential is available through the API. The Ankra CLI and the web app have no command or page for these changes yet.
 
-Other services, such as Valkey or OpenSearch, cannot be resized or upgraded yet. To give one of them other settings, [delete it](/guides/delete-a-managed-service) and set it up again, which starts it with new credentials and none of its data.
+Other services, such as Valkey or OpenSearch, cannot be resized, reconfigured or upgraded yet. To give one of them other settings, [delete it](/guides/delete-a-managed-service) and set it up again, which starts it with new credentials and none of its data.
 
 ---
 
@@ -53,7 +54,7 @@ The Production tier needs 3 instances and three nodes that can run them, as at s
   <Tab title="API">
     <Steps>
       <Step title="Prepare the resize">
-        [Prepare a managed-service resize review](/api-reference/services/prepare-a-managed-service-resize-review) with the settings to change:
+        [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the settings to change:
 
         ```bash
         curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
@@ -65,7 +66,7 @@ The Production tier needs 3 instances and three nodes that can run them, as at s
         The answer carries the resize's `id`, its `plan` and its `digest`. The plan lists each change with its old and new value in `changes`, the stack variables that move in `variables`, and what happens to the database in `effects`. Nothing changes yet.
       </Step>
       <Step title="Confirm it by its digest">
-        [Confirm a managed-service resize by its digest](/api-reference/services/confirm-a-managed-service-resize-by-its-digest) within the 10 minutes:
+        [Confirm a managed-service reconfiguration by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes:
 
         ```bash
         curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations/<reconfiguration-id>/confirm \
@@ -79,7 +80,52 @@ The Production tier needs 3 instances and three nodes that can run them, as at s
     </Steps>
   </Tab>
   <Tab title="MCP">
-    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with its `reconfiguration_id` and `digest` applies it.
+    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+---
+
+## Change PostgreSQL parameters
+
+PostgreSQL's server parameters can be changed on a running service that runs package `postgresql` 1.13.0 or later, in the same review as a resize or on their own. A service set up before 12 December 2026 runs an older version: [upgrade it](#upgrade-the-service) first. The parameters read says in `changeable` whether a service can change them, and why not in `unchangeable_reason`. A parameter you have not set runs at its default, PostgreSQL's own or, for `max_worker_processes` and `max_parallel_workers`, the 32 CloudNativePG sets, and Ankra keeps those defaults until you change one.
+
+[Get a managed PostgreSQL service's parameters](/api-reference/services/get-a-managed-postgresql-services-parameters), or `get_service_postgresql_parameters` over MCP, lists every parameter the service can set, read from the exact PostgreSQL build it runs: its group, type, unit, bounds, default, the value the service sets and the value PostgreSQL runs with. It also lists the parameters a managed service cannot set, each with the reason. Reading them needs only the access that reads the service.
+
+Write values the way PostgreSQL does, such as `256MB`, `5min`, `250ms` or `on`. A value outside the bounds of the PostgreSQL version the service runs is refused. `null` stops setting a parameter, so it runs at its default again. A parameter you leave out keeps its value.
+
+The review also checks the parameters against the service's size after the change: PostgreSQL's shared memory at most 75% of `memory_mib`, `shared_buffers` at most 40%, and `max_wal_size` at most half of `storage_gib`. The same checks run when you resize, so a smaller `memory_mib` that the service's `shared_buffers` would not fit in is refused.
+
+What happens to the running database is in the review's `effects`, and `plan.postgresql.restart` says whether the parameter change restarts the instances; a CPU, memory or tier change in the same review restarts them too:
+
+- **Most parameters** apply when PostgreSQL reloads its configuration. No instance restarts and open connections stay. Some, such as `log_disconnections`, reach only connections opened after the change. A value a role or a database sets for itself (`ALTER ROLE ... SET`) still takes precedence over the service's.
+- **Parameters PostgreSQL reads only when it starts**, such as `shared_buffers`, `max_connections` and `max_worker_processes`, restart the instances: the replicas first and the primary last after a switchover, so connections to the primary drop once. A single instance is unavailable until it is back.
+- **Setting a `pg_stat_statements.*`, `auto_explain.*` or `pgaudit.*` parameter** loads that library, which restarts the instances, and CloudNativePG creates the `pg_stat_statements` or `pgaudit` extension in every database. Removing its last parameter unloads it and drops the extension.
+
+`statement_timeout`, `lock_timeout`, `idle_session_timeout` and `timezone` are set for your application's role or database instead, for example `ALTER ROLE app SET statement_timeout = '30s'`.
+
+<Tabs>
+  <Tab title="API">
+    <Steps>
+      <Step title="Prepare the change">
+        [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the parameters to change in `postgresql_parameters`:
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"expected_generation": <generation>, "postgresql_parameters": {"work_mem": "16MB", "log_min_duration_statement": "250ms", "jit": null}}'
+        ```
+
+        Add `"parameters": {"memory_mib": 2048}` to resize in the same review. The plan's `postgresql` lists each parameter that moves with its old value, new value and default, whether the change restarts the instances, the libraries it loads or unloads, and PostgreSQL's shared memory before and after. Nothing changes yet.
+      </Step>
+      <Step title="Confirm it by its digest">
+        [Confirm a managed-service reconfiguration by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes, as for a resize. The platform writes the new parameters to the service's stack and deploys it. A later upgrade keeps them.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `postgresql_parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
   </Tab>
 </Tabs>
 
@@ -94,6 +140,7 @@ The review shows the package version, profile version, PostgreSQL image and Clou
 - **Each instance restarts once onto a new image.** With replicas, CloudNativePG restarts the replicas first, then switches the primary role over and restarts the old primary, so connections to the primary drop once and the service keeps serving. A single instance is unavailable while it restarts. When the image does not change, no instance restarts for an image, and the changelog says what else changes.
 - **No backup is taken first.** The most recent restore point is the one the backup policy last took. To have a newer one, take it before you confirm: `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`.
 - **The service must be serving**, and is refused while a resize or retirement review of it is open.
+- **The new version must carry the service's PostgreSQL parameters.** A version without them is refused while the service sets any, and names them. Remove them in a reconfiguration first.
 
 <Tabs>
   <Tab title="API">
@@ -133,11 +180,11 @@ The review shows the package version, profile version, PostgreSQL image and Clou
 
 ## Roll back an upgrade whose roll failed
 
-When the deployment of an upgrade fails or is cancelled and the service stops serving, an upgrade can still be prepared. The way back is to prepare an upgrade again, as above, back to the version the service ran before. Name that version as `target_version_id`: it is `plan.from.package_version_id` in the review of the upgrade that failed, and [List visible package versions](/api-reference/services/list-visible-package-versions) lists it with its id too. The review then carries `plan.rollback: true`. Preparing to a newer version than the failed one is allowed as well.
+When the roll of an upgrade fails and the service stops serving, an upgrade can still be prepared. The roll failed when its deployment failed or was cancelled, or when the deployment succeeded and the service's instances were still not all ready on the new PostgreSQL image 10 minutes later. The way back is to prepare an upgrade again, as above, back to the version the service ran before. Name that version as `target_version_id`: it is `plan.from.package_version_id` in the review of the upgrade that failed, and [List visible package versions](/api-reference/services/list-visible-package-versions) lists it with its id too. The review then carries `plan.rollback: true`. Preparing to a newer version than the failed one is allowed as well.
 
 A rollback moves back the package version, the profile version, the PostgreSQL image, which restarts the instances when it differs, and the CloudNativePG cluster chart. It does not restore data: the service keeps its data, name, credentials, connections and size as they are. To go back to the data of an earlier moment, [restore the service into a new service](/guides/restore-a-managed-postgresql-service). A rollback that would move another add-on to an older chart is refused, and names the add-on.
 
-A rollback is offered only while Ankra can show that the roll of the last upgrade failed. While that deployment is still running, or succeeded, the service is refused as not serving, and the refusal says why.
+A rollback is offered only while Ankra can show that the roll of the last upgrade failed. A deployment that succeeded is not proof the instances moved, because the operator restarts them after it: Ankra reads the instances themselves. While the deployment is still running, while the instances are inside those 10 minutes, when every instance is ready on the new image, or when Ankra cannot read the instances, the service is refused as not serving, and the refusal says which.
 
 ---
 
@@ -195,6 +242,11 @@ Every change is refused before anything is written, and says why.
 | `PostgreSQL storage can only grow` | The resize asks for less storage than the service has | Kubernetes cannot shrink a volume in place. To run on less storage, set up a new service from this one's backups and move the applications to it |
 | A StorageClass of the service's volumes does not allow volume expansion, or Ankra cannot see the StorageClass or the volume claims | The storage cannot be shown to grow | Use a StorageClass that allows volume expansion, or try again once the cluster is connected and the instances run |
 | `The request changes nothing` | Every value is the one the service runs with now | Nothing to do |
+| `The service's profile version has no postgresql_parameters input` | The service runs a package version older than 1.13.0 | [Upgrade the service](#upgrade-the-service) to 1.13.0 or later, then change the parameters |
+| `<name> cannot be set on a managed PostgreSQL service` | Ankra or CloudNativePG manages the parameter, or setting it would break replication, backups or crash safety | The refusal says what to do instead. For a timeout, set it on your application's role |
+| A parameter's value is outside its bounds, or not one of its values | PostgreSQL would refuse the value | Use a value within the bounds the parameters read lists |
+| `shared_buffers can be at most 40% of the service's memory`, or PostgreSQL would reserve `more than three quarters of the service's` memory | The parameters do not fit the service's memory, after a resize too | Choose smaller values, or give the service more memory in the same review |
+| `cannot carry the PostgreSQL parameters this service sets` | The upgrade's version has no PostgreSQL parameters | Remove them in a reconfiguration, then upgrade |
 | `The service has an open upgrade review` or `an open resize review` | A resize and an upgrade cannot be open together | Confirm the other review, or let it expire |
 | `Moving between PostgreSQL majors is a major upgrade, which is not available yet` | The version runs another PostgreSQL major | Choose a version within the major the service runs |
 | `The service already runs the newest version of its package` | There is nothing newer | Nothing to do |
