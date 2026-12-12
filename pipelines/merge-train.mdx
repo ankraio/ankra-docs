@@ -138,6 +138,27 @@ Ankra builds one car per pass, because the next car needs the commit this one wr
 **Picking `max_cars`.** Start with `1` (one pull request at a time on the latest base) and raise it when pull requests wait in the queue. More cars means fewer runs per pull request, and more rounds of testing when a batch fails, because a failed batch is split and tested again. A high merge rate with a reliable test suite is the case for 3 to 8.
 </Tip>
 
+## Several batches at once
+
+`--parallel-cars 2` (1 to 4, default 1) tests two batches of `max_cars` pull requests at the same time. The second batch is built on the last car of the first, and its run starts as soon as its cars are written, so both runs test on CI side by side. Merging stays in order: a batch whose run passed first shows `passed` and waits for the batch ahead. When a batch ahead fails or leaves, every batch built on it is rebuilt (`predecessor_changed`). Each batch is a car run on your CI pool beside the pull requests' own runs.
+
+### Let the train choose
+
+`--parallel-cars auto` lets the train pick the number itself on every pass, from free CI capacity, up to `--parallel-cars-ceiling` (1 to 8, default 4):
+
+```
+batches = batches already testing
+        + (free step slots - steps owed to car runs in flight - reserve) / peak steps per car run
+```
+
+- **Free step slots** are the CI pool's worker slots with no step running on them.
+- **The reserve** is a tenth of the pool's slots, kept for pull request runs.
+- **Peak steps per car run** is the most steps one of the repository's last 10 car runs of the past week ran at once. Until 3 have run, it is the organisation's `ci_max_parallel_steps`.
+
+The train adds no batch while a step waits for a CI slot, while the CI pool is losing runs, or while the pool cannot be read. It never cuts a batch that is already testing, so a full pool only stops new batches from starting. The number is also held to the free run slots under `ci_max_parallel_runs`.
+
+`ankra pipeline train list` shows the number chosen and why, for example `Parallel cars: auto, up to 6 batches at once as free CI allows; now 4 (4: 1 in flight; 53 of 92 step slots free, 4 owed to car runs in flight, 10 kept for pull requests, 12 steps per car run).` `-o json` carries every input under `settings.parallel_cars_decision`. Setting a number with `--parallel-cars` takes the train out of auto.
+
 ## Turn it on
 
 <Steps>
@@ -590,10 +611,11 @@ In a batch, only the last pull request's merge is a tree the batch's run tested,
 | Command | What it does | Needs |
 |---|---|---|
 | `ankra pipeline train enable [--max-cars 1-8]` | Turn the train on, or change how many cars test at once | `pipelines.manage` |
+| `ankra pipeline train enable --parallel-cars <1-4\|auto> [--parallel-cars-ceiling 1-8]` | Test several batches at once, or let the train choose how many from free CI ([Several batches at once](#several-batches-at-once)) | `pipelines.manage` |
 | `ankra pipeline train disable` | Turn it off. The train empties on the next pass | `pipelines.manage` |
 | `ankra pipeline train add <pr> [--head-sha <sha>] [--readd-reason <why>]` | Put a pull request at the end of the train. A stacked one needs the pull request below it in the train. `--readd-reason` puts back a [head that already left](#a-head-that-already-left-the-train) | `pipelines.operate`, and author, writer or admin |
 | `ankra pipeline train list` | The train in order: pull request (a stacked one shows `(on #N)`, CLI 0.51.0+), status, attempt, car, run (`-` for a car tested by the run of the last car in its batch), entry id. Then what recently left, with why | Membership |
 | `ankra pipeline train remove <entry-id>` | Take one entry out | `pipelines.operate` |
 | `ankra pipeline train front <pr or entry-id>` (CLI 0.47.0+) | Move a pull request ahead of every car still queued, building or testing. Cars it passes are rebuilt. The bottom of a stack moves with the whole stack, in order; a pull request whose parent is still in the train is refused | Organisation administrator with `pipelines.operate` |
 
-Every command takes `--application <name>` or `--repository <id>`, or infers the repository from your checkout's `origin`. Add `-o json` for scripts. `merge-train` is an alias for `train`. Over the [MCP server](/pipelines/cli-and-mcp), a coding agent enters a pull request through merge when green (`scm_merge_pull_request`), which joins the train on a repository that has one, and follows the car's run with `watch_pipeline_run`. `get_merge_train` reads the train and its settings, and `update_merge_train_settings` switches the train on or off and changes `max_cars`, auto-admit's mode and infrastructure recovery, with `pipelines.manage`. Ask Ankra uses the same tools and asks you to confirm a settings change first.
+Every command takes `--application <name>` or `--repository <id>`, or infers the repository from your checkout's `origin`. Add `-o json` for scripts. `merge-train` is an alias for `train`. Over the [MCP server](/pipelines/cli-and-mcp), a coding agent enters a pull request through merge when green (`scm_merge_pull_request`), which joins the train on a repository that has one, and follows the car's run with `watch_pipeline_run`. `get_merge_train` reads the train and its settings, and `update_merge_train_settings` switches the train on or off and changes `max_cars`, `parallel_cars` (a number, or `parallel_cars_auto` with `parallel_cars_ceiling`), auto-admit's mode and infrastructure recovery, with `pipelines.manage`. Ask Ankra uses the same tools and asks you to confirm a settings change first.
