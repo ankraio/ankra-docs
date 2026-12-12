@@ -13,7 +13,7 @@ A managed PostgreSQL service that Ankra runs in your cluster can change after se
 
 Each change takes two steps. Preparing it stores a review that says what will happen to the running database, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its data and its connections through all five.
 
-Resizing, changing parameters and upgrading are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. Rotating the owner credential is available through the API. The Ankra CLI and the web app have no command or page for these changes yet.
+All five are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI rotates the owner credential from version 0.108.0, and has no command for the other four yet. The web app has no page for these changes yet.
 
 A Valkey service can be resized: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service). Other services, such as OpenSearch, cannot be resized, reconfigured or upgraded yet, and Valkey cannot be upgraded yet. To give one of them other settings, [delete it](/guides/delete-a-managed-service) and set it up again, which starts it with new credentials and none of its data.
 
@@ -198,37 +198,50 @@ Every application connected with the owner credential is affected, and the revie
 - **An application with a PostgreSQL role of its own** is not affected. See [Which credential your application connects with](/guides/connect-to-a-managed-service#which-credential-your-application-connects-with).
 - **Copies of the password made by hand**, such as the values given to an application on another cluster, stop working, and so does a copy a disconnected application may still hold.
 
-<Steps>
-  <Step title="Prepare the rotation">
-    [Prepare a managed-service owner credential rotation review](/api-reference/services/prepare-a-managed-service-owner-credential-rotation-review):
+<Tabs>
+  <Tab title="API">
+    <Steps>
+      <Step title="Prepare the rotation">
+        [Prepare a managed-service owner credential rotation review](/api-reference/services/prepare-a-managed-service-owner-credential-rotation-review):
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"expected_generation": <generation>}'
+        ```
+
+        The answer carries the rotation's `id`, its `plan` and its `digest`. The plan's `consumers` says, for each connected application environment, whether it is on the owner credential, has a role of its own, has no connection delivered yet, or runs on another cluster, and `breaking` counts those whose connection breaks; the plan's `statements.other_copies` says what else stops working. Nothing changes yet.
+      </Step>
+      <Step title="Confirm it by its digest">
+        [Confirm a managed-service owner credential rotation by its digest](/api-reference/services/confirm-a-managed-service-owner-credential-rotation-by-its-digest) within the 10 minutes:
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations/<rotation-id>/confirm \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"digest": "<digest>"}'
+        ```
+
+        The answer's `effect` says whether the rotation took effect. `taken`: Ankra saw the new Secret, and each application environment on the owner credential now needs a deploy. `awaiting`: Ankra has not seen the new Secret yet, and confirming again reads it again. `lapsed`: the rotation never took effect.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name and reads its generation itself:
 
     ```bash
-    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations \
-      -H "Authorization: Bearer <your-token>" \
-      -H "Content-Type: application/json" \
-      -d '{"expected_generation": <generation>}'
+    ankra services rotate-credential <service>
     ```
 
-    The answer carries the rotation's `id`, its `plan` and its `digest`. The plan's `consumers` says, for each connected application environment, whether it is on the owner credential, has a role of its own, has no connection delivered yet, or runs on another cluster, and `breaking` counts those whose connection breaks; the plan's `statements.other_copies` says what else stops working. Nothing changes yet.
-  </Step>
-  <Step title="Confirm it by its digest">
-    [Confirm a managed-service owner credential rotation by its digest](/api-reference/services/confirm-a-managed-service-owner-credential-rotation-by-its-digest) within the 10 minutes:
+    It prepares the review, shows it with every connected application environment and whether it breaks, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing. `--wait` follows the rotation until it has settled, and exits non-zero when it did not take effect.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_owner_credential_rotation` with the service's `instance_id` and the `expected_generation` you read returns the review. `confirm_service_owner_credential_rotation` with the `instance_id`, its `rotation_id` and `digest` rotates the credential; its `effect` reads as in the API. Calling it again with the same digest rotates nothing and answers where the rotation has got to.
+  </Tab>
+</Tabs>
 
-    ```bash
-    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations/<rotation-id>/confirm \
-      -H "Authorization: Bearer <your-token>" \
-      -H "Content-Type: application/json" \
-      -d '{"digest": "<digest>"}'
-    ```
-
-    The answer's `effect` says whether the rotation took effect. `taken`: Ankra saw the new Secret, and each application environment on the owner credential now needs a deploy. `awaiting`: Ankra has not seen the new Secret yet, and confirming again reads it again. `lapsed`: the rotation never took effect.
-  </Step>
-  <Step title="Deploy the applications on the owner credential">
-    Deploy each application environment the review named as on the owner credential. Until its next deploy, it cannot open new connections to the database.
-  </Step>
-</Steps>
-
-With the CLI, `ankra services rotate-credential <service>` prepares the review, shows it with every application that breaks, and confirms it once you answer yes (or with `--yes`); `--review-only` only shows it, and `--wait` follows the rotation until it has settled. With MCP, `prepare_service_owner_credential_rotation` and `confirm_service_owner_credential_rotation` take the same two steps.
+Once the rotation has taken effect, deploy each application environment the review named as on the owner credential. Until its next deploy, it cannot open new connections to the database.
 
 ---
 
