@@ -875,6 +875,43 @@ The third is node-local storage. The cluster's agent sets it up the first time a
 
 An agent older than node-local storage cannot set it up, and the run fails because its workspace gets no volume. Upgrade the agent (`ankra cluster agent upgrade`), then run the pipeline again. To keep workspaces off the nodes, or caches between runs, install a storage driver and name its class. See [Set up storage on a cluster you connect](/guides/storage-on-your-own-cluster), and [Node-local storage is not ready](/guides/ankra-ci-troubleshooting#node-local-storage-is-not-ready) when the setup fails.
 
+### Cache archives on the node
+
+A cache restore downloads its archive from the vault. When the vault is in another zone than the CI cluster, that download is most of a step's start-up. With **`ci_node_local_cache`** on, each CI node keeps the archives its steps restore on its own disk, and a restore reads from there before it asks the vault.
+
+Turn it on for one cluster through the API (it is off by default and has no portal field):
+
+```bash
+curl -X PUT https://platform.ankra.app/api/v1/org/clusters/<cluster-id>/agent/ci-settings \
+  -H "Authorization: Bearer $ANKRA_TOKEN" -H "Content-Type: application/json" \
+  -d '{"ci_node_local_cache": "on"}'
+```
+
+The API's `GET` on the same path returns `ci_node_local_cache` and `supports_node_local_cache`, which says whether the cluster's agent can do it. On the cluster's next step the agent sets up one DaemonSet and one Service named `ankra-ci-node-cache` in namespace `ankra-ci-node-local`, the namespace [node-local storage](#workspace-storage) uses. What to know:
+
+- **A node's cache fills itself.** The first restore of an archive on a node downloads it from the vault as it always did, and the node's cache fetches a copy beside it. The next restore on that node reads the copy. A save fills the cache of the node it ran on once the vault has the archive.
+- **It never serves what you could not fetch.** A step hands the cache the same presigned URL it would give the vault, and the cache serves an archive only after the vault has accepted that URL. Archives stay separate by organisation, repository and trust scope exactly as in the vault, so a fork's run can neither read nor change a default branch's cache.
+- **It is a cache, never a dependency.** A step that cannot reach it restores from the vault, and a step is never held back for it. Each cache's report says what happened: `source` is `node_local` or `vault`, and `node_local_status` is `hit`, `miss`, `unavailable` or `off`.
+- **Disk.** Each node keeps at most 40 GiB of archives, least recently used first, and never fills the disk past 15% free. An archive larger than half that budget is never kept.
+- **Only public vaults.** The cache fetches only `https` cache archives on public addresses. A vault on a private address is restored from directly, as before.
+- **It needs the node-local namespace to be Ankra's.** If a namespace named `ankra-ci-node-local` exists that the agent did not create, the agent installs nothing and steps restore from the vault.
+
+To turn it off set `ci_node_local_cache` to `off`: the agent deletes the DaemonSet and Service on its next step, and the archives on each node's disk stay until the node is replaced.
+
+### Start steps at a low CPU request
+
+A step's pod holds its CPU request from the moment it is scheduled, but it spends its first minute pulling an image, staging the workspace and restoring caches, and uses a tenth of the request while it does. With **`ci_in_place_cpu_resize`** on, the pod starts at 250m, and the cluster's agent raises the step to its full request, in place, when the step's own work starts. The limit is never changed. A step whose request is already 250m or less is untouched.
+
+```bash
+curl -X PUT https://platform.ankra.app/api/v1/org/clusters/<cluster-id>/agent/ci-settings \
+  -H "Authorization: Bearer $ANKRA_TOKEN" -H "Content-Type: application/json" \
+  -d '{"ci_in_place_cpu_resize": "on"}'
+```
+
+It is off by default and needs Kubernetes with the `pods/resize` subresource (1.33 or later) and an agent that is allowed to patch it. The agent checks both before it starts a pod low: when either is missing the pod starts at its full request, as without the setting, and the step's log says why. An agent with a restricted role needs the rule `pods/resize` with verb `patch` in the pipeline namespaces; the default agent role has it.
+
+A step never runs below its request without anyone knowing. If the node cannot give the step its full request within 30 seconds of the step starting (other pods took the room while it started small), the step ends as an infrastructure failure that says the resize did not land and names this setting. Turn the setting off to start steps at their full request again.
+
 ### Ankra platform builders
 
 Ankra platform builders are the Ankra-operated build lane a GitHub repository's `build` step falls back to when the pipeline cluster cannot build. The fallback covers two causes:
