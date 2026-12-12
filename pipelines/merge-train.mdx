@@ -54,36 +54,62 @@ gitGraph
 
 ## The life of a pull request in the train
 
+A pull request enters the train in one of six ways: the portal, the CLI, the API, the `ankra:merge-train` label, merge when green, or [auto-admit](#auto-admit-let-ankra-add-pull-requests). From there it moves down the diagram. The diagram shows the main path and the most common exits; the paragraphs under the table list every transition. A dashed arrow back to `queued` is a rebuild, not a failure: the car is written again on a newer base and keeps its place.
+
 ```mermaid
-stateDiagram-v2
-    direction LR
-    [*] --> queued: added (CLI, label, merge when green)
-    queued --> building: a car slot is free
-    building --> testing: car commit written
-    testing --> passed: car run succeeded
-    passed --> merging: first car, base unchanged
-    merging --> merged: squash-merged through GitHub
-    testing --> evicted: run failed or cancelled
-    building --> evicted: merge conflict
-    passed --> evicted: GitHub kept declining the merge
-    queued --> cancelled: removed, closed, train off
-    testing --> queued: base moved, car ahead changed or batch failed
-    passed --> queued: base moved or car ahead changed
-    merged --> [*]
-    evicted --> [*]
-    cancelled --> [*]
+flowchart LR
+    added(["Added"]) --> train
+    front{{"train front"}} -.->|"jumps the queue"| train
+
+    subgraph train ["In the train"]
+        direction TB
+        queued["queued"] -->|"its turn"| building["building"]
+        building -->|"car written"| testing["testing"]
+        testing -->|"run passed"| passed["passed"]
+        passed -->|"first car,<br/>base unchanged"| merging["merging"]
+        merging -->|"squash-merged"| merged(["merged"])
+        testing -.->|"rebuilt"| queued
+        merging -.->|"base moved<br/>or declined"| passed
+    end
+
+    train -->|"conflict, failed alone,<br/>merge declined, pushed to"| evicted(["evicted"])
+    train -.->|"removed, closed<br/>or train off"| cancelled(["cancelled"])
+
+    classDef step fill:#5d64ff,stroke:#3f48b2,color:#ffffff
+    classDef good fill:#16a34a,stroke:#15803d,color:#ffffff
+    classDef bad fill:#dc2626,stroke:#b91c1c,color:#ffffff
+    classDef quiet fill:#64748b,stroke:#475569,color:#ffffff
+    classDef side fill:transparent,stroke:#5d64ff,stroke-width:2px,stroke-dasharray:4 3
+    class queued,building,testing,passed,merging step
+    class merged good
+    class evicted bad
+    class cancelled quiet
+    class added,front side
+    style train fill:transparent,stroke:#5d64ff,stroke-dasharray:6 4
 ```
 
 | Status | What it means |
 |---|---|
-| `queued` | Waiting for a car. Just added, or sent back to be rebuilt |
-| `building` | The car branch is being written |
+| `queued` | Waiting for a car: just added, or sent back to be rebuilt. `queued (<reason>)` says why |
+| `building` | Its turn came: it is among the first `max_cars` pull requests, and Ankra is writing its car branch. Ankra builds one car per pass |
 | `testing` | The car commit exists and a pipeline run is testing it: its own, or the run of the last car in its batch |
-| `passed` | The run that tested it passed. It waits to be the first car with an unchanged base |
-| `merging` | The merge is in progress |
+| `passed` | The run that tested it passed. It waits to be the first car on an unchanged base |
+| `merging` | Ankra is merging it through GitHub |
 | `merged` | The train merged the pull request |
-| `evicted` | The train removed it: its car failed, it could not merge, or it changed under the train |
-| `cancelled` | A person removed it, the train was switched off, or the pull request was closed or merged elsewhere |
+| `evicted` | The train took it out. [Why a pull request left the train](#why-a-pull-request-left-the-train) lists every reason |
+| `cancelled` | A person removed it, the train was switched off, or the pull request was closed or merged outside the train |
+
+**When it passes.** Only the first car merges. Just before the merge, Ankra reads the base branch head again; if it moved, the pull request goes back to `passed` and the next pass decides again. When GitHub declines the merge, for example because a required check has not passed, the pull request also goes back to `passed` and the merge is retried (see [Merges GitHub declines](#merges-github-declines)). A car that rides in a batch passes when the batch's run passes, and the cars merge in order, one per pass. With [trusted head runs](#trusted-head-runs) on, the first car can go from `building` straight to `passed` on its pull request's own run, with no car run.
+
+**When it fails.** A car tested alone whose run fails leaves as `run_failed`, with the run linked, and the cars behind it are rebuilt without it. A batch whose run fails is split in two and each half is tested again (see [Several cars at once](#several-cars-at-once)). A run that never tested the change sends the car back to be rebuilt; after three such runs (or 12 hours of them, with [infrastructure recovery](#infrastructure-recovery) on) it leaves as `run_untested`, which says nothing against the pull request. A car run that someone else cancelled takes the pull request out as `run_cancelled`.
+
+**When it conflicts.** A queued pull request that GitHub reports as conflicting with the base branch head leaves as `merge_conflict` at once, instead of waiting for its car. One that merges cleanly onto the base but not onto the cars ahead of it leaves as `merge_conflict` when its car is built.
+
+**When something moves.** A push to the pull request takes it out (`head_changed`), and so does retargeting it to another branch. A merge around the train, a car ahead that leaves, or a lower `max_cars` sends the cars behind back to `queued` to be rebuilt on the new base.
+
+**When someone moves it to the front.** An organisation administrator can run `ankra pipeline train front <pr>`. The pull request goes ahead of every car still queued, building or testing; cars that passed or are merging stay ahead of it. Every car it passes is rebuilt behind it, and the run testing that car is stopped. A pull request at the bottom of a stack takes the whole stack with it.
+
+With [infrastructure recovery](#infrastructure-recovery) on, a first car whose merge GitHub refused because the pull request's own required check did not pass waits as `queued (waiting_for_head_check)`. It keeps its place with no car, the cars behind it are rebuilt without it and merge meanwhile, and once its own check passes it is built again where it stood.
 
 A car whose run concludes **skipped** counts as passing. For example, every changed file is outside `on.pull_request.paths`. A skipped car is never a promotion source, though.
 
@@ -394,6 +420,7 @@ The first car merges on its pull request's run only when all of these hold:
 - It is built on the base branch head, with no car ahead of it. In a batch only this car can qualify, because every car behind it carries the cars ahead. A car that qualifies merges on that run, with no run of its own. When its pull request's run cannot stand in, the car is built as usual, and in a batch it can ride with the cars behind it.
 - Its tree is exactly the tree of the pull request's head.
 - The newest pull request run at that head succeeded in the last 24 hours. It was not skipped, ran the committed pipeline (not from a fork), and ran under the same approved [authority](/pipelines/how-it-works#logic-is-open-authority-is-closed) the repository has now.
+- That run ran every step a car would run. A step it skipped on its `if:` condition means the car gets a run of its own. A step left out by a path filter, by `when.events`, or because no changed file reaches it does not, since the car leaves it out for the same reason.
 - Every other check on the head concluded success, neutral or skipped.
 
 When any of these does not hold, the car gets a run of its own, as before.
