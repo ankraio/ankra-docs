@@ -13,7 +13,7 @@ A managed PostgreSQL service that Ankra runs in your cluster can change after se
 
 Each change takes two steps. Preparing it stores a review that says what will happen to the running database, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its data and its connections through all five.
 
-Resizing, changing parameters and upgrading are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. Rotating the owner credential is available through the API. The Ankra CLI and the web app have no command or page for these changes yet.
+All five are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI rotates the owner credential from version 0.108.0, and resizes and changes PostgreSQL parameters from 0.109.0; it has no command for upgrading or rolling back yet. The web app has no page for these changes yet.
 
 A Valkey service can be resized: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service). Other services, such as OpenSearch, cannot be resized, reconfigured or upgraded yet, and Valkey cannot be upgraded yet. To give one of them other settings, [delete it](/guides/delete-a-managed-service) and set it up again, which starts it with new credentials and none of its data.
 
@@ -79,6 +79,15 @@ The Production tier needs 3 instances and three nodes that can run them, as at s
       </Step>
     </Steps>
   </Tab>
+  <Tab title="CLI">
+    From CLI 0.109.0, [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) takes the service by name and reads its generation itself. Name each setting to change with `--size`:
+
+    ```bash
+    ankra services reconfigure <service> --size storage_gib=50 --size memory_mib=1024
+    ```
+
+    It prepares the review, shows each setting from and to, whether the instances restart, and the effects, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing. The receipt names the deployment to follow with `ankra cluster operations list <operation> --watch`.
+  </Tab>
   <Tab title="MCP">
     `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
   </Tab>
@@ -90,7 +99,7 @@ The Production tier needs 3 instances and three nodes that can run them, as at s
 
 PostgreSQL's server parameters can be changed on a running service that runs package `postgresql` 1.13.0 or later, in the same review as a resize or on their own. A service set up before 12 December 2026 runs an older version: [upgrade it](#upgrade-the-service) first. The parameters read says in `changeable` whether a service can change them, and why not in `unchangeable_reason`. A parameter you have not set runs at its default, PostgreSQL's own or, for `max_worker_processes` and `max_parallel_workers`, the 32 CloudNativePG sets, and Ankra keeps those defaults until you change one.
 
-[Get a managed PostgreSQL service's parameters](/api-reference/services/get-a-managed-postgresql-services-parameters), or `get_service_postgresql_parameters` over MCP, lists every parameter the service can set, read from the exact PostgreSQL build it runs: its group, type, unit, bounds, default, the value the service sets and the value PostgreSQL runs with. It also lists the parameters a managed service cannot set, each with the reason. Reading them needs only the access that reads the service.
+[Get a managed PostgreSQL service's parameters](/api-reference/services/get-a-managed-postgresql-services-parameters), `get_service_postgresql_parameters` over MCP, or `ankra services postgresql-parameters <service>` from CLI 0.109.0, lists every parameter the service can set, read from the exact PostgreSQL build it runs: its group, type, unit, bounds, default, the value the service sets and the value PostgreSQL runs with. It also lists the parameters a managed service cannot set, each with the reason. Reading them needs only the access that reads the service.
 
 Write values the way PostgreSQL does, such as `256MB`, `5min`, `250ms` or `on`. A value outside the bounds of the PostgreSQL version the service runs is refused. `null` stops setting a parameter, so it runs at its default again. A parameter you leave out keeps its value.
 
@@ -123,6 +132,22 @@ What happens to the running database is in the review's `effects`, and `plan.pos
         [Confirm a managed-service reconfiguration by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes, as for a resize. The platform writes the new parameters to the service's stack and deploys it. A later upgrade keeps them.
       </Step>
     </Steps>
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.109.0, [`ankra services postgresql-parameters`](/reference/cli/services#ankra-services-postgresql-parameters) lists what the service can set, and naming a parameter shows everything about it:
+
+    ```bash
+    ankra services postgresql-parameters <service>
+    ankra services postgresql-parameters <service> work_mem
+    ```
+
+    [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) changes them, with a `--postgresql-parameter` for each value to set and a `--reset-postgresql-parameter` for each to return to its default. Add `--size` to resize in the same review:
+
+    ```bash
+    ankra services reconfigure <service> --postgresql-parameter work_mem=16MB --postgresql-parameter log_min_duration_statement=250ms --reset-postgresql-parameter jit
+    ```
+
+    The review shows each parameter from and to, whether the instances restart, the libraries it loads or unloads, PostgreSQL's shared memory before and after, and the effects. It confirms as for a resize: a yes at the prompt or `--yes`, and `--review-only` confirms nothing.
   </Tab>
   <Tab title="MCP">
     `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `postgresql_parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
@@ -198,35 +223,50 @@ Every application connected with the owner credential is affected, and the revie
 - **An application with a PostgreSQL role of its own** is not affected. See [Which credential your application connects with](/guides/connect-to-a-managed-service#which-credential-your-application-connects-with).
 - **Copies of the password made by hand**, such as the values given to an application on another cluster, stop working, and so does a copy a disconnected application may still hold.
 
-<Steps>
-  <Step title="Prepare the rotation">
-    [Prepare a managed-service owner credential rotation review](/api-reference/services/prepare-a-managed-service-owner-credential-rotation-review):
+<Tabs>
+  <Tab title="API">
+    <Steps>
+      <Step title="Prepare the rotation">
+        [Prepare a managed-service owner credential rotation review](/api-reference/services/prepare-a-managed-service-owner-credential-rotation-review):
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"expected_generation": <generation>}'
+        ```
+
+        The answer carries the rotation's `id`, its `plan` and its `digest`. The plan's `consumers` says, for each connected application environment, whether it is on the owner credential, has a role of its own, has no connection delivered yet, or runs on another cluster, and `breaking` counts those whose connection breaks; the plan's `statements.other_copies` says what else stops working. Nothing changes yet.
+      </Step>
+      <Step title="Confirm it by its digest">
+        [Confirm a managed-service owner credential rotation by its digest](/api-reference/services/confirm-a-managed-service-owner-credential-rotation-by-its-digest) within the 10 minutes:
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations/<rotation-id>/confirm \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"digest": "<digest>"}'
+        ```
+
+        The answer's `effect` says whether the rotation took effect. `taken`: Ankra saw the new Secret, and each application environment on the owner credential now needs a deploy. `awaiting`: Ankra has not seen the new Secret yet, and confirming again reads it again. `lapsed`: the rotation never took effect.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name and reads its generation itself:
 
     ```bash
-    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations \
-      -H "Authorization: Bearer <your-token>" \
-      -H "Content-Type: application/json" \
-      -d '{"expected_generation": <generation>}'
+    ankra services rotate-credential <service>
     ```
 
-    The answer carries the rotation's `id`, its `plan` and its `digest`. The plan's `consumers` says, for each connected application environment, whether it is on the owner credential, has a role of its own, has no connection delivered yet, or runs on another cluster, and `breaking` counts those whose connection breaks; the plan's `statements.other_copies` says what else stops working. Nothing changes yet.
-  </Step>
-  <Step title="Confirm it by its digest">
-    [Confirm a managed-service owner credential rotation by its digest](/api-reference/services/confirm-a-managed-service-owner-credential-rotation-by-its-digest) within the 10 minutes:
+    It prepares the review, shows it with every connected application environment and whether it breaks, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing. `--wait` follows the rotation until it has settled, and exits non-zero when it did not take effect.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_owner_credential_rotation` with the service's `instance_id` and the `expected_generation` you read returns the review. `confirm_service_owner_credential_rotation` with the `instance_id`, its `rotation_id` and `digest` rotates the credential; its `effect` reads as in the API. Calling it again with the same digest rotates nothing and answers where the rotation has got to.
+  </Tab>
+</Tabs>
 
-    ```bash
-    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations/<rotation-id>/confirm \
-      -H "Authorization: Bearer <your-token>" \
-      -H "Content-Type: application/json" \
-      -d '{"digest": "<digest>"}'
-    ```
-
-    The answer's `effect` says whether the rotation took effect. `taken`: Ankra saw the new Secret, and each application environment on the owner credential now needs a deploy. `awaiting`: Ankra has not seen the new Secret yet, and confirming again reads it again. `lapsed`: the rotation never took effect.
-  </Step>
-  <Step title="Deploy the applications on the owner credential">
-    Deploy each application environment the review named as on the owner credential. Until its next deploy, it cannot open new connections to the database.
-  </Step>
-</Steps>
+Once the rotation has taken effect, deploy each application environment the review named as on the owner credential. Until its next deploy, it cannot open new connections to the database.
 
 ---
 
