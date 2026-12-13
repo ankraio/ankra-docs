@@ -8,7 +8,7 @@ import { CliVersion } from "/snippets/cli-version.jsx";
 
 [Get started with Ankra CI](/get-started/ankra-ci) moves one repository. This guide is the plan for the rest of them: what to set up once for the organisation, how to convert an existing CI definition into `.ankra/pipeline.yaml`, what to review in the result, how to run both side by side, and the checklist to repeat for each repository.
 
-One converter reads four formats: GitHub Actions workflows, a `.gitlab-ci.yml`, a `bitbucket-pipelines.yml` and a `.circleci/config.yml`.
+One converter reads four formats: GitHub Actions workflows, a `.gitlab-ci.yml`, a `bitbucket-pipelines.yml` and a `.circleci/config.yml`. For a repository with no Ankra application, `ankra pipeline import` runs it and opens the pull request in one command ([Move a repository with one command](#move-a-repository-with-one-command)).
 
 <Note>
 A converted pipeline is a starting point a person reviews, never a drop-in replacement. The rule the converter holds to: something it cannot map is either carried across as a stage that **fails with an explanation**, or reported as a note with the job or step it came from - never dropped silently. A converted pipeline that quietly skipped a toolchain step would go green having built nothing.
@@ -96,6 +96,7 @@ Pick a pilot repository that gets real pull requests every day, has tests that m
 | The repository today | The fastest way to a pipeline |
 | --- | --- |
 | An Ankra application that builds with a GitHub Actions workflow | `ankra application pipeline convert <application-id>`, below |
+| A repository with no application, on GitHub Actions, GitLab CI, Bitbucket Pipelines or CircleCI | `ankra pipeline import` in a checkout of it. See [Move a repository with one command](#move-a-repository-with-one-command) |
 | Any repository with GitHub Actions, GitLab CI, Bitbucket Pipelines or CircleCI | Ask Ankra AI to convert the files. See [Convert with Ankra AI](#convert-with-ankra-ai) |
 | A repository with simple test commands | Copy a [starter pipeline](/guides/ankra-ci-starter-pipelines) and change the test command |
 
@@ -118,11 +119,102 @@ The conversion does all of this:
 - Reads what builds the application today and converts it into `.ankra/pipeline.yaml` through the same converter [Ankra AI uses](#convert-with-ankra-ai), then stores that as the application's pipeline definition of record.
 - Records the application as building on Ankra Pipelines (`pipeline_source` becomes `ankra_pipeline`) right away, so the next push to the tracked branch builds through the pipeline. Nothing waits on a merge.
 - Switches Ankra's generated workflow off on GitHub, so the workflow and the pipeline never build the same commit twice. If the GitHub App lacks the Actions permission the answer says so, and the workflow stops building when the pull request that removes it merges.
-- Opens a pull request on the fixed branch `ankra/pipeline-migration` that commits the pipeline file and removes the generated workflow file. `--keep-workflows` (`{"remove_workflows": false}`) leaves the file in the repository, still switched off. A workflow your repository wrote itself is never touched either way.
+- Opens a pull request on the fixed branch `ankra/pipeline-migration` that commits the pipeline file and removes the generated workflow file. `--keep-workflows` (`{"remove_workflows": false}`) leaves the file in the repository, still switched off. A workflow your repository wrote itself is never touched either way. The pull request's description lists the conversion's notes under "What to check before you merge": up to 50 of them, and a closing line counts the rest.
 
-The pull request is the repository catching up with what Ankra already runs: merge it when you are happy with the file. Converting again while it is still open answers the same conversion (`already_open`) and re-checks that the workflow is switched off; if you closed the pull request without merging, converting again proposes it afresh. An application with no detected CI, one already on Ankra Pipelines, or an organisation with no CI cluster to run the result on is refused with the reason rather than opening a pull request with nowhere to go. A service token may convert an application exactly as it may dispatch a run. The conversion needs the repository's stored GitHub credential today.
+The pull request is the repository catching up with what Ankra already runs: merge it when you are happy with the file. Converting again while it is still open answers the same conversion (`already_open`) and re-checks that the workflow is switched off; if you closed the pull request without merging, converting again proposes it afresh. An application with no detected CI, one already on Ankra Pipelines, or an organisation with no CI cluster to run the result on is refused with the reason rather than opening a pull request with nowhere to go. Over the API, a refusal the organisation or the repository has to resolve first answers `409` with the sentence in `detail` and a stable `outcome` to branch on: `no_ci_cluster`, `credential_unavailable` or `workspaces_only`. A service token may convert an application exactly as it may dispatch a run. The conversion needs the repository's stored GitHub credential today.
 
 `GET .../pipeline-migration` reads what builds the application today and what a conversion would act on, without changing anything.
+
+### Move a repository with one command
+
+For a repository with no Ankra application, `ankra pipeline import` converts its CI, pushes the result on a branch of its own and opens the pull request, in one command. Run it at the root of a checkout whose `origin` is the repository on GitHub, GitLab or Bitbucket Cloud. `--dry-run` shows the report and changes nothing.
+
+{/* TBD-SERVING: set since to the first stable ankra-cli release that ships ankra pipeline import */}
+<CliVersion since="0.109.0" command="pipeline import" />
+
+```bash
+ankra pipeline import --dry-run
+ankra pipeline import
+```
+
+It reads one of four formats, at the repository's root: GitHub Actions (`.github/workflows/*.yml` and `*.yaml`), GitLab CI (`.gitlab-ci.yml`), Bitbucket Pipelines (`bitbucket-pipelines.yml`) or CircleCI (`.circleci/config.yml`). When the repository has more than one, `--format` chooses: `github_actions`, `gitlab_ci`, `bitbucket_pipelines` or `circleci`.
+
+In order, it:
+
+1. **Fetches origin's default branch**, or the branch `--base` names, and reads the CI files as that branch has them. Your checkout's branch, index and files are never changed. When your checkout's own CI files differ from that branch's, the output names them: push them first if they belong in the conversion.
+2. **Converts them** into `.ankra/pipeline.yaml` and prints the [report](#what-the-report-says). When the converted pipeline cannot be planned, it stops and writes nothing.
+3. **Pushes one commit** on top of that branch to a new branch, `ankra/import-<format>` (`ankra/import-github-actions`, `ankra/import-gitlab-ci`, ...) unless `--branch` names another. The commit adds `.ankra/pipeline.yaml` and, with `--remove-workflows`, removes the converted CI files. It is built without touching your working tree, nothing else is pushed (no tag either, even with `push.followTags`), and your pre-push hook runs.
+4. **Connects the repository to Ankra Pipelines** when it is not connected and exactly one of the organisation's Git credentials matches it: the same provider and, on GitHub, the account that owns the repository. When none or several match, it prints the `ankra pipeline repositories connect` command to run, with everything filled in but the credential.
+5. **Records the converted pipeline as the repository's definition**, so the pull request gets a run before it merges: on a connected repository with no definition, the pull request that adds the file gets no run and no check. See [What the import records](#what-the-import-records).
+6. **Names the protected sections** the pipeline declares (`services`, `secrets`, `permissions`, a network above `egress-https`, a stage's `resources`, `timeout` or `cache`, and the [others](/guides/ankra-pipelines#logic-is-open-authority-is-closed)), and the `ankra pipeline definitions approve <definition-id>` command an administrator runs before a run gets them. `--approve` approves them in the same command, on an administrator's own login: a service or agent token is refused. When the approval fails, no pull request is opened, and the output says how to finish by hand.
+7. **Opens the pull request**, with `gh` on GitHub, or the merge request, with `glab` on GitLab. Its description is the conversion report. When the tool is not installed, or on Bitbucket Cloud, the output gives the page that opens one.
+
+The output then lists the next steps: watching the pull request's run with `ankra pipeline list --repository <repository-id>`, making the `Ankra pipeline` check the required one in branch protection, the organisation variables the pipeline reads secrets from, and that the old CI keeps building every commit until its files are removed.
+
+| Flag | What it does |
+| --- | --- |
+| `--dry-run` | Fetches the base branch, converts it and prints the report. Writes, pushes and records nothing. In a directory with no origin, it converts the files in the directory instead |
+| `--format` | The CI to convert when the repository has more than one |
+| `--base` | The branch the pull request targets and is built on. Default: origin's default branch |
+| `--branch` | The new branch the pull request comes from. Default: `ankra/import-<format>` |
+| `--remove-workflows` | Removes the converted CI files in the same commit. Without it, both systems build every commit until you remove them |
+| `--force` | Replaces a `.ankra/pipeline.yaml` the base branch already has |
+| `--approve` | Approves the recorded definition's protected sections. Needs an administrator's own login |
+| `--javascript-actions` | GitHub Actions only: runs an action with no equivalent as its own JavaScript. See [Actions that run as JavaScript](#actions-that-run-as-javascript) |
+| `--no-pull-request` | Converts the files in the directory and writes `.ankra/pipeline.yaml` there. No branch, commit, push, connection or recorded definition. With `--remove-workflows` it deletes only CI files git has committed unchanged |
+| `--provider gitlab` | Says origin is a self-managed GitLab. Needed only when the host name does not contain `gitlab` and glab is not configured for the host |
+| `--directory` | The repository's root, when it is not the current directory |
+| `-o json`, `-o yaml` | The conversion, the report and everything the import did, including what is left in place and how to undo it when a step fails |
+
+`ankra pipeline import-github-actions` is the same command, converting GitHub Actions.
+
+#### What the import records
+
+It records the converted pipeline only when the repository has no definition, or has one Ankra generated. A definition from a committed `.ankra/pipeline.yaml` is never replaced, and neither is the pipeline of an application's repository: merging the pull request makes the converted file the definition. A generated definition it replaces is kept first, under `.git/ankra-import/` in your checkout, and the output names the command that puts it back.
+
+Until the pull request merges, the recorded definition also plans a push to any branch that has no `.ankra/pipeline.yaml` of its own. On GitLab and Bitbucket Cloud, runs are always planned from the recorded definition, so from then on every push is planned from the converted pipeline. If you close the pull request without merging it, use the command the output names to stop that.
+
+#### What it refuses
+
+Each refusal comes before anything is pushed or changed on Ankra Pipelines, and says what to do instead.
+
+| It refuses | Because |
+| --- | --- |
+| A directory that is not the repository's root | It reads the CI files from the root. Run it there, or pass `--directory` |
+| A directory that is not a git checkout, or one with no `origin` | There is no branch to build the pull request on. `--dry-run` converts the files in the directory instead, and `--no-pull-request` only writes the pipeline |
+| An `origin` that pushes somewhere other than it fetches from (`pushurl`, `pushInsteadOf`), or to more than one URL | The pull request would be built on one repository and its branch pushed to another |
+| A CI file, or a directory on its path, that is a symbolic link | The import never follows a link, which may point out of the repository. Commit what it points at in its place |
+| More than one CI configuration and no `--format` | It converts one. The refusal names what it found |
+| No CI configuration on the base branch | It converts the branch, not your checkout. When your checkout has files the branch does not, the refusal says so: push them first |
+| A base branch that already has `.ankra/pipeline.yaml` | Replacing it needs `--force` |
+| A branch name origin already has, or gets while the import runs | An existing branch is never moved. Name another with `--branch` |
+| A push your pre-push hook refuses | The hook is your repository's policy. The refusal names the hook and what it said |
+| A converted pipeline that cannot be planned | Nothing would run. The report is printed, and nothing is written |
+| `--approve` with `--dry-run` or `--no-pull-request` | Neither records a definition to approve |
+| `--javascript-actions` with a format other than GitHub Actions | Only GitHub actions run as JavaScript |
+
+The exit code is 8 when a check blocked the import and nothing was changed (a push URL, a symbolic link, an existing file or branch, the pre-push hook), 2 for a usage problem (not the root, several configurations, a flag combination), and 3 when there is no CI configuration to convert.
+
+#### Undo
+
+When a step after the push fails, the output lists what is left in place and the command that undoes each, under "Left in place, and how to undo it", and `-o json` carries the same lines as `undo`. The same commands undo an import whose pull request you close without merging.
+
+| Left in place | Undo |
+| --- | --- |
+| The pushed branch | `git push origin --delete <branch>` |
+| The connection to Ankra Pipelines, when the import made it | `ankra pipeline repositories disconnect <repository-id>`. Disconnecting is refused while a run of the repository is queued or running: cancel it first with `ankra pipeline cancel <run-id> --repository <repository-id>`, or wait for it to finish |
+| The recorded definition | When the import also connected the repository, disconnecting it stops the definition. When it replaced a definition Ankra generated, put that one back from the copy the output names: `ankra pipeline definition put --repository <repository-id> <kept-file>`. No command removes a recorded definition, so otherwise disconnecting the repository is what stops it |
+| An approval made with `--approve` | No command withdraws an approval. Disconnecting the repository stops every run that would use it |
+
+#### Limits today
+
+- **GitLab: the import prints the connect command instead of running it.** The organisation's credential list does not yet say which GitLab host each credential reaches, so the import cannot tell which credential, or which connected project, is this one. It connects nothing and records nothing on GitLab, and the merge request gets an Ankra run only once the project is connected, has the Ankra webhook ([Connect GitLab](/integrations/gitlab#connect-gitlab)) and has a definition: store the converted file with `ankra pipeline definition put --repository <repository-id> <file>`.
+- **A project in a GitLab subgroup cannot be connected to Ankra Pipelines yet**, so its merge request gets no Ankra run.
+- **A self-managed GitLab** is recognised when its host name contains `gitlab`, when glab is configured for the host, or with `--provider gitlab`.
+- **An `origin` with several push URLs** is refused: leave it one.
+- **An application's repository** gets nothing recorded: the application's own pipeline stays its definition until the pull request merges. For an application, use [`ankra application pipeline convert`](#convert-an-application-with-one-command) instead.
+- **A repository connected for Ankra Workspaces only** gets no recorded definition. The output names the `ankra pipeline repositories set-mode` command that lets it run pipelines.
+- **Size.** One conversion reads at most 20 files and 256 KiB of configuration in all; see [Too large to convert](#too-large-to-convert).
 
 ### Convert with Ankra AI
 
@@ -135,7 +227,7 @@ The tool behind it is `cicd_convert_workflow_to_pipeline`:
 
 | Parameter | Meaning |
 |-----------|---------|
-| `workflow_files` | The files to convert, each with its repository `path` and its `content`, at most 20 files and 256 KB per call. For GitHub Actions pass every workflow that takes part in the build - they become **one** pipeline, because a repository's workflows share one checkout and one run. For GitLab, Bitbucket and CircleCI pass exactly one file. |
+| `workflow_files` | The files to convert, each with its repository `path` and its `content`, at most 20 files and 256 KiB of content in all per call. For GitHub Actions pass every workflow that takes part in the build - they become **one** pipeline, because a repository's workflows share one checkout and one run. For GitLab, Bitbucket and CircleCI pass exactly one file. |
 | `format` | Optional: `github_actions`, `gitlab_ci`, `bitbucket_pipelines` or `circleci`. Omitted, it is inferred from the paths - a file named `.gitlab-ci*` selects `gitlab_ci`, `bitbucket-pipelines*` selects `bitbucket_pipelines`, a path under `.circleci/` selects `circleci`, anything else `github_actions`. |
 | `application_id` | Optional: when it resolves, the pipeline's `metadata.name` is the application's name; otherwise one is derived from the workflow and the notes say so. |
 
@@ -177,7 +269,7 @@ GitLab CI maps the same way: each job becomes a stage, `image` and `script` beco
 
 ### How the converter maps steps
 
-Jobs become stages, `needs` becomes `needs`, conditions keep their `${{ }}` delimiters, and the `steps`, `matrix`, `inputs`, `env` and `needs` references map one to one. A reference to the `github` context does not: the validator reports it with the Ankra equivalent (`github.sha` is `ankra.sha`, `github.event_name` is `event.kind`, and so on) for you to rewrite. See [Expressions](/guides/pipeline-reference#expressions) for the two deliberate departures.
+Jobs become stages, `needs` becomes `needs`, conditions keep their `${{ }}` delimiters, and the `matrix`, `inputs`, `vars` and `env` references in a condition map one to one. A GitHub condition that reads the `github` context is translated into Ankra's (`github.event_name` becomes `event.kind`, `github.sha` becomes `ankra.sha`, and so on), and one the converter cannot translate turns its stages off rather than being carried as written: see [Conditions run no more often than before](#conditions-run-no-more-often-than-before). See [Expressions](/guides/pipeline-reference#expressions) for the two deliberate departures.
 
 Third-party steps go through one mapping table, so a GitHub action, a Bitbucket pipe and a CircleCI orb command that do the same work become the same stage. A row matches every version of its identifier (`actions/checkout@v4`, `atlassian/slack-notify:2.1.0`).
 
@@ -214,16 +306,20 @@ The converter writes the tag together with its digest, so a registry-side retag 
 
 ### Docker-in-Docker, Testcontainers and docker compose
 
-An Ankra step has no Docker daemon and cannot start one, so nothing that talks to Docker at run time carries across. What the converter does with each way a source gave a job a daemon:
+An Ankra step has no Docker daemon and cannot start one, so nothing that talks to Docker at run time carries across. Image work - logging in, building one image, tagging and pushing it - is what Ankra's own `build` and `publish` stages do, so the GitHub Actions and GitLab CI converters map it onto them. Any other use of the daemon becomes a stage that fails, saying why and linking to [No Docker daemon in a step](/guides/ankra-pipelines#no-docker-daemon-in-a-step), rather than a stage that fails on "Cannot connect to the Docker daemon" halfway through its script. What the converter does with each way a source gave a job a daemon:
 
 | Source | What the converter does |
 |--------|-------------------------|
-| GitHub Actions: a `docker:dind` service with `options: --privileged` | Carries it across like any other service, by image, `env` and ports, with no note. `options` is not read, so `--privileged` is not carried, and the sidecar cannot start its daemon when the step runs. Remove the service |
+| GitHub Actions: a `docker:dind` service, or a service with `options: --privileged` | Not carried, with a note. A job that used it and has no `docker` step gets a stage that fails, saying why |
+| GitHub Actions: a `run:` step that only builds one image with `docker build` | A `build` stage, which needs no daemon. A step beside it that only logs in, tags or pushes is dropped, with a note. The converter writes no `publish` stage for it: see item 8 of [What to review after conversion](#what-to-review-after-conversion) |
 | GitHub Actions: a job `container:` that mounts `/var/run/docker.sock` | The container's image becomes the stages' image. `volumes` is not read, so no socket is mounted, and there is none to mount |
-| GitLab CI: `docker:dind` in a job's `services` | Carries it across like the job's other services, as a sidecar named `docker`, and it fails the same way. Remove it, and the `DOCKER_HOST` and `DOCKER_TLS_CERTDIR` variables that point at it |
-| Bitbucket Pipelines: the `docker` service or `options.docker` | Not converted, with a note that the step has no Docker daemon |
-| CircleCI: `setup_remote_docker` or a `machine` executor | Dropped, with a note that the daemon it provided is not there |
-| A script that runs `docker build`, `docker run` or `docker compose`, or tests that use Testcontainers | Carried across as written. It fails at run time: the runner image above ships no `docker`, and there is no daemon for one to reach |
+| GitLab CI: a job that only logs in, builds one image and pushes it (the `docker:dind` pattern) | `build`, `scan`, `gate` and `publish` stages: see [the GitLab CI table](#gitlab-ci) |
+| GitLab CI: a `docker:dind` service | Never declared. A job that used it for anything but image work becomes a stage that fails, saying why |
+| Bitbucket Pipelines: the `docker` service or `options.docker` | Not converted, with a note that the step has no Docker daemon. The step's script stays a `run` stage |
+| CircleCI: `setup_remote_docker` or a `machine` executor | Dropped, with a note that the daemon it provided is not there. A `machine` job keeps its `docker` script |
+| CircleCI: the `docker/build` orb command | A `build` stage. `docker/push` becomes a stage that fails until it is replaced |
+| A GitHub or GitLab script that runs `docker run` or `docker compose`, or builds an image beside other commands | A stage that fails, saying why |
+| Tests that use Testcontainers, and a Bitbucket or CircleCI script that runs `docker` | Carried across as written. It fails at run time: the runner image above ships no `docker`, and there is no daemon for one to reach |
 
 What replaces each depends on what the container was for: a `build` stage for an image, a `services` sidecar for a database or broker the tests start, and a test environment for the application deployed with its database. [No Docker daemon in a step](/guides/ankra-pipelines#no-docker-daemon-in-a-step) has the table, and how to keep Testcontainers for local runs.
 
@@ -247,60 +343,142 @@ exit 1
 
 Failing is the point: a dropped step would produce a pipeline that runs green having skipped whatever the step did, and you would have no way to tell a converted step from a discarded one.
 
-## What each source loses
+## What each source carries
 
-Every item below arrives as a note with the file, job or step it came from. Read the notes before the YAML.
+Every construct the converter cannot carry exactly arrives as a note naming the file, job or step it came from. Read the notes before the YAML. `ankra pipeline import` prints them in its report and puts the report in the pull request's description; `ankra application pipeline convert` lists them in its pull request.
 
-**GitHub Actions**
+### What the report says
 
-- The `permissions` block is not converted: a run's authority is the intersection of the pipeline's own `permissions`, the organisation's CI policy and the target environment, not the workflow token's scopes.
-- A trigger with no Ankra equivalent is not converted, and a trigger that narrows on something an Ankra trigger cannot (for example pull request `types`) loses the narrowing: the pipeline runs on **more** of those events than the workflow did.
-- `defaults.run.shell` is not converted; a stage runs its script with the shell its image provides.
-- Several workflows fold into one pipeline whose `on:` is their union - a path filter that one workflow declares and another does not leaves the union unfiltered, so every run the workflows started still starts. Each workflow's own `push` and `pull_request` branches and paths stay on its stages as [event-scoped `when` blocks](/guides/pipeline-reference#event-scoped-filters) wherever they are narrower than the union, and a workflow that does not listen to an event the pipeline does keeps its stages out of it with `when.events`. A note names the workflows this applied to.
-- A second `concurrency` block is not converted: a pipeline carries one concurrency group, and the first workflow claimed it.
-- A job that calls a reusable workflow (`uses: ./.github/workflows/…`) cannot be followed; its stage fails until it is replaced.
-- A workflow that is not valid YAML contributes nothing, and the note says which.
+`ankra pipeline import` starts the report with what it converted and the validation verdict, then lists, under its own heading each:
 
-**GitLab CI**
+- **Actions**: for GitHub Actions, each action the workflows use and how it converts. An action is `native` (a checkout, cache, artifact, build or scan stage does the work), `toolchain_image` (a setup action becomes the image the job's later stages run in), `provided_by_platform` (the run does the work itself, so the step is dropped), `partial` (it maps to a step Ankra does not run yet), `javascript_runner` (it runs as its own JavaScript when you opt in) or `unsupported` (it becomes a stage that fails and names what to replace it with). `ankra pipeline github-actions-compatibility` lists how the most used marketplace actions convert, and `-o json` returns the list for scripts.
+- **Validation findings**: what the validator said about the converted file.
+- **Not carried across**: every note.
 
-- `workflow:rules` is not converted, so runs it filtered out are not filtered here.
-- A top-level `services:` block, which gives every job a sidecar, is not converted: declare the services the stages need in the pipeline's `services` block and list them on each stage, or the jobs that relied on them fail at runtime.
-- A job that triggers a downstream pipeline has no equivalent.
-- `except:` is not converted: an Ankra stage filters on the branches, paths and events it runs *for*, never on the ones it skips. A `rules:` block carrying `when: never` on a `changes:` list is not converted, and its paths go with it: that rule skips the paths it names, and an Ankra `when.paths` says which paths the stage runs *for*, so carrying them across would invert the meaning. Otherwise its `changes:` paths are carried, onto the stage's flat `when.paths` unless the rule names an event. A rule whose `if:` tests `$CI_PIPELINE_SOURCE == "merge_request_event"` becomes [`when.pull_request.paths`](/guides/pipeline-reference#event-scoped-filters), one testing `== "push"` becomes `when.push.paths` (a matching rule with no `changes:` leaves that event unfiltered), and the rest go to `when.paths`. Any other `if:` condition, and the rules' order, are not carried, and the note says so.
+### Conditions run no more often than before
 
-**Bitbucket Pipelines**
+One rule holds in every format: a converted stage may run less often than the job it came from, and never more often. A publish or a deploy that starts running on every pull request, because the condition that held it back was lost, is the one conversion that does harm. So a condition, rule or filter the converter cannot carry exactly turns the job's stages off with `if: ${{ false }}`, and a note quotes what it could not carry. Rewrite that part as the stage's `when:` or as an `if:` over `ankra.*` and `event.*`, then remove the `if:`.
 
-- A step `size` of `1x`, `2x`, `4x` or `8x` becomes a memory request; any other value is reported and you declare `resources.memory` yourself.
-- `bookmarks:` pipelines belong to Mercurial and are not converted.
-- A parallel group's fail-fast is not converted: an Ankra run lets the other stages of a group finish when one fails.
-- A pipeline that imports from another repository cannot be followed and contributes nothing.
-- `runs-on` labels are not converted: an Ankra stage is placed by the organisation's CI cluster and the stage's own `runs_on` block.
-- A manual trigger becomes an `approval` stage approvable by the `admin` and `operator` roles, because anyone with write access could press the Bitbucket button and no Ankra role maps onto that; narrow the roles to whoever actually held the button.
-- A `pull-requests:` pattern is not carried as a filter. Bitbucket matches it against the pull request's **source** branch, while an Ankra `pull_request` trigger and a stage's `when.branches` match the **target**, and nothing in a pipeline filters on the source branch. Each section therefore runs for every pull request (`on.pull_request.branches: ['**']`), and the note suggests a push trigger on the pattern if that is the filter you need. A `'**'` section gets no note.
-- A step that a branch section shares with a pull request, tag or custom section loses its branch filter, because a stage carries one branch list for all its events; the note names the filter that was dropped.
-- `clone: lfs: true` and `clone: enabled: false` are not converted: the checkout stage does not fetch Git LFS objects, and every stage shares the workspace it fills. A step's own `clone:` settings are not converted either, because a run checks the repository out once.
+A condition that compares against the repository's default branch is read as `main`, with one note per file asking you to change it if yours differs.
 
-Two Bitbucket settings carry across without a note: `clone: depth` becomes the checkout stage's `with.fetch_depth` (`full` becomes `"0"`, the whole history), and a step's `condition.changesets` becomes its `when.paths` - the `includePaths` entries followed by each `excludePaths` entry negated with `!`. The planner lets the last matching entry decide, so a changed file counts exactly when Bitbucket would count it. As in Bitbucket, a step whose changesets match nothing is skipped on its own: the converted step after it lists it under `skippable_needs`, so it still runs, and waits on the filtered step only when that step runs. A manual step's approval carries the same path filter, so a push that skips the step leaves no approval waiting.
+### Too large to convert
 
-**CircleCI**
+One conversion reads at most 20 files and 256 KiB of configuration in all. A file whose anchors, matrices, branch globs or nested commands would expand into more than one conversion makes is refused whole, with a sentence naming what was too big (`<file> cannot be converted: ...`), never converted in part: a shorter pipeline than the repository has, handed back as if it were whole, would lose jobs without a word.
 
-- A version 2.0 configuration converts the way a 2.1 one does; any orb, command or parameter it cannot declare is simply absent. A setup configuration's continuation pipeline cannot be followed; only the jobs declared in the file are converted.
-- An inline orb is not converted; every step that calls it becomes a stage that fails until it is replaced. An orb job the converter cannot follow is reported the same way.
-- A parameter whose name carries a dash is renamed (an input name may not carry one), and every reference to it is renamed the same way.
-- An approval job becomes an `approval` stage approvable by the `admin` and `operator` roles, with the same advice to narrow them.
-- Anchors and aliases are resolved before conversion, so an anchored executor or step list behaves like an inline one.
+### Every format
+
+- **Network.** The converted pipeline gets `defaults.network: egress-https`, because the runners it was written for reached the internet and its scripts install dependencies from it. A note says so. A stage whose script runs `apt-get` gets a note too: the stock Debian and Ubuntu package sources are `http://`, which `egress-https` does not reach.
+- **Docker.** See [Docker-in-Docker, Testcontainers and docker compose](#docker-in-docker-testcontainers-and-docker-compose).
+- **Scripts.** GitHub Actions and GitLab CI scripts start with `set +u`, so they run without `nounset`, as they did there: a variable the source left unset reads as empty instead of stopping the step. `-e` is kept. Stages the converter writes itself (a checkout, a build, a stage that fails explaining what it could not carry) do not get it.
+
+### GitHub Actions
+
+| In the workflows | In the converted pipeline |
+| --- | --- |
+| Several workflows | One pipeline whose `on:` is their union. Each workflow's own `push` and `pull_request` branches and paths stay on its stages as [event-scoped `when` blocks](/guides/pipeline-reference#event-scoped-filters) wherever they are narrower than the union, and a workflow that does not listen to an event the pipeline does keeps its stages out of it with `when.events`. A note names the workflows this applied to |
+| `paths-ignore`, `branches-ignore`, `tags-ignore` | Negated patterns (`"!docs/**"`), which the planner reads in order. When several workflows filter with them, the pipeline's trigger is left unfiltered and each workflow's stages keep their own list |
+| `pull_request` `types` that leave out `opened`, `synchronize` or `reopened` | The workflow's stages are kept off pull requests, or off entirely when the workflow listens to nothing else |
+| A job's or a step's `if:` | Translated. `github.event_name` becomes `event.kind`; a test of `github.ref`, `github.ref_name` or `github.ref_type`, or `startsWith(github.ref, ...)`, becomes a test of `ankra.ref` that stays false on a pull request, as GitHub's did; `github.base_ref`, `github.sha`, `github.repository`, `github.repository_owner`, `github.run_id`, `github.run_number` and the pull request's number, draft and fork fields have Ankra equivalents. A job's condition is joined to each step's. `steps.<id>.outcome` of an earlier step in the same job becomes `needs['<stage>'].result` of the stage that step became. Any other context (`github.actor`, a commit message, `runner`, `needs`, `secrets`) turns the stages off |
+| `inputs` in a condition | Holds on a manual or API run only, because a push gets the inputs' declared defaults where GitHub left them empty |
+| `services` | The pipeline's `services` block, listed only on the stages that run the job's commands, never on a checkout or a scan. A service with a port gets a TCP readiness probe on it. A Docker daemon service is not carried |
+| `strategy.matrix`, `env` | On the stages that run the job's commands. A `build` stage gets only the variables its build arguments read |
+| `${{ secrets.NAME }}` as a step's `env` value | A declared secret, read from the organisation variable `NAME` and delivered to the stage under the variable's own name. A secret inside a longer string is reported instead, because an expression answers only whether a secret is declared, never its value |
+| `GITHUB_TOKEN`, `github.token` | A git credential minted for the run's repository only, with `contents: read` unless a `permissions` block asked for more: then exactly the `contents`, `pull-requests`, `issues`, `statuses` and `checks` scopes it asked for. Other scopes, such as `id-token` or `packages`, cannot be carried and are reported. A pull request from a fork gets no credential and no secret |
+| `actions/upload-artifact`, `actions/download-artifact` | The uploading stage's `artifacts`. The stages of a run share one workspace, so a download inside the run needs no transfer; one that names another `path` becomes a stage that copies, and one from another run or repository becomes a stage that fails until it is replaced |
+| `actions/cache` | The stage's `cache` block, with its key, paths and `restore-keys` |
+| `runs-on` | An image, as [Jobs with no container](#jobs-with-no-container) says. A Windows or macOS job's steps need a Linux equivalent |
+| A reusable workflow (`uses: ./.github/workflows/...`) | A stage that fails until it is replaced |
+| A marketplace action with no equivalent | A stage that fails and names what to replace it with, or, with `--javascript-actions`, the action's own JavaScript |
+| `defaults.run.shell` | Not converted: a stage runs its script with the shell its image provides |
+| A second `concurrency` block | Not converted: a pipeline carries one concurrency group, and the first workflow claimed it |
+| A workflow that is not valid YAML | Nothing, and the note says which |
+
+### Actions that run as JavaScript
+
+With `--javascript-actions` (or `javascript_actions` in the API), an action with no equivalent becomes a stage in a Node image that fetches the action at its pinned reference when the stage runs, and runs the `main` entry its `action.yml` names, with its inputs set as the Actions toolkit reads them. The stage needs network access to fetch it. It runs only an action whose `action.yml` declares a Node runtime: a composite or Docker action fails with a message naming the action. Its `post` step is not run, its outputs do not reach later stages, and the `GITHUB_*` variables carry what a pipeline has: the commit, the reference and the run's repository. Pin each action to a full commit sha, because the code that runs is whatever its reference points at on the day of the run. The option is off by default because the stage runs code fetched at run time.
+
+### GitLab CI
+
+| In `.gitlab-ci.yml` | In the converted pipeline |
+| --- | --- |
+| Jobs | Stages. A hidden job (`.name`) never becomes one |
+| A job with no `rules:`, `only:` or `except:` | Runs on every push and every pull request. GitLab ran it on pushes, and on merge requests only where `workflow: rules` opted in, so a note says the pipeline triggers wider than the file; narrow `on:` if you do not want the extra runs |
+| `extends:` | Merged as GitLab merges it: several levels, the list form, later templates winning, hashes merged deeply, the job's own keys last. A template the file does not have (one an `include:` brings), a cycle or more than 10 levels turns the job's stages off, because the missing part often carries the job's `rules:` |
+| `!reference [job, key]` | Resolved within the file, up to 10 levels, into `script:` and `rules:`. One that does not resolve turns the job off |
+| `include:` | Not followed, with a note that any job it contributes is missing |
+| `workflow: rules` | Read like a job's `rules:` and carried onto every stage. Rules that cannot be read turn every stage off |
+| `rules:` | Read into each stage's `when.events` and `when.push.branches`. two conditions joined by an or read as two rules; `$CI_PIPELINE_SOURCE == "merge_request_event"` is a pull request; `$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH` is a push to `main`. `changes:` paths go to `when.push` or `when.pull_request` when the rule names the event, else to `when.paths`. An `exists:` or `variables:` rule, or an `if:` no event or branch can be read from, turns the stage off. A rule with `when: manual`, `delayed` or `on_failure` takes the events it matched away from the stage, and turns the stage off when it is scoped to a branch or to `changes:` |
+| `only:`, `except:` | `when.events` and `when.push.branches`. `only: changes` goes into `when.push`. `except:` with no `only:` starts from GitLab's default refs (branches and tags, never a merge request), and its branches become an `if:` on `ankra.ref`. A regular-expression ref, `variables:`, `kubernetes:` and `except: changes` turn the stage off |
+| A job's `when: manual`, `delayed` or `on_failure` | The stages are off. The note for `manual` says that a `kind: approval` stage before it is how an Ankra run waits for a person |
+| `services`, the job's and the top-level ones | The pipeline's `services` block, named by the alias, else by the host name GitLab derives from the image (`bitnami/postgresql` is `bitnami-postgresql`). The top-level ones go on every job that has none of its own. A well-known image (postgres, mysql, mariadb, redis, valkey, mongo, rabbitmq, elasticsearch, opensearch, memcached, minio) gets a TCP readiness probe on its port and the job's variables it reads its configuration from, such as `POSTGRES_PASSWORD`; any other image gets a note asking for a `ready:` block |
+| `parallel: matrix` | `matrix`. Several entries become `include` rows, so no combination the job never ran is added. At most 256 legs per job; the planner runs at most 64 per stage |
+| A job that only logs in, builds one image and pushes it with `docker` | `build` (no daemon, with provenance and an SBOM), `scan`, `gate` and `publish`. The context, Dockerfile, target, platforms and build arguments carry, `needs:` and the job's rules go onto `build`, and the pushed tags become the publish tags (`$CI_COMMIT_SHA` becomes `${{ ankra.sha }}`, `latest` is kept). The image is published to the organisation's Ankra registry, not to `$CI_REGISTRY_IMAGE`: the note says so, and how to copy it there with a stage after `publish`. A build across a `parallel: matrix` becomes a stage that fails instead |
+| Predefined `CI_*` variables | See [GitLab CI variables](#gitlab-ci-variables) |
+| A cache `key:` read from a variable | Resolved, or derived from the cache's paths, with a note on how the cache's scope changed |
+| `after_script` | Appended to the script, so it no longer runs when the script fails |
+| `retry:` | `max:` carries; `when:` does not, so the stage retries on any failure |
+| A job that triggers a downstream pipeline | Not converted |
+| Runner `tags` | Not converted: an Ankra stage is placed by the organisation's CI cluster and the stage's own `runs_on` block |
+
+#### GitLab CI variables
+
+| GitLab | Ankra |
+| --- | --- |
+| `CI` | `true` |
+| `CI_COMMIT_SHA` | `${{ ankra.sha }}` |
+| `CI_COMMIT_SHORT_SHA` | `${{ ankra.sha_short }}`: 7 characters, where GitLab's is 8 |
+| `CI_PROJECT_NAME`, `CI_PROJECT_NAMESPACE`, `CI_PROJECT_PATH` | `${{ ankra.repository.name }}`, `${{ ankra.repository.owner }}`, and the two joined with `/` |
+| `CI_PROJECT_DIR` | `/workspace`, where the run checks the repository out |
+| `CI_PIPELINE_IID` | `${{ ankra.run.number }}` |
+| `CI_PIPELINE_ID` | `${{ ankra.run.id }}`: a UUID, where GitLab's is a number |
+| `CI_PIPELINE_URL` | `${{ ankra.urls.run }}` |
+| `CI_PIPELINE_SOURCE` | `push` for a push or a tag, `merge_request_event` for a pull request, `schedule`, `web` for a manual run, or `api` |
+| `CI_MERGE_REQUEST_IID` | The pull request's number, empty on any other event |
+| `CI_JOB_NAME`, `CI_JOB_STAGE` | The job's name and its GitLab stage, written in |
+| `CI_COMMIT_BRANCH`, `CI_COMMIT_TAG`, `CI_COMMIT_REF_NAME`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, `CI_MERGE_REQUEST_SOURCE_BRANCH_NAME`, read in a script | Set by lines the converter puts before the script, from the run's reference: set where GitLab sets them and unset where GitLab leaves them unset. Ankra does not carry a merge request's source branch, so on a pull request `CI_COMMIT_REF_NAME` and the source branch are empty, and a stage that does more with them than print them does not run on a pull request |
+| `CI_DEFAULT_BRANCH` | `main`, with a note |
+| Any other `CI_*` or `GITLAB_*` variable | Empty, and listed in a note. A stage that does more with one than print it is off |
+
+### Bitbucket Pipelines
+
+| In `bitbucket-pipelines.yml` | In the converted pipeline |
+| --- | --- |
+| A step `size` of `1x`, `2x`, `4x` or `8x` | A memory request. Any other value is reported, and you declare `resources.memory` yourself |
+| `clone: depth` | The checkout stage's `with.fetch_depth`, with no note (`full` becomes `"0"`, the whole history) |
+| A step's `condition.changesets` | Its `when.paths`, with no note: the `includePaths` entries followed by each `excludePaths` entry negated with `!`. The planner lets the last matching entry decide, so a changed file counts exactly when Bitbucket would count it. As in Bitbucket, a step whose changesets match nothing is skipped on its own: the converted step after it lists it under `skippable_needs`, so it still runs, and waits on the filtered step only when that step runs. A manual step's approval carries the same path filter, so a push that skips the step leaves no approval waiting |
+| A manual trigger | An `approval` stage approvable by the `admin` and `operator` roles, because anyone with write access could press the Bitbucket button and no Ankra role maps onto that. Narrow the roles to whoever actually held the button |
+| A `pull-requests:` pattern | Not carried as a filter. Bitbucket matches it against the pull request's **source** branch, while an Ankra `pull_request` trigger and a stage's `when.branches` match the **target**, and nothing in a pipeline filters on the source branch. Each section therefore runs for every pull request (`on.pull_request.branches: ['**']`), and the note suggests a push trigger on the pattern if that is the filter you need. A `'**'` section gets no note |
+| A step that a branch section shares with a pull request, tag or custom section | Loses its branch filter, because a stage carries one branch list for all its events. The note names the filter that was dropped |
+| The `docker` service or `options.docker` | Not converted, with a note that the step has no Docker daemon |
+| `clone: lfs: true`, `clone: enabled: false`, a step's own `clone:` | Not converted: the checkout stage does not fetch Git LFS objects, and a run checks the repository out once, into the workspace every stage shares |
+| A parallel group's fail-fast | Not converted: an Ankra run lets the other stages of a group finish when one fails |
+| `runs-on` labels | Not converted: an Ankra stage is placed by the organisation's CI cluster and the stage's own `runs_on` block |
+| `bookmarks:` pipelines | Not converted: they belong to Mercurial |
+| A pipeline imported from another repository | Not followed, and it contributes nothing |
+
+### CircleCI
+
+| In `.circleci/config.yml` | In the converted pipeline |
+| --- | --- |
+| A version 2.0 configuration | Converted the way a 2.1 one is; any orb, command or parameter it cannot declare is simply absent |
+| Anchors and aliases | Resolved first, so an anchored executor or step list behaves like an inline one |
+| A parameter whose name carries a dash | Renamed (an input name may not carry one), with every reference to it |
+| An approval job | An `approval` stage approvable by the `admin` and `operator` roles; narrow them as for Bitbucket |
+| An inline orb, or an orb job the converter cannot follow | Every step that calls it becomes a stage that fails until it is replaced |
+| A `machine` or `macos` executor | The default image of [Jobs with no container](#jobs-with-no-container), with a note |
+| A setup configuration's continuation pipeline | Not followed: only the jobs declared in the file are converted |
 
 ## What to review after conversion
 
 1. **The notes, first.** Each is a decision the converter took on your behalf or could not take. Stages that fail by design (`exit 1` with the reference) are in the YAML so you cannot miss them.
 2. **Images.** Every stage needs an image the organisation's [image policy](/guides/ankra-pipelines#organisation-ci-settings) allows - and so does every sidecar you declare in the pipeline's `services` block, whose image and `env` are held to the same boundary a step's own are, refusing the whole step rather than running beside it. A policy prefix is matched at a path boundary, and one ending in `/`, `:` or `@` admits only that boundary (`ghcr.io/my-org/` admits `ghcr.io/my-org/api` and not `ghcr.io/my-org:v1`) - the settings API refuses a trailing separator at write time anyway, so write the bare prefix. Pin the toolchain images the notes could not derive, and replace the runner image on any stage that needs more than it ships ([Jobs with no container](#jobs-with-no-container)).
-3. **Network.** A `run` stage's tier defaults to `none`, which denies all egress; give `defaults.network: egress-https`, or a `network` on the stage itself, to the ones that install packages or reach a registry. The converted `checkout`, `build` and `scan` stages need nothing said about them: those three kinds default to `egress-https` ([the tier a stage gets by default](/guides/pipeline-reference#the-tier-a-stage-gets-by-default)). That tier reaches public addresses only, so a job that pulled from a VPC-internal mirror, an in-cluster registry or an internal Git host needs its range in [`ci_egress_allowed_cidrs`](/guides/ankra-pipelines#organisation-ci-settings) *before* the converted stage runs, and without it fails on a connection timeout rather than a permission error. Remember that anything above `egress-https` is a protected section - as are a stage's `timeout`, `cache`, `resources` and `with:` block, and the whole `services` block. A converted pipeline that declares any of them runs its pull requests under the last approved authority until an administrator approves the definition on your default branch; see [Logic is open, authority is closed](/guides/ankra-pipelines#logic-is-open-authority-is-closed).
+3. **Network.** A `run` stage's tier defaults to `none`, which denies all egress, so the converter sets `defaults.network: egress-https` for every stage that names none ([Every format](#every-format)). Give a stage that needs less its own `network: none`. The `checkout`, `build` and `scan` kinds default to `egress-https` anyway ([the tier a stage gets by default](/guides/pipeline-reference#the-tier-a-stage-gets-by-default)). That tier reaches public addresses only, so a job that pulled from a VPC-internal mirror, an in-cluster registry or an internal Git host needs its range in [`ci_egress_allowed_cidrs`](/guides/ankra-pipelines#organisation-ci-settings) *before* the converted stage runs, and without it fails on a connection timeout rather than a permission error. Remember that anything above `egress-https` is a protected section - as are a stage's `timeout`, `cache`, `resources` and `with:` block, and the whole `services` block. A converted pipeline that declares any of them runs its pull requests under the last approved authority until an administrator approves the definition on your default branch; see [Logic is open, authority is closed](/guides/ankra-pipelines#logic-is-open-authority-is-closed).
 4. **Secrets and credentials.** The converter declares what the workflow referenced; the `secrets` block names a source (`app_env_secret`, `org_variable`, `registry`, `credential`) that has to exist in the organisation. Delivery is live for `secrets` sourced `app_env_secret`, `org_variable` or `registry`, and for `credentials` sourced `git` or `registry` - each revealed once, at step start, to a file the step reads. `secrets: [{from: credential}]` still validates but is not deliverable yet, and a `credentials` binding sourced `cloud` or `object_storage` is refused by name until the run has its own scoped identity - reconsider any converted cloud-credential step against that gap.
-5. **Filters.** Where a `rules:`, `except:` or trigger `types` narrowing was lost, add `when:` or `if:` so the pipeline does not run more often than the workflow did.
+5. **Stages that are off.** Search the converted file for `if: ${{ false }}`: each is a job whose condition, rules or filters the converter could not carry ([Conditions run no more often than before](#conditions-run-no-more-often-than-before)), and it never runs until you rewrite that part. Check `main` wherever a note says the default branch was assumed. For GitLab CI, decide whether the jobs with no rules should also run on pull requests.
 6. **Resources and timeouts.** A stage takes 500m CPU, 1Gi memory and 30 minutes unless it says otherwise; a Go build or a Playwright suite wants more of the first two. A pull request from a fork gets less than a converted workflow may expect, whatever the file asks for: 2 CPU, 4Gi, a 60-minute step timeout, 8 matrix legs per stage, no sidecar services and no caches, with 256 MiB of artifacts and logs for the whole run. The clamps are applied to the plan, so the pull request's own status comment shows the smaller run rather than the one the file declared - see [Forks](/guides/ankra-pipelines#what-a-step-runs-as).
 7. **Caches, if you add one by hand.** A `cache:` block is scoped by the trust of the run, not by its branch. Every run that is not on your default branch - a feature branch, any pull request, a merge train car - saves into one shared branch scope, and nothing saved there ever reaches a default-branch run, because that is the path a less-trusted ref uses to poison what production builds from. A branch run reads the default branch's entries first and the branch scope's second, so a pull request starts warm from your default branch. A tag run and a restricted fork's pull request get no shared cache at all. On an agent without cache archives the two scopes never share a volume, so there you budget one cold build per cache key on each side of that line. See [Caches](/pipelines/caching#trust-scopes-a-branch-can-never-poison-main).
-8. **What executes, and what the converter never adds.** `checkout`, `run`, `build`, `scan`, `gate`, `publish`, `deploy` and `environment` all execute end to end; `verify` and the kinds with no executor (`preview`, `agent`, `approval`, `webhook`, `automation`, `ankra`, `external`) validate with a warning and are **skipped**, so a converted `approval` stage blocks nothing and a converted `webhook` notifies nobody. A `deploy` stage releases only to [host targets](/reference/cli/targets) outside Kubernetes, so a converted job that ran `kubectl` or `helm` does not become one; deploy to a cluster through the application's push to deploy instead - see [What is in place today](/guides/ankra-pipelines#what-is-in-place-today). The converter itself never writes a `gate` or a `publish` stage - no source format has one to map from - so a workflow whose `docker/build-push-action` pushed straight to your registry converts into a pipeline whose `build` stage pushes a digest to Ankra's own **CI staging repository only**, and stops there: without a `gate` stage after `scan` and a `publish` stage after `gate`, nothing ever reaches your real repository. Add both by hand (see the [worked example](/guides/ankra-pipelines#connect-a-repository-push-see-the-run)) rather than assuming the converted file publishes what the workflow did.
-9. **Anything that needed a Docker daemon.** Search the converted file for `docker`, `dind` and `compose`, and the test code for Testcontainers. None of them runs in a step, and no converter writes a note that a `docker:dind` service cannot run. Replace each as [Docker-in-Docker, Testcontainers and docker compose](#docker-in-docker-testcontainers-and-docker-compose) says.
+8. **What executes, and what the converter adds.** `checkout`, `run`, `build`, `scan`, `gate`, `publish`, `deploy` and `environment` all execute end to end; `verify` and the kinds with no executor (`preview`, `agent`, `approval`, `webhook`, `automation`, `ankra`, `external`) validate with a warning and are **skipped**, so a converted `approval` stage blocks nothing and a converted `webhook` notifies nobody. A `deploy` stage releases only to [host targets](/reference/cli/targets) outside Kubernetes, so a converted job that ran `kubectl` or `helm` does not become one; deploy to a cluster through the application's push to deploy instead - see [What is in place today](/guides/ankra-pipelines#what-is-in-place-today). Only a GitLab CI job that logs in, builds and pushes one image converts into `build`, `scan`, `gate` and `publish` stages. Everywhere else the converter writes no `gate` or `publish` stage, so a workflow whose `docker/build-push-action` pushed straight to your registry converts into a pipeline whose `build` stage pushes a digest to Ankra's own **CI staging repository only**, and stops there: without a `gate` stage after `scan` and a `publish` stage after `gate`, nothing ever reaches your real repository. Add both by hand (see the [worked example](/guides/ankra-pipelines#connect-a-repository-push-see-the-run)) rather than assuming the converted file publishes what the workflow did.
+9. **Anything that needed a Docker daemon.** Search the converted file for `docker`, `dind` and `compose`, and the test code for Testcontainers. None of them runs in a step: the stages that fail saying so, and the Bitbucket and CircleCI scripts carried as written, need replacing. Replace each as [Docker-in-Docker, Testcontainers and docker compose](#docker-in-docker-testcontainers-and-docker-compose) says.
 
 Then validate it:
 
@@ -338,7 +516,7 @@ When the Ankra pipeline has been green on a week of pull requests, or as long as
     On GitHub that is the branch protection rule or ruleset on your default branch. Remove the old CI's checks from the required list in the same change. The next pull request shows `Ankra pipeline` as required.
   </Step>
   <Step title="Remove the old workflow">
-    Delete `.github/workflows/*.yml` or `.gitlab-ci.yml`, so every commit is built once. Ankra does not delete a workflow you wrote. The next push runs only the Ankra pipeline.
+    Delete `.github/workflows/*.yml` or `.gitlab-ci.yml`, so every commit is built once. Ankra does not delete a workflow you wrote unless you ask: `ankra pipeline import --remove-workflows` removes the converted files in its own pull request. The next push runs only the Ankra pipeline.
   </Step>
   <Step title="Add publishing back">
     If you held it out, add the `build`, `scan`, `gate` and `publish` stages from [Build, scan and publish an image](/guides/ankra-ci-starter-pipelines#build-scan-and-publish-an-image). The next push to the default branch publishes the image.

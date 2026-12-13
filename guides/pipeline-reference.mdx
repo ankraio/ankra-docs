@@ -60,7 +60,7 @@ A pipeline mistakenly committed under `.ankra/manifests/` is refused by the mani
 | `permissions` | map | none | Scope to `none`, `read` or `write`. The authority granted is the intersection of this block, the organisation's policy and the target environment; it can only narrow. Protected. |
 | `secrets` | list | none | `name`, `from` (`app_env_secret`, `org_variable`, `registry` or `credential`) and optional `key`. A stage may only name a secret this list declares. Protected. |
 | `credentials` | list | none | `name`, `from` (`cloud`, `git`, `registry` or `object_storage`) and `as`, the name it is materialised under. A `git` binding also takes `repositories` and `permissions`, which widen its token past the run's own repository and `contents: read` - see [What a git token reaches](#what-a-git-token-reaches). Declared once for the whole run and materialised for every step of it - there is no per-stage `credentials` block, and unlike `secrets`, a stage does not narrow which of them it receives. A `credentials:` key written on a stage is an unknown key: it is ignored, `validate` warns, and nothing is delivered. Protected, and refused for a fork run. |
-| `services` | map | none | Sidecars by name: `image` (required), `env`, `ports`, and `ready.tcp` (a port) or `ready.http` (a path, probed on the first declared port). Without a probe the stage starts as soon as the container does. A sidecar's image is held to the organisation's image policy and its `env` to the same reserved names a step's own is - either violation refuses the whole step rather than running it. Protected. |
+| `services` | map | none | Sidecars by name: `image` (required), `env`, `ports`, and `ready.tcp` (a port) or `ready.http` (a path, probed on the first declared port). Without a probe the stage starts as soon as the container does. A sidecar's image is held to the organisation's image policy and its `env` to the same reserved names a step's own is - either violation refuses the whole step rather than running it. See [Services](#services). Protected. |
 | `stages` | list | required | The main DAG |
 | `on_failure` | list | none | Stages that run after the main `stages` have all concluded, and only when one of them failed. See [Failure and cleanup stages](#failure-and-cleanup-stages) |
 | `finally` | list | none | Stages that run after every main and `on_failure` stage has concluded, whatever the outcome, and after a run that had started is cancelled. See [Failure and cleanup stages](#failure-and-cleanup-stages) |
@@ -68,6 +68,31 @@ A pipeline mistakenly committed under `.ankra/manifests/` is refused by the mani
 | `environments` | map | none | The pipeline's half of each deployment environment binding: `data` (`none`, `restore_point` or `seed`), `verify` (stage names), `rollout` (`recreate`, `rolling`, `blue_green` or `canary`) and `gate` (`automatic`, `manual` or `custom`). Protected. |
 
 Stage names must be unique across `stages`, `on_failure` and `finally`, because the three share one run and one output namespace.
+
+### Services
+
+A service runs as a sidecar in the step's pod, reachable by its name. It runs as the step's own user (uid 65532), never as root, with no privilege escalation and every capability dropped. Its image is held to the organisation's image policy on every stage kind alike: a service on a `checkout`, `build` or `scan` stage is admitted or refused exactly as one on a `run` stage.
+
+{/* TBD-SERVING: name the agent release that carries the data volumes and the crash verdict, as other pages do ("from agent 2.1.x") */}
+
+**Stock database images start as they are.** These images get an empty volume of up to 10 GiB at their data directories, mounted into that service alone, so their own entrypoint initialises the database there as the service's user:
+
+| Image | Data volume at |
+| --- | --- |
+| `postgres`, and the images built on it: `pgvector/pgvector`, `postgis/postgis`, `timescale/timescaledb` | `/var/lib/postgresql`. The image creates its data directory inside it, whatever `PGDATA` the image or the service names under `/var/lib/postgresql` |
+| `mariadb` | `/var/lib/mysql` |
+| `mongo` | `/data/db` and `/data/configdb` |
+
+An image is recognised by the last part of its name, whatever its registry, tag or digest, so a mirror or a pinned digest of the same image gets the volume too. Ankra sets no `PGDATA`: the service's environment is exactly what it declares, and a `PGDATA` you set outside `/var/lib/postgresql` is your choice, written on the container's own filesystem rather than in the volume. `mysql`, `redis` and `rabbitmq` start with no volume. The `bitnami` images write their configuration where the service's user cannot, and do not start as a service. A service that writes more than 10 GiB to its data directory fails the step, saying so: `the service postgres wrote more than 10Gi to its data directory, so the cluster evicted the step's pod.`
+
+**A service that crashes fails the step, with its log.** When a service has been restarted twice without becoming ready, once the two minutes its readiness probe allows have passed, the step fails at once and is not retried: the definition is what cannot start, so a retry would fail the same way. The step's error names the service, its image and how its last run ended, then carries the last 20 lines the service wrote, redacted as the step's own log is:
+
+```text
+the service postgres (postgres:16) crashed before it was ready: it exited with status 1, restarted 2 times; the step did not run. Its last log lines:
+Error: Database is uninitialized and superuser password is not specified.
+```
+
+A service is not judged while another service of the step is still starting, so one that exits while the database it needs initialises is waited for. A service killed for memory, one the container runtime could not start (unless the image's command does not exist), and a pod the cluster evicted, preempted or drained keep the infrastructure verdict those carry, and are retried as such.
 
 ### Failure and cleanup stages
 
@@ -645,7 +670,7 @@ Any string field may embed expressions between `${{` and `}}`; the text inside i
 
 | Context | Paths |
 |---------|-------|
-| `ankra` | `organisation`, `repository.owner`, `repository.name`, `repository.provider` (the stored provider: `github`, `gitlab` or `bitbucket_cloud`), `application` (empty for a bare repository), `ref` (the full git reference the run identifies itself by: `refs/heads/main` for a push, `refs/tags/v1.2.0` for a tag, and `refs/pull/<n>/head` for a pull request, so a concurrency group keyed on it serialises each pull request on its own; the base branch a pull request targets is `event.ref`), `sha`, `sha_short` (7 characters), `run.id`, `run.number`, `environment.name`, `environment.url`, `environments` (list of strings: the application environments a push of the run's branch deploys to - see [Where a push deploys](#where-a-push-deploys)), `urls.run`, `urls.portal` |
+| `ankra` | `organisation`, `repository.owner`, `repository.name`, `repository.provider` (the stored provider: `github`, `gitlab` or `bitbucket_cloud`), `application` (empty for a bare repository), `default_branch` (the branch Ankra treats as the repository's default, as a bare name - see [The default branch](#the-default-branch)), `ref` (the full git reference the run identifies itself by: `refs/heads/main` for a push, `refs/tags/v1.2.0` for a tag, and `refs/pull/<n>/head` for a pull request, so a concurrency group keyed on it serialises each pull request on its own; the base branch a pull request targets is `event.ref`), `sha`, `sha_short` (7 characters), `run.id`, `run.number`, `environment.name`, `environment.url`, `environments` (list of strings: the application environments a push of the run's branch deploys to - see [Where a push deploys](#where-a-push-deploys)), `urls.run`, `urls.portal` |
 | `event` | `kind` (`push`, `pull_request`, `tag`, `schedule`, `manual`, `api`, `agent`, `rerun`), `provider` (`github`, `gitlab`, `bitbucket` - Bitbucket Cloud is `bitbucket` here, where `ankra.repository.provider` spells it `bitbucket_cloud`), `pull_request.number`, `pull_request.is_fork`, `pull_request.head_repo`, `pull_request.draft` (see [Draft pull requests](#draft-pull-requests)), `ref`, `before_sha`, `changed_files` |
 | `inputs.<name>` | The validated dispatch inputs |
 | `matrix.<name>` | The current matrix leg |
@@ -664,6 +689,20 @@ Rules worth knowing:
 - `has()` is refused on `inputs`, `matrix`, `vars`, `env`, `steps`, `needs` and `secrets`: an absent key on those roots resolves to the zero value, so a converted `env.DEPLOY == 'true'` keeps its meaning when the variable is unset. Compare the value instead. `has()` still works on `ankra` and `event`, whose paths are fixed.
 - Converted GitHub expressions keep working - single-quoted strings, `==`, `!=`, `&&`, `||`, `!`, the functions above, and the `steps`, `matrix`, `inputs`, `env` and `needs` references map one to one. A reference to the `github`, `runner`, `job` or `strategy` context is a diagnostic naming the Ankra equivalent (`github.sha` is `ankra.sha`, `github.event_name` is `event.kind`). Two deliberate departures: `toJSON` emits compact JSON, and comparisons follow the typed rules of CEL, so `'1' == 1` is a type error rather than true.
 - A template is at most 8,192 bytes with at most 64 expressions; an expression is at most 2,048 bytes and 24 levels deep; the evaluation cost is capped. Each bound is refused with a fixed sentence at validation time.
+
+### The default branch
+
+`ankra.default_branch` is the branch Ankra reads the repository's definition of record from, as a bare name: `main`, never `refs/heads/main`. For a repository connected through an application, it is the application's branch, which need not be the one the git host calls the default. A rule for the default branch compares it with the run's reference:
+
+```yaml
+stages:
+  - name: publish-docs
+    kind: run
+    if: "ankra.ref == 'refs/heads/' + ankra.default_branch"
+    run: ./scripts/publish-docs.sh
+```
+
+It is empty when Ankra has recorded no branch for the repository, never a guessed `main`, so such a rule is false on every run of that repository. Validation's preview of each event, the trigger, the planner and the step dispatcher all read the same branch, so a preview agrees with the run.
 
 ### Where a push deploys
 
