@@ -214,7 +214,7 @@ When a step after the push fails, the output lists what is left in place and the
 - **An `origin` with several push URLs** is refused: leave it one.
 - **An application's repository** gets nothing recorded: the application's own pipeline stays its definition until the pull request merges. For an application, use [`ankra application pipeline convert`](#convert-an-application-with-one-command) instead.
 - **A repository connected for Ankra Workspaces only** gets no recorded definition. The output names the `ankra pipeline repositories set-mode` command that lets it run pipelines.
-- **Size.** One conversion reads at most 20 files and 256 KiB of configuration in all; see [Too large to convert](#too-large-to-convert).
+- **Size and rate.** See [Conversion limits](#conversion-limits).
 
 ### Convert with Ankra AI
 
@@ -359,20 +359,30 @@ Every construct the converter cannot carry exactly arrives as a note naming the 
 
 For GitHub Actions and GitLab CI, a condition that decided whether a job ran is never dropped, because a publish or a deploy that starts running on every pull request is the one conversion that does harm. A condition or rule the converter cannot carry exactly turns the job's stages off with `if: ${{ false }}`, so they run less often than the job did, not more, and a note quotes what it could not carry. Rewrite that part as the stage's `when:` or as an `if:` over `ankra.*` and `event.*`, then remove the `if:`. A GitLab job that had no condition is the exception: it also runs on pull requests (see [GitLab CI](#gitlab-ci)).
 
-A condition that compares against the repository's default branch is read as `main`, with one note per file asking you to change it if yours differs.
+A condition that compares against the repository's default branch is read as `main` for now, with one note per file asking you to change it if yours differs.
 
 <Warning>
 Bitbucket Pipelines and CircleCI conversions do not turn a stage off. Where a branch or tag filter cannot be carried, the stage runs on **more** events than the step or job did, and a note says so: the [Bitbucket](#bitbucket-pipelines) and [CircleCI](#circleci) tables list each case. Check every stage that deploys or publishes before you merge.
 </Warning>
 
-### Too large to convert
+### Conversion limits
 
-One conversion reads at most 20 files and 256 KiB of configuration in all. A file whose anchors, matrices, branch globs or nested commands would expand into more than one conversion makes is refused whole, with a sentence naming what was too big (`<file> cannot be converted: ...`), never converted in part: a shorter pipeline than the repository has, handed back as if it were whole, would lose jobs without a word.
+These hold for `ankra pipeline import`, the conversion API and Ankra AI's conversion tool:
+
+- **Size**: at most 20 files and 256 KiB of configuration in all per conversion. An application's migration with more than 20 workflow files is refused, never converted from the first 20.
+- **Rate**: 20 conversions a minute per user, a dry run included. Past that the API answers `429` with the `error_code` `CONVERSION_RATE_LIMITED`. `ankra application pipeline convert` does not count towards it.
+- **One at a time**: an organisation converts one request at a time. When another conversion is still running, the API answers `503` with `CONVERSION_BUSY`: try again in a few seconds.
+- **Not available right now**: `503` with `CONVERSION_UNAVAILABLE` says nothing about your files. Try again later.
+
+Each of these `429` and `503` answers carries a `Retry-After` header, and nothing was converted, recorded or committed.
+
+A file whose anchors, matrices, branch globs or nested commands would expand into more than one conversion makes is refused whole, never converted in part, with a sentence naming what was too big (`<file> cannot be converted: ...`) or saying the files are too large or too complex to convert: a shorter pipeline than the repository has, handed back as if it were whole, would lose jobs without a word.
 
 ### Every format
 
 - **Network.** The converted pipeline gets `defaults.network: egress-https`, because the runners it was written for reached the internet and its scripts install dependencies from it. A note says so. A stage whose script runs `apt-get` gets a note too: the stock Debian and Ubuntu package sources are `http://`, which `egress-https` does not reach.
 - **Docker.** See [Docker-in-Docker, Testcontainers and docker compose](#docker-in-docker-testcontainers-and-docker-compose).
+- **Postgres services.** A service keeps the image and variables it had, and the converter adds no `PGDATA`. Add one to a Postgres service below 18, or it crashes at start: see [Services](/guides/pipeline-reference#services).
 - **Scripts.** GitHub Actions and GitLab CI scripts start with `set +u`, so they run without `nounset`, as they did there: a variable the source left unset reads as empty instead of stopping the step. `-e` is kept. Stages the converter writes itself (a checkout, a build, a stage that fails explaining what it could not carry) do not get it.
 
 ### GitHub Actions
@@ -406,23 +416,37 @@ With `--javascript-actions` (or `javascript_actions` in the API), an action with
 | In `.gitlab-ci.yml` | In the converted pipeline |
 | --- | --- |
 | Jobs | Stages. A hidden job (`.name`) never becomes one |
-| A job with no `rules:`, `only:` or `except:` | Runs on every push and every pull request. GitLab ran it on pushes, and on merge requests only where `workflow: rules` opted in, so a note says the pipeline triggers wider than the file; narrow `on:` if you do not want the extra runs |
+| A job with no `rules:`, `only:` or `except:` | Runs on every push, every pull request, and tags when another stage of the file runs on them. GitLab ran it for branches and tags, never for a merge request, so a note says the stages run wider than the file: give them `when.events: [push, tag]`, or drop `on.pull_request`, if you do not want the extra runs. In a file with `workflow: rules` those rules decide instead, and there is no such note |
 | `extends:` | Merged as GitLab merges it: several levels, the list form, later templates winning, hashes merged deeply, the job's own keys last. A template the file does not have (one an `include:` brings), a cycle or more than 10 levels turns the job's stages off, because the missing part often carries the job's `rules:` |
 | `!reference [job, key]` | Resolved within the file, up to 10 levels, into `script:` and `rules:`. One that does not resolve turns the job off |
 | `include:` | Not followed, with a note that any job it contributes is missing |
 | `workflow: rules` | Read like a job's `rules:` and carried onto every stage. Rules that cannot be read turn every stage off |
 | `rules:` | Read into each stage's `when.events` and `when.push.branches`. two conditions joined by an or read as two rules; `$CI_PIPELINE_SOURCE == "merge_request_event"` is a pull request; `$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH` is a push to `main`. `changes:` paths go to `when.push` or `when.pull_request` when the rule names the event, else to `when.paths`. An `exists:` or `variables:` rule, or an `if:` no event or branch can be read from (one that joins conditions with `&&`, negates one or matches a pattern), turns the stage off. A rule with `when: manual`, `delayed` or `on_failure` takes the events it matched away from the stage, and turns the stage off when it is scoped to a branch or to `changes:` |
 | `only:`, `except:` | `when.events` and `when.push.branches`. `only: changes` goes into `when.push`. `except:` with no `only:` starts from GitLab's default refs (branches and tags, never a merge request), and its branches become an `if:` on `ankra.ref`. A regular-expression ref, `variables:`, `kubernetes:` and `except: changes` turn the stage off |
-| A job's `when: manual`, `delayed` or `on_failure` | The stages are off. The note for `manual` suggests a `kind: approval` stage, which [no run executes yet](#what-to-review-after-conversion): until it does, start the work from a manual run with `when.events: ["manual"]` |
+| A job's `when: manual`, `delayed` or `on_failure` | The stages are off. For a `manual` job, the note lists every edit that lets a person start it as before: see [Jobs started by hand](#jobs-started-by-hand) |
 | `services`, the job's and the top-level ones | The pipeline's `services` block, named by the alias, else by the host name GitLab derives from the image (`bitnami/postgresql` is `bitnami-postgresql`). The top-level ones go on every job that has none of its own. A well-known image (postgres, mysql, mariadb, redis, valkey, mongo, rabbitmq, elasticsearch, opensearch, memcached, minio) gets a TCP readiness probe on its port and the job's variables it reads its configuration from, such as `POSTGRES_PASSWORD`; any other image gets a note asking for a `ready:` block |
 | `parallel: matrix` | `matrix`. Several entries become `include` rows, so no combination the job never ran is added. At most 256 legs per job; the planner runs at most 64 per stage |
-| A job that only logs in, builds one image and pushes it with `docker` | `build` (no daemon, with provenance and an SBOM), `scan`, `gate` and `publish`. The context, Dockerfile, target, platforms and build arguments carry, `needs:` and the job's rules go onto `build`, and the pushed tags become the publish tags (`$CI_COMMIT_SHA` becomes `${{ ankra.sha }}`, `latest` is kept). `publish` runs on a push to a branch only, so a job that ran only on tags publishes nothing until you change its `when.events`; the note says so. The image is published to the organisation's Ankra registry, not to `$CI_REGISTRY_IMAGE`: the note says so, and how to copy it there with a stage after `publish`. A build across a `parallel: matrix` becomes a stage that fails instead |
+| A job that only logs in, builds one image and pushes it with `docker` | `build` (no daemon, with provenance and an SBOM), `scan`, `gate` and `publish`. The context, Dockerfile, target, platforms and build arguments carry, `needs:` and the job's rules go onto `build`, and the pushed tags become the publish tags (`$CI_COMMIT_SHA` becomes `${{ ankra.sha }}`, `latest` is kept). `publish` runs on the branch pushes and the tags the job ran for, so a job that released on tags alone publishes on a tag and on nothing else, and a merge request never publishes. The image cannot be named after the Git tag or the branch: find it by its `sha-<7>` tag. The image is published to the organisation's Ankra registry, not to `$CI_REGISTRY_IMAGE`: the note says so, and how to copy it there with a stage after `publish`. A build across a `parallel: matrix` becomes a stage that fails instead |
 | Predefined `CI_*` variables | See [GitLab CI variables](#gitlab-ci-variables) |
 | A cache `key:` read from a variable | Resolved, or derived from the cache's paths, with a note on how the cache's scope changed |
 | `after_script` | Appended to the script, so it no longer runs when the script fails |
 | `retry:` | `max:` carries; `when:` does not, so the stage retries on any failure |
 | A job that triggers a downstream pipeline | Not converted |
 | Runner `tags` | Not converted: an Ankra stage is placed by the organisation's CI cluster and the stage's own `runs_on` block |
+
+#### Jobs started by hand
+
+No stage waits for a person in the middle of a run yet, but a person can start a run. So a `when: manual` job comes across switched off, and its note names each edit it needs. For one manual job, that is:
+
+1. Set the `if:` of its stages to `event.kind == 'manual'`.
+2. Add `manual` to their `when.events`, and to those of the stages they need, wherever the list leaves it out: a need a manual run skips would skip them too.
+3. Add `manual: {}` under `on:`.
+
+```bash
+ankra pipeline run --repository <repository-id>
+```
+
+When the file has several manual jobs, the note tells them apart by an input (`inputs.job == '<job>'`, and `ankra pipeline run --input job=<job>`), because one manual run would otherwise start all of them.
 
 #### GitLab CI variables
 
@@ -440,7 +464,7 @@ With `--javascript-actions` (or `javascript_actions` in the API), an action with
 | `CI_MERGE_REQUEST_IID` | The pull request's number, empty on any other event |
 | `CI_JOB_NAME`, `CI_JOB_STAGE` | The job's name and its GitLab stage, written in |
 | `CI_COMMIT_BRANCH`, `CI_COMMIT_TAG`, `CI_COMMIT_REF_NAME`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, `CI_MERGE_REQUEST_SOURCE_BRANCH_NAME`, read in a script | Set by lines the converter puts before the script, from the run's reference: set where GitLab sets them and unset where GitLab leaves them unset. Ankra does not carry a merge request's source branch, so on a pull request `CI_COMMIT_REF_NAME` and the source branch are empty, and a stage that does more with them than print them does not run on a pull request |
-| `CI_DEFAULT_BRANCH` | `main`, with a note |
+| `CI_DEFAULT_BRANCH` | `main` for now, whatever the repository's default branch is, with a note: change it if yours differs |
 | Any other `CI_*` or `GITLAB_*` variable | Empty in a script, and listed in a note; a stage whose script does more with one than print it is off. In a path, an image or an `env` value it stays as written |
 
 ### Bitbucket Pipelines
@@ -483,7 +507,7 @@ With `--javascript-actions` (or `javascript_actions` in the API), an action with
 5. **Stages that are off.** Search the converted file for `if: ${{ false }}`: each is a job whose condition, rules or filters the converter could not carry ([Conditions the converter cannot carry](#conditions-the-converter-cannot-carry)), and it never runs until you rewrite that part. In a Bitbucket or CircleCI conversion, look instead for the notes that say a filter was dropped, and add it back as `when:` or `if:`. Check `main` wherever a note says the default branch was assumed. For GitLab CI, decide whether the jobs with no rules should also run on pull requests.
 6. **Resources and timeouts.** A stage takes 500m CPU, 1Gi memory and 30 minutes unless it says otherwise; a Go build or a Playwright suite wants more of the first two. A pull request from a fork gets less than a converted workflow may expect, whatever the file asks for: 2 CPU, 4Gi, a 60-minute step timeout, 8 matrix legs per stage, no sidecar services and no caches, with 256 MiB of artifacts and logs for the whole run. The clamps are applied to the plan, so the pull request's own status comment shows the smaller run rather than the one the file declared - see [Forks](/guides/ankra-pipelines#what-a-step-runs-as).
 7. **Caches, if you add one by hand.** A `cache:` block is scoped by the trust of the run, not by its branch. Every run that is not on your default branch - a feature branch, any pull request, a merge train car - saves into one shared branch scope, and nothing saved there ever reaches a default-branch run, because that is the path a less-trusted ref uses to poison what production builds from. A branch run reads the default branch's entries first and the branch scope's second, so a pull request starts warm from your default branch. A tag run and a restricted fork's pull request get no shared cache at all. On an agent without cache archives the two scopes never share a volume, so there you budget one cold build per cache key on each side of that line. See [Caches](/pipelines/caching#trust-scopes-a-branch-can-never-poison-main).
-8. **What executes, and what the converter adds.** `checkout`, `run`, `build`, `scan`, `gate`, `publish`, `deploy` and `environment` all execute end to end; `verify` and the kinds with no executor (`preview`, `agent`, `approval`, `webhook`, `automation`, `ankra`, `external`) validate with a warning and are **skipped**, and so is every stage that `needs` one. A converted manual step therefore never runs behind its `approval` stage, and a converted `webhook` notifies nobody. Until approvals execute, drop the `approval` stage and the `needs` on it, and give the step `when.events: ["manual"]`, so a person starts it with a manual run. A `deploy` stage releases only to [host targets](/reference/cli/targets) outside Kubernetes, so a converted job that ran `kubectl` or `helm` does not become one; deploy to a cluster through the application's push to deploy instead - see [What is in place today](/guides/ankra-pipelines#what-is-in-place-today). Only a GitLab CI job that logs in, builds and pushes one image converts into `build`, `scan`, `gate` and `publish` stages. Everywhere else the converter writes no `gate` or `publish` stage, so a workflow whose `docker/build-push-action` pushed straight to your registry converts into a pipeline whose `build` stage pushes a digest to Ankra's own **CI staging repository only**, and stops there: without a `gate` stage after `scan` and a `publish` stage after `gate`, nothing ever reaches your real repository. Add both by hand (see the [worked example](/guides/ankra-pipelines#connect-a-repository-push-see-the-run)) rather than assuming the converted file publishes what the workflow did.
+8. **What executes, and what the converter adds.** `checkout`, `run`, `build`, `scan`, `gate`, `publish`, `deploy` and `environment` all execute end to end; `verify` and the kinds with no executor (`preview`, `agent`, `approval`, `webhook`, `automation`, `ankra`, `external`) validate with a warning and are **skipped**, and so is every stage that `needs` one. A converted manual step therefore never runs behind its `approval` stage, and a converted `webhook` notifies nobody. Until approvals execute, drop the `approval` stage and the `needs` on it, and make the step one a person starts with a manual run, as [Jobs started by hand](#jobs-started-by-hand) does. A `deploy` stage releases only to [host targets](/reference/cli/targets) outside Kubernetes, so a converted job that ran `kubectl` or `helm` does not become one; deploy to a cluster through the application's push to deploy instead - see [What is in place today](/guides/ankra-pipelines#what-is-in-place-today). Only a GitLab CI job that logs in, builds and pushes one image converts into `build`, `scan`, `gate` and `publish` stages. Everywhere else the converter writes no `gate` or `publish` stage, so a workflow whose `docker/build-push-action` pushed straight to your registry converts into a pipeline whose `build` stage pushes a digest to Ankra's own **CI staging repository only**, and stops there: without a `gate` stage after `scan` and a `publish` stage after `gate`, nothing ever reaches your real repository. Add both by hand (see the [worked example](/guides/ankra-pipelines#connect-a-repository-push-see-the-run)) rather than assuming the converted file publishes what the workflow did.
 9. **Anything that needed a Docker daemon.** Search the converted file for `docker`, `dind` and `compose`, and the test code for Testcontainers. None of them runs in a step: the stages that fail saying so, and the Bitbucket and CircleCI scripts carried as written, need replacing. Replace each as [Docker-in-Docker, Testcontainers and docker compose](#docker-in-docker-testcontainers-and-docker-compose) says.
 
 Then validate it:

@@ -73,23 +73,29 @@ Stage names must be unique across `stages`, `on_failure` and `finally`, because 
 
 A service runs as a sidecar in the step's pod, reachable by its name. It runs as the step's own user (uid 65532), never as root, with no privilege escalation and every capability dropped. Its image is held to the organisation's image policy on every stage kind alike: a service on a `checkout`, `build` or `scan` stage is admitted or refused exactly as one on a `run` stage.
 
-{/* TBD-SERVING: name the agent release that carries the data volumes and the crash verdict, as other pages do ("from agent 2.1.x") */}
+**Set `PGDATA` for Postgres below 18.** The `postgres` image, and the images built on it such as `pgvector/pgvector`, `postgis/postgis` and `timescale/timescaledb`, ship a data directory that belongs to the image's own user. The service's user cannot take it over, so before PostgreSQL 18 the service crashes at start with `initdb: could not change permissions of directory`. Point `PGDATA` at a subdirectory, which the service's user creates itself:
 
-**Stock database images start as they are.** These images get an empty volume of up to 10 GiB at their data directories, mounted into that service alone, so their own entrypoint initialises the database there as the service's user:
+```yaml
+services:
+  postgres:
+    image: "postgres:17"
+    env:
+      PGDATA: "/var/lib/postgresql/data/pgdata"
+      POSTGRES_PASSWORD: "ci-only-password"
+    ports: ["5432"]
+    ready:
+      tcp: "5432"
+```
 
-| Image | Data volume at |
-| --- | --- |
-| `postgres`, and the images built on it: `pgvector/pgvector`, `postgis/postgis`, `timescale/timescaledb` | `/var/lib/postgresql`. The image creates its data directory inside it, whatever `PGDATA` the image or the service names under `/var/lib/postgresql` |
-| `mariadb` | `/var/lib/mysql` |
-| `mongo` | `/data/db` and `/data/configdb` |
+Use a Debian-based image, not an Alpine one. [Test against a Postgres database](/guides/ankra-ci-starter-pipelines#test-against-a-postgres-database) has the whole pipeline. Any other image that writes where only its own user may needs its data directory moved the same way.
 
-An image is recognised by the last part of its name, whatever its registry, tag or digest, so a mirror or a pinned digest of the same image gets the volume too. Ankra sets no `PGDATA`: the service's environment is exactly what it declares, and a `PGDATA` you set outside `/var/lib/postgresql` is your choice, written on the container's own filesystem rather than in the volume. `mysql`, `redis` and `rabbitmq` start with no volume. The `bitnami` images write their configuration where the service's user cannot, and do not start as a service. A service that writes more than 10 GiB to its data directory fails the step, saying so: `the service postgres wrote more than 10Gi to its data directory, so the cluster evicted the step's pod.`
+{/* TBD-SERVING: name the agent release that carries the crash verdict, as other pages do ("from agent 2.1.x") */}
 
 **A service that crashes fails the step, with its log.** When a service has been restarted twice without becoming ready, once the two minutes its readiness probe allows have passed, the step fails at once and is not retried: the definition is what cannot start, so a retry would fail the same way. The step's error names the service, its image and how its last run ended, then carries the last 20 lines the service wrote, redacted as the step's own log is:
 
 ```text
 the service postgres (postgres:16) crashed before it was ready: it exited with status 1, restarted 2 times; the step did not run. Its last log lines:
-Error: Database is uninitialized and superuser password is not specified.
+initdb: error: could not change permissions of directory "/var/lib/postgresql/data": Operation not permitted
 ```
 
 A service is not judged while another service of the step is still starting, so one that exits while the database it needs initialises is waited for. A service killed for memory, one the container runtime could not start (unless the image's command does not exist), and a pod the cluster evicted, preempted or drained keep the infrastructure verdict those carry, and are retried as such.
