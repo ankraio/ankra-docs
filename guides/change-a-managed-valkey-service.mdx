@@ -1,0 +1,90 @@
+---
+title: Change a Managed Valkey Service
+description: Resize a running Valkey service, its read replicas, CPU and memory, through a review you confirm.
+---
+
+A managed Valkey service that Ankra runs in your cluster can be resized after setup: more or fewer read replicas, other CPU, or more memory. Its storage, its version and its credentials cannot change yet.
+
+A resize takes two steps. Preparing it stores a review that says what will happen to the running cache, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its credentials and its connections.
+
+Resizing is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI and the web app have no command or page for it yet. A service's `capabilities.resize` lists the settings it can change.
+
+---
+
+## Before you start
+
+- **The service is a Valkey service Ankra runs in one of your clusters**, and its installation has finished.
+- **Your role allows it:** `applications.deploy` in the project of the service's cluster, and `clusters.read` and `clusters.operate` on the service's cluster. The built-in `owner`, `admin` and `operator` roles hold all of them. See [Roles and access](/guides/roles-and-access).
+- **You have the service's id and generation.** Read the service with [Get a managed service instance](/api-reference/services/get-a-managed-service-instance), or `get_service_instance` over MCP, for its `id` and `generation`. A review of any other generation is refused, so read the service again after it changed.
+
+Each person can hold at most 10 resize reviews waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
+
+---
+
+## Resize the service
+
+A resize changes any of these settings and keeps the others. The ranges are the package's, as under [Managed Service Settings](/reference/managed-services#valkey):
+
+| Setting | What it can become |
+|---------|--------------------|
+| `replicas` | 0 to 2 read replicas beside the primary |
+| `memory_mib` | Larger than now, up to 16384. Memory never shrinks |
+| `cpu_millicores` | 50 to 4000 |
+
+`storage_gib` cannot change yet, and a review that asks for another size is refused. Neither can memory shrink: Valkey loads its whole snapshot into memory when it starts, so a limit below the data it holds would stop it from starting. To run with less memory or more storage, set up a new Valkey service with that size and move the applications to it.
+
+What happens to the running cache depends on what changes, and the review says it in its `effects`:
+
+- **More replicas.** Valkey adds them one at a time, and the primary keeps serving reads and writes. Each new replica copies the whole dataset from the primary after it starts, and the read-replicas address `valkey-read` sends it reads before that copy has finished, so reads there can miss keys that exist until it has. Reads through the primary address `valkey` do not.
+- **Fewer replicas.** Valkey removes the highest-numbered first, and the primary keeps serving. A removed replica's volume stays in the service's namespace until the service is deleted.
+- **CPU or memory.** Valkey restarts each pod with the new values, the replicas first (any the same review adds start before) and the primary last. The replicas keep serving reads; writes are refused while the primary restarts and reloads its snapshot, which takes longer the larger the dataset. A service left with no replica refuses every connection until its primary is back.
+- **Memory.** The cache holds up to 60% of the new memory before it evicts the least recently used keys. When that is more than a snapshot on the service's volume can hold, the review says so: Valkey refuses writes while its last snapshot failed.
+
+On a playground, the review is refused when the resized service would not fit the playground's quota, as at setup.
+
+<Tabs>
+  <Tab title="API">
+    <Steps>
+      <Step title="Prepare the resize">
+        [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the settings to change:
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"expected_generation": <generation>, "parameters": {"replicas": 1, "memory_mib": 512}}'
+        ```
+
+        The answer carries the resize's `id`, its `plan` and its `digest`. The plan lists each change with its old and new value in `changes`, the stack variables that move in `variables`, and what happens to the cache in `effects`. Nothing changes yet.
+      </Step>
+      <Step title="Confirm it by its digest">
+        [Confirm a managed-service reconfiguration by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes:
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations/<reconfiguration-id>/confirm \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"digest": "<digest>"}'
+        ```
+
+        The platform resolves the plan again and refuses when anything it covers changed since the review. It then writes the new size to the service's stack and deploys it, and `operation_id` is that deployment. Confirming again with the same digest returns the same resize.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Managed Services" icon="database" href="/concepts/managed-services">
+    What a managed service is, and what it can and cannot do after setup.
+  </Card>
+  <Card title="Managed Service Settings" icon="sliders" href="/reference/managed-services#valkey">
+    Valkey's settings and their ranges.
+  </Card>
+</CardGroup>
