@@ -130,7 +130,7 @@ flowchart LR
 - **When a car tested alone fails**, its pull request leaves the train with the failing run linked. Every car behind it included the failed change, so they are rebuilt without it (`predecessor_changed`).
 - **When a car's run never tested the change**, because a step was never placed on a CI node, the CI cluster could not run a step, the car's commit could not be fetched, or Ankra failed, the car is rebuilt (`run_infrastructure`). A run with any step that failed on its own work did test the change, and counts as a failure. After three such runs, a car tested alone leaves the train as `run_untested`, which says nothing against the pull request, and a batch is split. With [infrastructure recovery](#infrastructure-recovery) on, such a run never splits a batch, and the car is rebuilt for up to 12 hours before it leaves.
 - **When someone merges around the train**, every built car goes back to `queued` with `base_moved` and is rebuilt on the new head.
-- **When you lower `max_cars`**, cars beyond the new limit are requeued with `train_shortened`.
+- **When you lower `max_cars`**, nothing is thrown away. A car beyond the new limit that passed keeps its pass and merges in its turn. A car that is being tested finishes its run. Only pull requests with no car wait, and no new car is built until the train is back within the limit.
 
 Ankra builds one car per pass, because the next car needs the commit this one writes. Each car is still one pull request, and each merge is one squash commit. What is batched is the testing: one run for each window of `max_cars` pull requests instead of one run per car. A car that rides in a batch has no run of its own. Its check on GitHub reads `Waiting to be tested with the pull requests behind it`, then `Tested with #418 in run #<n>` with a link to that run once the last car's run is queued.
 
@@ -141,6 +141,8 @@ Ankra builds one car per pass, because the next car needs the commit this one wr
 ## Several batches at once
 
 `--parallel-cars 2` (1 to 4, default 1) tests two batches of `max_cars` pull requests at the same time. The second batch is built on the last car of the first, and its run starts as soon as its cars are written, so both runs test on CI side by side. Merging stays in order: a batch whose run passed first shows `passed` and waits for the batch ahead. When a batch ahead fails or leaves, every batch built on it is rebuilt (`predecessor_changed`). Each batch is a car run on your CI pool beside the pull requests' own runs.
+
+Lowering `--parallel-cars` or `--parallel-cars-ceiling` keeps every batch that already has cars, whether it passed or is still being tested. The train only stops building new batches until fewer are left than the new number.
 
 ### Let the train choose
 
@@ -239,6 +241,45 @@ ankra pipeline train add 412 --readd-reason "main fixed the coverage gate in #73
 ```
 
 Over the API the field is `readd_reason`, and the MCP `add_to_merge_train` tool takes the same name. The `ankra:merge-train` label and merge when green cannot give a reason, so the refused pull request gets a note naming the departure and the command above.
+
+## Move a pull request to the front
+
+An organisation administrator can move a pull request forward, for example a fix that other pull requests are waiting for.
+
+```bash
+ankra pipeline train front 412
+```
+
+The pull request goes **behind the last car** and **ahead of every pull request that has no car yet**. A car here is a pull request that is being built, being tested, has passed or is being merged. The moved pull request is the next car built. No car is rebuilt for it, no running test is stopped and no pass is lost. A pull request that already has a car stays where it is. In the portal, **Move to the front…** on the pull request's row makes the same move.
+
+<CliVersion since="0.109.0" command="pipeline train front --cancel-running" />
+
+When the fix cannot wait for the cars that are already running, put it ahead of them:
+
+```bash
+ankra pipeline train front 412 --dry-run --cancel-running   # what it would cost, nothing moves
+ankra pipeline train front 412 --cancel-running             # ahead of every car still queued, building or testing
+```
+
+`--cancel-running` costs the work of every car it passes. Each of those cars, and every car behind them, is built again behind the moved pull request. Their running tests are stopped, and cars that had passed and were waiting to merge lose that pass. Cars that passed or are being merged at the very front stay ahead.
+
+The command prints the cost of the move it made, and what `--cancel-running` would cost, before you ask for it:
+
+```text
+Pull request #412 moved from place 18 to place 16 of the merge train, behind the last car, ahead of every pull request with no car yet (queued, entry 0b7c4d1f-5f6a-4b8c-9d0e-1f2a3b4c5d6e).
+Cost: nothing rebuilt, no running test stopped, no pass lost.
+With --cancel-running it would stand at place 1, at the cost of 15 cars rebuilt, 2 running tests stopped, 5 passes lost.
+```
+
+| Figure | What it counts |
+|---|---|
+| Cars rebuilt | Pull requests whose car is built again behind the moved one |
+| Running tests stopped | Car runs that are stopped. The pull requests of one batch share one run |
+| Passes lost | Pull requests whose car had passed and must be tested again |
+
+`-o json` carries the same under `front`, and the API takes `cancel_running` and `dry_run` in the body of `POST …/merge-train/entries/{entry_id}/front`. A request with no body makes the default move, so an older CLI moves a pull request behind the cars too.
+
+Only a pull request that is queued, building or testing can move. To move a stack, move its bottom pull request (see [Stacked pull requests](#stacked-pull-requests)).
 
 ## Auto-admit: let Ankra add pull requests
 
@@ -555,7 +596,7 @@ curl -X PUT https://platform.ankra.app/api/v1/org/pipeline-repositories/<reposit
 | `dequeued` | cancelled | Someone removed it |
 | `train_disabled` | cancelled | The train was switched off |
 
-A car sent back to be rebuilt shows `queued (<reason>)`: `base_moved`, `predecessor_changed`, `train_shortened`, `run_missing`, `run_replaced`, `run_infrastructure`, `batch_failed`, `batch_split` or `batch_broken`, and with infrastructure recovery on also `run_unplaced`, `car_without_run`, `waiting_for_head_check` or `head_check_passed`. That is normal train motion, not a failure.
+A car sent back to be rebuilt shows `queued (<reason>)`: `base_moved`, `predecessor_changed`, `run_missing`, `run_replaced`, `run_infrastructure`, `batch_failed`, `batch_split` or `batch_broken`, and with infrastructure recovery on also `run_unplaced`, `car_without_run`, `waiting_for_head_check` or `head_check_passed`. That is normal train motion, not a failure.
 
 After every merge, the train compares the merge commit's tree with the car's tree. The **TESTED AS MERGED** column of `train list` is that comparison: it is the proof that what merged is what was tested. A car that rode in a batch was tested as part of the last car's tree, with the pull requests behind it on top.
 
@@ -616,6 +657,6 @@ In a batch, only the last pull request's merge is a tree the batch's run tested,
 | `ankra pipeline train add <pr> [--head-sha <sha>] [--readd-reason <why>]` | Put a pull request at the end of the train. A stacked one needs the pull request below it in the train. `--readd-reason` puts back a [head that already left](#a-head-that-already-left-the-train) | `pipelines.operate`, and author, writer or admin |
 | `ankra pipeline train list` | The train in order: pull request (a stacked one shows `(on #N)`, CLI 0.51.0+), status, attempt, car, run (`-` for a car tested by the run of the last car in its batch), entry id. Then what recently left, with why | Membership |
 | `ankra pipeline train remove <entry-id>` | Take one entry out | `pipelines.operate` |
-| `ankra pipeline train front <pr or entry-id>` (CLI 0.47.0+) | Move a pull request ahead of every car still queued, building or testing. Cars it passes are rebuilt. The bottom of a stack moves with the whole stack, in order; a pull request whose parent is still in the train is refused | Organisation administrator with `pipelines.operate` |
+| `ankra pipeline train front <pr or entry-id> [--cancel-running] [--dry-run]` (CLI 0.47.0+, the flags 0.109.0+) | Move a pull request behind the last car and ahead of every pull request with no car, which rebuilds nothing. `--cancel-running` puts it ahead of every car still queued, building or testing, and those cars are rebuilt ([Move a pull request to the front](#move-a-pull-request-to-the-front)). The bottom of a stack moves with the whole stack, in order; a pull request whose parent is still in the train is refused | Organisation administrator with `pipelines.operate` |
 
 Every command takes `--application <name>` or `--repository <id>`, or infers the repository from your checkout's `origin`. Add `-o json` for scripts. `merge-train` is an alias for `train`. Over the [MCP server](/pipelines/cli-and-mcp), a coding agent enters a pull request through merge when green (`scm_merge_pull_request`), which joins the train on a repository that has one, and follows the car's run with `watch_pipeline_run`. `get_merge_train` reads the train and its settings, and `update_merge_train_settings` switches the train on or off and changes `max_cars`, `parallel_cars` (a number, or `parallel_cars_auto` with `parallel_cars_ceiling`), auto-admit's mode and infrastructure recovery, with `pipelines.manage`. Ask Ankra uses the same tools and asks you to confirm a settings change first.
