@@ -1,23 +1,29 @@
 ---
 title: Change a Managed Valkey Service
-description: Resize a running Valkey service, its read replicas, CPU and memory, through a review you confirm.
+description: Resize a running Valkey service or grow its storage, upgrade it to a newer version of its package, roll back an upgrade whose roll failed, and rotate the password its applications connect with, each through a review you confirm.
 ---
 
-A managed Valkey service that Ankra runs in your cluster can be resized after setup: more or fewer read replicas, other CPU, or more memory. Its storage, its version and its credentials cannot change yet.
+A managed Valkey service that Ankra runs in your cluster can change after setup in four ways:
 
-A resize takes two steps. Preparing it stores a review that says what will happen to the running cache, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its credentials and its connections.
+- **Resize** it: more or fewer read replicas, more storage, other CPU, or more memory.
+- **Upgrade** it to a newer version of its package.
+- **Roll back** an upgrade whose roll failed, to the version the service ran before.
+- **Rotate its credential**, the password of the user `app` that applications connect with.
 
-Resizing is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI and the web app have no command or page for it yet. A service's `capabilities.resize` lists the settings it can change.
+Each change takes two steps. Preparing it stores a review that says what will happen to the running cache, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name and its data. A resize or an upgrade also keeps its credentials and its address; a rotation changes the password, so each connected application cannot connect until its next deploy.
+
+All of them are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI can rotate the credential, and from version 0.109.0 resizes the service with `ankra services reconfigure`. The web app has no page for these changes yet. A service's `capabilities` say which of them it can do.
 
 ---
 
 ## Before you start
 
 - **The service is a Valkey service Ankra runs in one of your clusters**, and its installation has finished.
-- **Your role allows it:** `applications.deploy` in the project of the service's cluster, and `clusters.read` and `clusters.operate` on the service's cluster. The built-in `owner`, `admin` and `operator` roles hold all of them. See [Roles and access](/guides/roles-and-access).
+- **Your role allows it:** `applications.deploy` in the project of the service's cluster, and `clusters.read` and `clusters.operate` on the service's cluster. Rotating the credential also needs `clusters.read` and `clusters.operate` on the cluster of every application environment connected to the service. The built-in `owner`, `admin` and `operator` roles hold all of them. See [Roles and access](/guides/roles-and-access).
+- **To grow storage, the cluster's Ankra agent is recent enough** to remove a StatefulSet while keeping its pods running. A review that grows storage on an older agent is refused with nothing changed, and says to upgrade the agent; every other change works on any agent.
 - **You have the service's id and generation.** Read the service with [Get a managed service instance](/api-reference/services/get-a-managed-service-instance), or `get_service_instance` over MCP, for its `id` and `generation`. A review of any other generation is refused, so read the service again after it changed.
 
-Each person can hold at most 10 resize reviews waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
+Each person can hold at most 10 reviews of each kind waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
 
 ---
 
@@ -28,17 +34,19 @@ A resize changes any of these settings and keeps the others. The ranges are the 
 | Setting | What it can become |
 |---------|--------------------|
 | `replicas` | 0 to 2 read replicas beside the primary |
+| `storage_gib` | Larger than now, up to 100. Storage never shrinks |
 | `memory_mib` | Larger than now, up to 16384. Memory never shrinks |
 | `cpu_millicores` | 50 to 4000 |
 
-`storage_gib` cannot change yet, and a review that asks for another size is refused. Neither can memory shrink: Valkey loads its whole snapshot into memory when it starts, so a limit below the data it holds would stop it from starting. To run with less memory or more storage, set up a new Valkey service with that size and move the applications to it.
+Storage grows only when the volumes' StorageClass allows volume expansion; the review checks it first. A review that grows storage is also refused while another deployment of the service is running; try again once it has finished. Neither storage nor memory shrinks: Kubernetes cannot shrink a volume, and Valkey loads its whole snapshot into memory when it starts, so a limit below the data it holds would stop it from starting. To run with less memory or less storage, set up a new Valkey service with that size and move the applications to it.
 
 What happens to the running cache depends on what changes, and the review says it in its `effects`:
 
+- **More storage.** Ankra grows every pod's volume to the new size, without a restart where the StorageClass expands volumes online. It then removes the service's StatefulSet with its pods kept running, and the StatefulSet deployed again with the larger size takes the same pods over without restarting them. In the few seconds between, a pod that stops is not started again. A replica you add later starts with the new size.
 - **More replicas.** Valkey adds them one at a time, and the primary keeps serving reads and writes. Each new replica copies the whole dataset from the primary after it starts, and the read-replicas address `valkey-read` sends it reads before that copy has finished, so reads there can miss keys that exist until it has. Reads through the primary address `valkey` do not.
 - **Fewer replicas.** Valkey removes the highest-numbered first, and the primary keeps serving. A removed replica's volume stays in the service's namespace until the service is deleted.
 - **CPU or memory.** Valkey restarts each pod with the new values, the replicas first (any the same review adds start before) and the primary last. The replicas keep serving reads; writes are refused while the primary restarts and reloads its snapshot, which takes longer the larger the dataset. A service left with no replica refuses every connection until its primary is back.
-- **Memory.** The cache holds up to 60% of the new memory before it evicts the least recently used keys. When that is more than a snapshot on the service's volume can hold, the review says so: Valkey refuses writes while its last snapshot failed.
+- **Memory.** The cache holds up to 60% of the new memory before it evicts the least recently used keys. When that is more than a snapshot on the service's volume can hold, the review says so: Valkey refuses writes while its last snapshot failed. Grow the storage in the same review to avoid it.
 
 On a playground, the review is refused when the resized service would not fit the playground's quota, as at setup.
 
@@ -68,13 +76,133 @@ On a playground, the review is refused when the resized service would not fit th
         ```
 
         The platform resolves the plan again and refuses when anything it covers changed since the review. It then writes the new size to the service's stack and deploys it, and `operation_id` is that deployment. Confirming again with the same digest returns the same resize.
+
+        A storage grow does its work on the cluster before that write. If it stops part of the way, for instance because the cluster refused a step or its agent did not answer, the confirmation answers `409` with a sentence that says exactly what was done and what was not. Confirm the same review again to finish it; each step it already did is not done twice. If the review expired meanwhile, prepare the same change again and confirm that.
       </Step>
     </Steps>
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.109.0, [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) takes the service by name and reads its generation itself:
+
+    ```bash
+    ankra services reconfigure <service> --size replicas=2 --size memory_mib=1024
+    ```
+
+    It prepares the review, shows each setting from and to and the effects, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing.
   </Tab>
   <Tab title="MCP">
     `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
   </Tab>
 </Tabs>
+
+---
+
+## Upgrade the service
+
+An upgrade moves the service to a newer version of its own package. Package 1.5.0 is the first that [backs the service up](/guides/back-up-and-restore-a-managed-valkey-service) and whose credential can be rotated, so a service on 1.4.0 or earlier upgrades to it first. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+
+The review shows the package version and Valkey version the service moves from and to, the changelog between them, the disruption, the applications connected and, when the new version is the first to back the service up, what is decided about its backups. The service keeps its name, data, credentials, connections and size.
+
+- **Each pod restarts once onto the new Valkey image**, the read replicas first and the primary last. While the primary restarts and reloads its data, writes are refused and reads go on from the replicas. A service with no replica refuses every connection until its pod is back.
+- **A newer Valkey minor version cannot be rolled back.** It may save its data in a format the older version cannot read, so the review of such an upgrade is refused unless the service has a complete restore point less than 24 hours old. [Take one](/guides/back-up-and-restore-a-managed-valkey-service) first.
+- **An upgrade is refused unless the service is serving.** [Rolling back an upgrade whose roll failed](#roll-back-an-upgrade-whose-roll-failed) is the exception. An upgrade is also refused while a resize or retirement review of the service is open.
+
+<Tabs>
+  <Tab title="API">
+    <Steps>
+      <Step title="Prepare the upgrade">
+        [Prepare a managed-service upgrade review](/api-reference/services/prepare-a-managed-service-upgrade-review):
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/upgrades \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"expected_generation": <generation>}'
+        ```
+
+        The answer carries the upgrade's `id`, its `plan` and its `digest`. Nothing changes yet.
+      </Step>
+      <Step title="Confirm it by its digest">
+        [Confirm a managed-service upgrade by its digest](/api-reference/services/confirm-a-managed-service-upgrade-by-its-digest) within the 10 minutes:
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/upgrades/<upgrade-id>/confirm \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"digest": "<digest>"}'
+        ```
+
+        The platform resolves the plan again and deploys the new version onto the service. `operation_id` is that deployment.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_upgrade` with the service's `instance_id` and the `expected_generation` you read, and `target_version_id` for a version other than the newest, returns the review. `confirm_service_upgrade` with its `upgrade_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+---
+
+## Roll back an upgrade whose roll failed
+
+When the roll of an upgrade fails and the service stops serving, prepare an upgrade again, back to the version the service ran before: name it as `target_version_id`. It is `plan.from.package_version_id` in the review of the upgrade that failed. The review then carries `plan.rollback: true`.
+
+A rollback moves back the package version and the Valkey image, and the pods restart onto it. It does not restore data. Rolled back to a version before 1.5.0, the service keeps its daily backups, but each restore point then holds only what Valkey had last saved by itself. It is offered only while Ankra can show that the roll failed, when the deployment failed or was cancelled, or when the pods were still not all ready on the new image 5 minutes after it succeeded, and only within the same Valkey minor version.
+
+---
+
+## Rotate the credential
+
+Rotating changes the password of `app`, the user applications connect with, which the service keeps in the Secret `valkey-credentials`. Ankra generates the new password in the cluster and never sees, stores or logs it. The administrator's password, which no application is given, does not change. The service needs package 1.5.0 or later. A review is refused while the service is being deployed, and after a deployment of it failed.
+
+Valkey's pods restart one at a time onto the new password, the read replicas first and the primary last. Until the primary has restarted it accepts only the old password, so an application that deploys during the restart is refused by it until the restart has finished. A service with no replica, the default, refuses every connection until its one pod is back.
+
+Every application connected with the credential is affected, and the review names each one. Its connections close when Valkey restarts, and it cannot connect again until its next deploy, which copies the new password into its connection. There is no period in which both passwords work, so deploy each application once the pods are back.
+
+<Tabs>
+  <Tab title="API">
+    <Steps>
+      <Step title="Prepare the rotation">
+        [Prepare a managed-service owner credential rotation review](/api-reference/services/prepare-a-managed-service-owner-credential-rotation-review):
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"expected_generation": <generation>}'
+        ```
+
+        The answer carries the rotation's `id`, its `plan` and its `digest`. The plan's `consumers` names every connected application environment and says whether its connection breaks. Nothing changes yet.
+      </Step>
+      <Step title="Confirm it by its digest">
+        [Confirm a managed-service owner credential rotation by its digest](/api-reference/services/confirm-a-managed-service-owner-credential-rotation-by-its-digest) within the 10 minutes:
+
+        ```bash
+        curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations/<rotation-id>/confirm \
+          -H "Authorization: Bearer <your-token>" \
+          -H "Content-Type: application/json" \
+          -d '{"digest": "<digest>"}'
+        ```
+
+        The answer's `effect` says whether the rotation took effect. `awaiting`: the service is still being deployed, and confirming again reads it again. `taken`: Ankra saw the new password's Secret. `lapsed`: the rotation never took effect.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name:
+
+    ```bash
+    ankra services rotate-credential <service> --wait
+    ```
+
+    It shows the review with every connected application environment and confirms it once you answer yes at the prompt, or with `--yes`. `--review-only` shows the review and confirms nothing. `--wait` follows the rotation until the service's readiness check has passed with the new password.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_owner_credential_rotation` with the service's `instance_id` and the `expected_generation` you read returns the review. `confirm_service_owner_credential_rotation` with the `instance_id`, its `rotation_id` and `digest` rotates the password.
+  </Tab>
+</Tabs>
+
+Once the rotation has settled, deploy each application environment the review named.
 
 ---
 
