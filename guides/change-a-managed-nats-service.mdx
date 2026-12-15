@@ -1,9 +1,9 @@
 ---
 title: Change a Managed NATS Service
-description: Resize a running managed NATS service, upgrade it, roll back an upgrade whose roll failed, change its password, and back it up.
+description: Resize a running managed NATS service or grow its storage, upgrade it, roll back an upgrade whose roll failed, change its password, and back it up.
 ---
 
-A managed NATS service that Ankra runs in your cluster can change after setup: its CPU and memory can be resized, it can be upgraded to a newer version of the `nats` package, and its password can be changed. From package 1.3.0 it is also backed up. Its number of servers and its storage cannot change.
+A managed NATS service that Ankra runs in your cluster can change after setup: its storage, CPU and memory can be resized, it can be upgraded to a newer version of the `nats` package, and its password can be changed. From package 1.3.0 it is also backed up. Its number of servers cannot change.
 
 A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its streams and its connections. A resize and an upgrade keep its credentials too; a password change replaces the password of the `app` user, as [Change the password](#change-the-password) describes.
 
@@ -17,24 +17,27 @@ Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask An
 - **Your role allows it:** `applications.deploy` in the project of the service's cluster, and `clusters.read` and `clusters.operate` on the service's cluster. The built-in `owner`, `admin` and `operator` roles hold all of them. See [Roles and access](/guides/roles-and-access).
 - **You have the service's id and generation.** Read the service with [Get a managed service instance](/api-reference/services/get-a-managed-service-instance), or `get_service_instance` over MCP, for its `id` and `generation`. A review of any other generation is refused, so read the service again after it changed.
 
+- **To grow storage, the cluster's Ankra agent is recent enough** to remove a StatefulSet while keeping its pods running. A review that grows storage on an older agent is refused with nothing changed, and says to upgrade the agent; every other change works on any agent.
+
 Each person can hold at most 10 reviews of each kind waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
 
 ---
 
 ## Resize the service
 
-A resize changes either of these settings and keeps the other. The ranges are the package's, as under [Managed Service Settings](/reference/managed-services#nats):
+A resize changes any of these settings and keeps the others. The ranges are the package's, as under [Managed Service Settings](/reference/managed-services#nats):
 
 | Setting | What it can become |
 |---------|--------------------|
+| `storage_gib` | Larger than now, up to 1000. Storage never shrinks. The size it has now is accepted too when its volume or its StatefulSet has less: see [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service) |
 | `memory_mib` | Larger than now, up to 16384. Memory never shrinks |
 | `cpu_millicores` | 50 to 4000 |
 
-The NATS server restarts once with the new values. Its clients are disconnected and reconnect once it is back, and JetStream recovers its streams from its volume before it serves them, which takes longer the more it stores. The server's Go runtime keeps its memory under 80% of the new memory.
+The NATS server restarts once with the new values, whichever of them a review changes. Its clients are disconnected and reconnect once it is back, and JetStream recovers its streams from its volume before it serves them, which takes longer the more it stores. The server's Go runtime keeps its memory under 80% of the memory it has.
 
-Memory never shrinks: JetStream rebuilds an index of every stream in memory when the server starts, so a limit below what the streams need would stop it from starting.
-
-`replicas` cannot change: the number of servers is fixed when the service is set up, because NATS cannot turn a single server's JetStream into a cluster's, or back, without losing streams. `storage_gib` cannot change yet. To run on more storage or less memory, set up a new NATS service with that size and move the applications to it. A review that asks for either is refused and says so.
+- **More storage.** Ankra grows the JetStream volume to the new size in place, with its streams on it. It then removes the service's StatefulSet with its pod kept running, and the StatefulSet deployed again with the larger size takes the pod over. In the few seconds between, a server that stops is not started again. The server then restarts once, and JetStream may store up to 90% of the new size. Storage grows only when the volume's StorageClass allows volume expansion; the review checks it first. A review that grows storage is also refused while another deployment of the service is running; try again once it has finished.
+- **Less storage or memory is refused.** Kubernetes cannot shrink a volume, and JetStream rebuilds an index of every stream in memory when the server starts, so a limit below what the streams need would stop it from starting. To run on less, set up a new NATS service with that size and move the applications to it.
+- **Another number of servers is refused.** `replicas` is fixed when the service is set up, because NATS cannot turn a single server's JetStream into a cluster's, or back, without losing streams.
 
 <Tabs>
   <Tab title="API">
@@ -44,7 +47,7 @@ Memory never shrinks: JetStream rebuilds an index of every stream in memory when
     curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
       -H "Authorization: Bearer <your-token>" \
       -H "Content-Type: application/json" \
-      -d '{"expected_generation": <generation>, "parameters": {"memory_mib": 512, "cpu_millicores": 200}}'
+      -d '{"expected_generation": <generation>, "parameters": {"storage_gib": 20, "memory_mib": 512}}'
 
     curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations/<reconfiguration-id>/confirm \
       -H "Authorization: Bearer <your-token>" \
@@ -53,12 +56,14 @@ Memory never shrinks: JetStream rebuilds an index of every stream in memory when
     ```
 
     The review's `effects` say what happens to the running server. The confirmation writes the new size to the service's stack and deploys it, and `operation_id` is that deployment.
+
+    A storage grow does its work on the cluster before that write. If it stops part of the way, for instance because the cluster refused a step or its agent did not answer, the confirmation answers `409` with a sentence that says exactly what was done and what was not. Confirm the same review again to finish it; each step it already did is not done twice. If the review expired meanwhile, prepare the same change again and confirm that.
   </Tab>
   <Tab title="CLI">
     From CLI 0.109.0, [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) takes the service by name and reads its generation itself:
 
     ```bash
-    ankra services reconfigure <service> --size memory_mib=512 --size cpu_millicores=200
+    ankra services reconfigure <service> --size storage_gib=20 --size memory_mib=512
     ```
 
     It prepares the review, shows each setting from and to and the effects, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing.
@@ -67,6 +72,12 @@ Memory never shrinks: JetStream rebuilds an index of every stream in memory when
     `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
   </Tab>
 </Tabs>
+
+### When the volume has less storage than the service
+
+Two things can leave a service with less storage on the cluster than it has in Ankra: an in-place restore of a restore point taken before the storage grew, which brings the volume back with the size it had then, and a deployment that overtook a storage grow, after which Kubernetes refuses every later deployment of the service. The failed deployment then starts with `The StatefulSet of the managed service <name> asks for less storage than its <N> GiB, which Kubernetes cannot change in place.`
+
+In both cases, ask for the `storage_gib` the service already has. Instead of answering that nothing changes, the review grows the volume back and, where the StatefulSet has the smaller size, replaces it around its running pod. The server restarts once if JetStream's storage limit changes with it. It works as it does for Valkey, whose guide says [when such a review is refused and what to do then](/guides/change-a-managed-valkey-service#when-the-volumes-have-less-storage-than-the-service).
 
 ---
 
