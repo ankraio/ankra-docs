@@ -1,7 +1,7 @@
 ---
 title: Test environments
 sidebarTitle: Test environments
-description: Test a release on fresh Kubernetes and PostgreSQL versions before you publish it - a kind environment stage builds one short-lived Ankra Cloud cluster per matrix leg, deploys the build under test, runs your tests against it and tears the cluster down. The YAML, what each leg builds and costs, the limits, the approval it needs and how to read the result.
+description: Test a release on fresh Kubernetes and PostgreSQL versions before you publish it - a kind environment stage builds one short-lived cluster per matrix leg, on Ankra Cloud or on any of your organisation's cloud credentials, deploys the build under test, runs your tests against it and tears the cluster down. The YAML, what each leg builds and costs, the limits, the approval it needs and how to read the result.
 ---
 
 import { CliVersion } from "/snippets/cli-version.jsx";
@@ -11,7 +11,7 @@ A unit test proves your code. It does not prove your release runs on the Kuberne
 For each leg of the stage's matrix, Ankra builds a fresh cluster with that leg's Kubernetes version and PostgreSQL service, deploys the image this run built, runs your tests against it as a Job and records the leg's result. Then it tears the cluster down, whatever the result, unless you ask to keep a failed leg's cluster for debugging. A `publish` stage that needs the environment stage waits for every leg, and runs only when all of them pass.
 
 <Info>
-Each leg is an ordinary Ankra Cloud cluster in your organisation, billed to your organisation's Ankra Cloud account for as long as it exists and listed with your other clusters while it does. The `test_environment` block is a protected section: the stage builds nothing until a person with `pipelines.manage` approves the definition that declares it.
+Each leg is an ordinary cluster in your organisation, listed with your other clusters while it exists. It is built on your organisation's Ankra Cloud account, or on the cloud credential the block names with `credential` (AWS, DigitalOcean, Hetzner, OVHcloud, UpCloud or Ankra Cloud), and billed by that account for as long as it exists. The `test_environment` block is a protected section: the stage builds nothing until a person with `pipelines.manage` approves the definition that declares it.
 </Info>
 
 ## A Kubernetes x PostgreSQL grid
@@ -87,23 +87,67 @@ The stage's `timeout` of two hours matches the default `max_lifetime`. Keep it a
 | `test.run` | The script that tests the deployment | Required |
 | `test.env` | Extra variables for the tests | None |
 | `test.timeout` | How long the test Job may run. A Job still running then is stopped, and the leg fails | `30m` |
-| `plan` | The Ankra Cloud server plan of the control plane and the worker. It needs at least 2 cores and 2 GiB of memory | The cheapest available plan with at least 2 cores and 2 GiB of memory |
-| `zone` | The Ankra Cloud zone | The first zone your Ankra Cloud account may build in |
-| `disk_tier` | The storage tier of the bastion's and the worker's root disks and of the PostgreSQL volume: `local-nvme`, `standard`, `maxiops` or `hdd` | The zone's default storage tier |
-| `control_plane_disk_tier` | The storage tier of the control plane's root disk, which holds etcd. It does not follow `disk_tier` | The zone's default storage tier |
-| `provider` | Where the cluster is built. Only `ankracloud` | `ankracloud` |
+| `credential` | The name or id of one of your organisation's cloud credentials, which the cluster is built and billed on. See [Build on your own cloud credential](#build-on-your-own-cloud-credential) | Your organisation's Ankra Cloud account |
+| `provider` | Where the cluster is built: `ankracloud`, `aws`, `digitalocean`, `hetzner`, `ovh` or `upcloud`. Any provider but `ankracloud` needs a `credential`. Beside a `credential` it must be that credential's provider, which is only worth saying when two of your credentials of different providers share a name | The credential's provider, or `ankracloud` |
+| `plan` | The server type of the control plane and the worker: an Ankra Cloud plan, or the credential's provider's own server type, such as `cx23` on Hetzner or `t3.medium` on AWS. It needs at least 2 cores and 2 GiB of memory | On Ankra Cloud, the cheapest available plan with at least 2 cores and 2 GiB of memory. On a credential, see the table below |
+| `zone` | The Ankra Cloud zone, or the credential's provider's own region or location, such as `fsn1` on Hetzner or `eu-north-1` on AWS | On Ankra Cloud, the first zone your Ankra Cloud account may build in. On an AWS credential, the credential's own region. Required on every other provider |
+| `disk_tier` | Ankra Cloud only. The storage tier of the bastion's and the worker's root disks and of the PostgreSQL volume: `local-nvme`, `standard`, `maxiops` or `hdd` | The zone's default storage tier |
+| `control_plane_disk_tier` | Ankra Cloud only. The storage tier of the control plane's root disk, which holds etcd. It does not follow `disk_tier` | The zone's default storage tier |
 | `teardown` | `always`, or `on_success` to keep a failed leg's cluster for debugging | `always` |
 | `max_lifetime` | The longest one environment cluster may exist, at most `6h` | `2h` |
 
-The one expression the block resolves is `${{ matrix.<axis> }}`, naming an axis of the stage's own matrix. It works in `kubernetes`, `services`, `plan`, `zone`, `disk_tier`, `control_plane_disk_tier`, `test.image`, `test.run`, `test.timeout` and the values of `deploy.env` and `test.env`. Write every other value literally.
+The one expression the block resolves is `${{ matrix.<axis> }}`, naming an axis of the stage's own matrix. It works in `kubernetes`, `services`, `credential`, `plan`, `zone`, `disk_tier`, `control_plane_disk_tier`, `test.image`, `test.run`, `test.timeout` and the values of `deploy.env` and `test.env`. Write every other value literally.
 
-Validation refuses a block that names an axis the matrix does not declare, a Kubernetes version that is neither a minor nor a patch, a PostgreSQL major or a disk tier outside the lists above (checked for every value of a matrix axis too), more than one service, a `deploy` that names no `build` or `publish` stage this stage needs, a missing `test.image` or `test.run`, and a `max_lifetime` over `6h`. `ankra pipeline validate` reports it before you push, and a run of such a file is refused before anything runs. A `test.timeout` that is not shorter than `max_lifetime` is a warning: the cluster is torn down at the lifetime, so the leg would end `timed_out` instead of with your tests' verdict.
+Validation refuses a block that names an axis the matrix does not declare, a Kubernetes version that is neither a minor nor a patch, a PostgreSQL major or a disk tier outside the lists above (checked for every value of a matrix axis too), more than one service, a `provider` outside the list above, a provider other than `ankracloud` without a `credential`, a disk tier beside a provider other than `ankracloud`, a `deploy` that names no `build` or `publish` stage this stage needs, a missing `test.image` or `test.run`, and a `max_lifetime` over `6h`. `ankra pipeline validate` reports it before you push, and a run of such a file is refused before anything runs. A `test.timeout` that is not shorter than `max_lifetime` is a warning: the cluster is torn down at the lifetime, so the leg would end `timed_out` instead of with your tests' verdict.
 
 Leave both disk tiers out unless the zone has no room on its default tier. When Ankra Cloud refuses a leg's disk for want of room there, the leg ends as `error` and its message suggests `disk_tier: standard`. Move the control plane too, with `control_plane_disk_tier`, only when that message says its disk was the refused one: etcd writes to that disk on every change, and runs markedly slower on the replicated Ankra Storage tiers (`standard`, `maxiops`, `hdd`).
 
+## Build on your own cloud credential
+
+Name one of your organisation's cloud credentials ([Hetzner](/platform/credentials/hetzner), [AWS](/platform/credentials/aws), [DigitalOcean](/platform/credentials/digitalocean), [OVHcloud](/platform/credentials/ovh), [UpCloud](/platform/credentials/upcloud) or [Ankra Cloud](/platform/credentials/ankra-cloud)) with `credential`, and every leg of the stage is built on that credential's cloud and billed to that cloud account, not to Ankra Cloud. This stage tests every leg on Hetzner, in Falkenstein:
+
+```yaml .ankra/pipeline.yaml
+  - name: test-matrix
+    kind: environment
+    needs: [build]
+    timeout: "2h"
+    matrix:
+      kubernetes: ["1.35", "1.36"]
+      postgres: ["16", "17"]
+    test_environment:
+      credential: hetzner-ci
+      zone: fsn1
+      plan: cx23
+      kubernetes: "${{ matrix.kubernetes }}"
+      services:
+        - postgres: "${{ matrix.postgres }}"
+      deploy: build-under-test
+      test:
+        image: registry.example.com/my-org/my-app-e2e:1.0.0
+        run: ./e2e.sh
+```
+
+On an AWS credential `zone` can be left out, and each leg is built in the region the credential was added with.
+
+| Provider | `zone` is | `plan` when left out |
+|----------|-----------|----------------------|
+| `aws` | An AWS region | `t3.small` |
+| `digitalocean` | A DigitalOcean region, such as `fra1` | `s-2vcpu-2gb` |
+| `hetzner` | A Hetzner location, such as `fsn1` | The smallest server type the location offers now, as for a new Hetzner cluster |
+| `ovh` | An OVHcloud region, such as `GRA11` | `c3-4` |
+| `upcloud` | An UpCloud zone, such as `de-fra1` | `STARTER-2xCPU-4GB` |
+
+The credential has to be one your pipeline's repository can use: a credential of your organisation that is either organisation-wide or in the same project as the repository. A name Ankra cannot find there, a credential that was removed, and one of another provider than `provider` says all end the leg as `error` with a message that says so, and build nothing. So does a credential of a provider your organisation cannot build clusters on. Scaleway, Proxmox VE, HPE Morpheus, Azure, Google Cloud and TransIP credentials cannot be used for test environments.
+
+The provider runs its own checks before it builds anything, as for any cluster you create on it: a region or server type it does not offer, a quota it has used up or a credential it no longer accepts ends the leg as `error` with the provider's message. Ankra does not wait for quota on another provider the way it does on Ankra Cloud.
+
+Disk tiers are Ankra Cloud's: leave `disk_tier` and `control_plane_disk_tier` out on another provider, and each leg takes the provider's default disks and storage class.
+
 ## What each leg builds
 
-Each leg is a self-managed kubeadm cluster built with your organisation's Ankra Cloud account: three servers (a bastion, one control plane and one worker), Cilium, IPv6-only networking with no public IPv4 address, and no networking or DNS stack, so the build under test is reached only inside the cluster. A leg with a service also gets the CloudNativePG operator and the PostgreSQL volume. The bastion takes the cheapest available plan; the control plane and the worker take `plan`.
+On Ankra Cloud, each leg is a self-managed kubeadm cluster built with your organisation's Ankra Cloud account: three servers (a bastion, one control plane and one worker), Cilium, IPv6-only networking with no public IPv4 address, and no networking or DNS stack, so the build under test is reached only inside the cluster. A leg with a service also gets the CloudNativePG operator and the PostgreSQL volume. The bastion takes the cheapest available plan; the control plane and the worker take `plan`.
+
+On a cloud credential, each leg is the same self-managed kubeadm cluster with Cilium that Ankra builds when you create a cluster on that provider, with one control plane and one worker on `plan`, the provider's bastion (and on OVHcloud and UpCloud its gateway) at their smallest sizes, and no networking or DNS stack.
 
 The cluster is named `te-<id>-k<version>[-pg<major>]`, for example `te-1a2b3c4d5e6f-k136-pg17`, and its description is `Ephemeral test environment for pipeline run <run-id> (<step-key>); deleted automatically`. While it exists, it appears in your organisation's cluster list, its cluster counts and its fleet cost estimate like any other cluster.
 
@@ -128,7 +172,7 @@ A leg ends with one of these results:
 |--------|---------|
 | `passed` | The test Job exited 0 |
 | `failed` | The test Job failed or ran past `test.timeout`, or the build under test never became available |
-| `error` | The cluster could not be built: Ankra Cloud is not enabled for the organisation, Ankra Cloud refused the cluster (billing standing, quota, storage, a Kubernetes version the catalogue does not carry, a plan that is too small or no longer sold), its build failed, or Ankra could not reach the service that builds it |
+| `error` | The cluster could not be built: the provider is not enabled for the organisation, the `credential` names no credential the repository can use, Ankra Cloud or the credential's provider refused the cluster (billing standing, quota, storage, a region, a Kubernetes version the catalogue does not carry, a plan that is too small or no longer sold), its build failed, or Ankra could not reach the service that builds it |
 | `timed_out` | The cluster reached its `max_lifetime` before the leg had a result |
 | `cancelled` | The run was cancelled, or the step ran past its stage `timeout` |
 
@@ -167,11 +211,13 @@ A run of a fork's head never builds a test environment, because the clusters are
 
 ## What it costs
 
-Every leg's cluster is billed to your organisation's Ankra Cloud account like any other Ankra Cloud cluster, for the time it exists: the three servers at their plan prices, their root disks, the PostgreSQL volume and outbound transfer. It takes no public IPv4 address and no NAT router. See [Cost](/guides/ankra-cloud-clusters#cost) for every line and [Ankra Cloud Servers, Disks and Quota](/guides/ankra-cloud-servers-and-disks) for plans, tiers and quota.
+A leg with no `credential`, or with an Ankra Cloud credential, is billed to that Ankra Cloud account like any other Ankra Cloud cluster, for the time it exists: the three servers at their plan prices, their root disks, the PostgreSQL volume and outbound transfer. It takes no public IPv4 address and no NAT router. See [Cost](/guides/ankra-cloud-clusters#cost) for every line and [Ankra Cloud Servers, Disks and Quota](/guides/ankra-cloud-servers-and-disks) for plans, tiers and quota.
+
+A leg on another provider's credential is billed by that provider to the cloud account behind the credential, at its own prices, for what the cluster uses while it exists: its servers, disks, volumes, addresses and transfer, and on AWS its NAT gateway.
 
 A leg usually lives minutes, because its cluster is torn down as soon as the leg has a result. What bounds the bill:
 
-- At most six environment clusters at once, so a six-leg grid holds up to eighteen servers.
+- At most six environment clusters at once, whichever account they are built on, so a six-leg grid on Ankra Cloud holds up to eighteen servers.
 - `max_lifetime`, two hours by default, enforced even when the run dies.
 - A `held` cluster lasts until its `max_lifetime`, not longer.
 
@@ -211,6 +257,9 @@ A leg Ankra refused before it built anything, in a run whose protected sections 
    | `error`, a storage refusal suggesting `disk_tier: standard` | Set `disk_tier`, or run the leg again later |
    | `error`, a Kubernetes version not in the catalogue, or a plan that is too small or no longer sold | Change the matrix value or the `plan` |
    | `error`, quota held by your other clusters | Free Ankra Cloud quota, then run the leg again |
+| `error`, the credential cannot be found, or is of another provider than `provider` | Name a credential of your organisation that is organisation-wide or in the repository's project, by its name or id, and leave `provider` out or make it agree |
+| `error`, the provider refused the cluster | Read the provider's message: change `zone` or `plan`, raise the quota in the provider's account, or renew the credential |
+| `error`, a disk tier on another provider | Remove `disk_tier` and `control_plane_disk_tier` |
    | `timed_out` | The leg needed longer than `max_lifetime`. Raise it, up to `6h`, with the stage's `timeout`, or make the tests faster |
    | `cancelled` | The run was cancelled, or the stage's `timeout` is shorter than the leg needed. Raise the `timeout` |
    | `failed`, and no cluster was built | Ankra refused the leg, and its message says why: approve the definition, or make sure the run's `build` produced an image |
@@ -231,3 +280,5 @@ To debug a failing leg on its live cluster, set `teardown: on_success`: a `faile
 - [Set up and run Ankra Pipelines](/guides/ankra-pipelines) - how a run is planned, and which authority it runs under
 - [Ankra Cloud Clusters](/guides/ankra-cloud-clusters) - the clusters a test environment is built as
 - [Ankra Cloud Servers, Disks and Quota](/guides/ankra-cloud-servers-and-disks) - the plans, zones, tiers and quota a test environment uses
+- [Create a cluster](/guides/create-a-cluster) - the cloud credentials a test environment can be built on
+- [Hetzner](/guides/hetzner-clusters), [AWS](/guides/aws-clusters), [DigitalOcean](/guides/digitalocean-clusters), [OVHcloud](/guides/ovh-clusters) and [UpCloud](/guides/upcloud-clusters) clusters - what each provider builds
