@@ -112,7 +112,7 @@ A feature that is behind an organisation feature flag (enabled per organisation 
 
   A sub-feature page says which feature it belongs to instead: `**Closed beta.** Branch demos are part of [Applications](/concepts/applications), which is in closed beta …`. A page that describes what the product does while the flag is dark (an error message, a hidden menu entry) keeps that in the same block.
 - A gated *section* of an otherwise generally available page gets the same `<Warning>` at the top of the section, not a page tag.
-- Cards, tables and headings that name the feature append `(Closed Beta)` to the name, as the provider cards do for Scaleway and Ankra Cloud.
+- Cards, tables and headings that name the feature append `(Closed Beta)` to the name, as the provider cards do for Scaleway and TransIP.
 - Never use "beta", "preview", "experimental", "rolling out" or "coming soon" as a status label - the only statuses are closed beta and generally available. When a feature becomes generally available, remove the tag, the `<Warning>` and the suffixes in the same PR that announces it in the changelog.
 
 ## CLI version requirements
