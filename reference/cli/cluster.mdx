@@ -658,7 +658,14 @@ every taint the group carries, so a dedicated, tainted pool needs nothing
 else. `--node-selector` and `--toleration` add to it, or stand alone on a cluster
 without Ankra node groups. `--placement` required (the default) keeps pods on
 those nodes; preferred favours them and lets pods run elsewhere when they have
-no room, and still carries the tolerations. The placement is replaced whole by
+no room, and still carries the tolerations. `--fallback-node-groups` names, in
+order, the node groups pipeline pods may also run on when `--node-group` cannot
+add a node, for example while its provider has no stock of its server type: the
+scheduler prefers the node group first, then each fallback in turn, and the
+cluster autoscaler grows the first one in that order that can grow. A fallback
+may cost more than the node group, so it is off until you name one; it needs
+`--node-group`, takes up to 4 groups the cluster has, and is replaced with the
+rest of the placement. The placement is replaced whole by
 any placement flag, applies to the next step dispatched with no agent restart,
 and is never held to the organisation's runs_on allow-lists. `--clear-placement`
 removes it. `--workers` is optional when only the storage class or the placement
@@ -724,16 +731,15 @@ an agent that advertises in-place CPU resize and a Kubernetes that serves pod
 resize; without either, steps get their full request from the start. It
 applies to the next step dispatched, and off (the default) is the way back.
 
-`--step-packing` off|on decides which CI node a step's pod prefers. off (the
-default) leaves it to the Kubernetes scheduler, which favours the emptiest
-node, so a few steps can hold every node of an autoscaled node group. on has
-each step prefer the node that already runs the most pipeline pods, so the
-others empty and the autoscaler can remove them. It is a preference: a step
+`--step-packing` off|on decides which CI node a step's pod prefers. on (the
+default) has each step prefer the node that already runs the most pipeline
+pods, so the others empty and the autoscaler can remove them. off leaves it to
+the Kubernetes scheduler, which favours the emptiest node, so a few steps can
+hold every node of an autoscaled node group. It is a preference: a step
 goes to another node when that one has no room and never waits for it. Steps
 that run in parallel on one shared workspace keep choosing the emptiest node,
 because they must all fit beside each other. It needs an agent that advertises
-step packing; it applies to the next step dispatched with no agent restart,
-and off is the way back.
+step packing; it applies to the next step dispatched with no agent restart.
 
 `--build-apparmor-profile` &lt;name&gt; runs the rootless image builder under a
 Localhost AppArmor profile installed on the cluster's nodes under that name.
@@ -771,6 +777,7 @@ ankra cluster agent ci set --workers shadow --cluster ci-01
 ankra cluster agent ci set --workers 0 --cluster edge-01
 ankra cluster agent ci set --ankra-workspace-storage-class ankra-ci-disposable --cluster ci-01
 ankra cluster agent ci set --node-group pipelines
+ankra cluster agent ci set --node-group ci-b3-128 --fallback-node-groups ci-c3-128,ci-b3-64
 ankra cluster agent ci set --node-selector pool=ci --toleration dedicated=ci:NoSchedule --placement preferred
 ankra cluster agent ci set --clear-placement
 ankra cluster agent ci set --run-reservation shadow --cluster ci-01
@@ -791,6 +798,7 @@ ankra cluster agent ci set --build-apparmor-profile '' --cluster ci-01
 | `--ankra-workspace-storage-class` |   | Storage class for the cluster's Ankra Workspaces, apart from pipeline steps; a different class replaces each workspace on next use; pass empty to inherit `--storage-class` (omit the flag to keep the stored value) |
 | `--build-apparmor-profile` |   | AppArmor profile the rootless image builder runs under: ankra-managed lets the agent ship and load Ankra's profile on the nodes (recommended), any other name is a Localhost profile installed on the nodes; pass empty to use the runtime's default (omit the flag to keep the stored value) |
 | `--clear-placement` | `false` | Remove the cluster's CI placement |
+| `--fallback-node-groups` | `[]` | Node groups, in order, pipeline pods may run on when `--node-group` cannot add a node (comma-separated, up to 4; needs `--node-group`) |
 | `--image-prepull` |   | Image pre-pull: off (default) pulls the platform's step images on demand, on keeps them pulled on every node pipeline steps can land on |
 | `--in-place-cpu-resize` |   | In-place CPU resize: off (default) schedules each step at its full CPU request, on starts its pod low and raises it to the full request in place when the step's own work starts |
 | `--node-group` |   | Run every pipeline pod on this Ankra node group: selects its nodes and tolerates its taints |
@@ -799,7 +807,7 @@ ankra cluster agent ci set --build-apparmor-profile '' --cluster ci-01
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--placement` |   | Placement mode: required (default) keeps pipeline pods on the selected nodes, preferred favours them |
 | `--run-reservation` |   | Run reservation: off (default) reserves nothing, shadow sizes and records each run's reservation without holding it, on holds a run's room on its node between its steps |
-| `--step-packing` |   | Step packing: off (default) leaves each step's node to the Kubernetes scheduler, on has each step prefer the CI node that already runs the most pipeline pods, so an autoscaler can remove the emptied nodes |
+| `--step-packing` |   | Step packing: on (default) has each step prefer the CI node that already runs the most pipeline pods, so an autoscaler can remove the emptied nodes; off leaves each step's node to the Kubernetes scheduler |
 | `--step-workspaces` |   | Step workspaces: off (default) runs every pipeline on one shared volume, shadow records the mode each per_step run would take without changing it, on gives each step of a per_step pipeline its own workspace |
 | `--storage-class` |   | Storage class for pipeline step workspaces: pipeline steps take it at the next agent re-render, and Ankra Workspaces on the cluster that have no workspace class of their own are replaced on next use; pass empty to use the cluster default (omit the flag to keep the stored value) |
 | `--toleration` | `[]` | Taint every pipeline pod tolerates, as key[=value]:Effect with Effect NoSchedule, PreferNoSchedule or NoExecute (repeatable) |
@@ -13137,6 +13145,122 @@ ankra cluster terminal api-6d8f9c7b5-x2kq9 -n payments -c sidecar --shell /bin/b
 | `-c`, `--container` |   | Container to open the shell in (default: the pod's only container) |
 | `-n`, `--namespace` |   | Namespace of the pod (required) |
 | `--shell` | `/bin/sh` | Path of the shell to start in the container (one executable, not a command line) |
+
+## ankra cluster terminal-recording
+
+A cluster follows the organisation's terminal recording mode ('ankra security
+terminal-recording') unless it has a mode of its own. The mode decides what
+the platform keeps of a pod-terminal session on the cluster, and of a kubectl
+exec or attach through the Ankra kube gateway:
+
+```text
+full           the default. Every pod-terminal session and every kubectl
+               exec or attach through the Ankra kube gateway is recorded:
+               what was typed and everything printed, up to 4 MiB per
+               session, kept for 90 days.
+metadata_only  no transcript is kept: nothing typed and nothing printed.
+               The session itself is still recorded, with its
+               open_pod_terminal audit row: who opened it, when, and the
+               cluster, namespace, pod, container, shell and command.
+```
+
+Port-forwards are never recorded, under either mode.
+
+The cluster is `--cluster`, or the one 'ankra cluster select' saved.
+
+Reading the mode needs security.read. Changing it needs the organisation
+manage permission (organisation admins and owners), and every change is
+recorded in the organisation audit log with who made it.
+
+**Examples**
+
+```bash
+ankra cluster terminal-recording get --cluster prod
+ankra cluster terminal-recording set metadata_only --cluster prod
+ankra cluster terminal-recording set inherit --cluster prod
+```
+
+## ankra cluster terminal-recording get
+
+Show the cluster's terminal recording override (inherit when it has none),
+the organisation's mode, the mode the cluster's sessions get, and where that
+mode comes from: the platform's default, the organisation, or the cluster.
+
+```text
+full           the default. Every pod-terminal session and every kubectl
+               exec or attach through the Ankra kube gateway is recorded:
+               what was typed and everything printed, up to 4 MiB per
+               session, kept for 90 days.
+metadata_only  no transcript is kept: nothing typed and nothing printed.
+               The session itself is still recorded, with its
+               open_pod_terminal audit row: who opened it, when, and the
+               cluster, namespace, pod, container, shell and command.
+```
+
+Port-forwards are never recorded, under either mode.
+
+Needs security.read. -o json prints the platform's answer as it is.
+
+```bash
+ankra cluster terminal-recording get [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster terminal-recording get
+ankra cluster terminal-recording get --cluster prod -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster terminal-recording set
+
+Give the cluster a terminal recording mode of its own, whatever the
+organisation's, or put it back on the organisation's mode with inherit.
+
+```text
+full           the default. Every pod-terminal session and every kubectl
+               exec or attach through the Ankra kube gateway is recorded:
+               what was typed and everything printed, up to 4 MiB per
+               session, kept for 90 days.
+metadata_only  no transcript is kept: nothing typed and nothing printed.
+               The session itself is still recorded, with its
+               open_pod_terminal audit row: who opened it, when, and the
+               cluster, namespace, pod, container, shell and command.
+```
+
+Port-forwards are never recorded, under either mode.
+
+```text
+inherit        remove the cluster's own mode: it follows the
+               organisation's again.
+```
+
+Reading the mode needs security.read. Changing it needs the organisation
+manage permission (organisation admins and owners), and every change is
+recorded in the organisation audit log with who made it.
+
+```bash
+ankra cluster terminal-recording set <inherit|full|metadata_only> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster terminal-recording set metadata_only --cluster prod
+ankra cluster terminal-recording set inherit --cluster prod
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 
 ## ankra cluster top
 
