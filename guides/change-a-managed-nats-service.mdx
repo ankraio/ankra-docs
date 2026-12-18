@@ -135,31 +135,41 @@ The copy is taken while NATS runs, without pausing it. When it is restored, JetS
 
 ## Users of their own
 
-From package 1.4.0, every application you connect to the service gets a NATS user of its own. Ankra can switch that user off for this application alone, and no application's user has admin authority over the service.
+From package 1.4.0, every application you connect to the service gets a NATS user of its own. Ankra can switch that user off for this application alone, and no application's user can administer the server, the account or the cluster.
 
-By default the user is in an account named `shared`, with every other application connected to the service. The applications there exchange messages and share JetStream: one publishes, another subscribes, request and reply work, and they read each other's streams. What a user may do there:
+By default the user is in an account named `shared`, with every other application connected to the service. The applications there use it as one NATS account: they exchange messages (publish and subscribe, request and reply), share JetStream, and each can create, change and delete the streams and consumers there, its own and the others'. What a user may do:
 
-| An application's user | Without "manages streams" | With "manages streams" |
+| An application's user | By default | Restricted (`manages_streams` set to `false`) |
 | --- | --- | --- |
 | Publish, subscribe, request and reply | Yes | Yes |
 | Create streams, consumers, key-value and object stores, and use them | Yes | Yes |
-| Update, delete or purge a stream, delete a message, delete or reset a consumer, restore a stream | No | Yes |
-| Reach the JetStream account and server API | No | No |
+| Update, delete or purge a stream, delete a message, delete or reset a consumer, restore a stream | Yes | No |
+| Administer JetStream, the server or the account (leader changes, peer removal, account purge, `$SYS` subjects) | No | No |
 
-Creating a stream again with the same configuration, as many applications do at every start, works without the choice. Changing its configuration does not. An application that updates, deletes or purges a stream without the choice gets no answer: the server refuses the request with `Permissions Violation for Publish to "$JS.API.STREAM.UPDATE.<stream>"`, which a client library reports to its asynchronous error handler, and the call itself fails when its timeout runs out. With the Go client and the nats CLI that reads `context deadline exceeded`, for example `could not edit Stream ORDERS: context deadline exceeded`. Connect an application that changes its streams at startup with the choice.
+A restricted user suits an application that only reads and writes messages, so that it cannot remove streams other applications depend on. Common client calls change or purge a stream and fail for it:
 
-Sharing an account also lets every application there do these things to the others, depending on settings the stream's creator chose:
+| Call (nats.go; other clients have the same calls) | Restricted user |
+| --- | --- |
+| `CreateStream`, `AddStream`, also again with the same configuration | Works |
+| `CreateOrUpdateStream`, `UpdateStream` | Fails |
+| `CreateOrUpdateKeyValue`, `UpdateKeyValue` | Fails |
+| Key-value `Put`, `Get`, `Delete` of a key | Works |
+| Object store `Put`, `Get` | Works |
+| Object store `Delete` | Fails |
+| `DeleteStream`, `PurgeStream`, `DeleteMsg`, `DeleteConsumer` | Fails |
+
+A call that fails gets no answer, so it looks like a slow or unreachable service rather than a refusal: the client waits until its timeout and reports `context deadline exceeded` (with the nats CLI, for example, `could not edit Stream ORDERS: context deadline exceeded`). The refusal itself, `Permissions Violation for Publish to "$JS.API.STREAM.UPDATE.<stream>"`, appears only in the client library's asynchronous error handler and the server's log. When an application on a restricted user times out on one of these calls, connect it again with `manages_streams` set to `true`.
+
+Sharing an account also lets every application there do these things to the others, whatever their users may do:
 
 - **Take messages from another application's durable consumer.** An application can pull and acknowledge messages from another's consumer, which that consumer then does not deliver.
 - **Change another application's durable consumer.** Creating and updating a consumer is one request, so an application can change another's consumer, for example its filter, or pause it. On a stream with interest retention a changed filter drops the messages only that consumer wanted.
 - **Consume a work-queue stream's messages.** A message one application takes from a work queue is gone for the others.
 - **Send a rollup** to a stream that allows rollups, such as a key-value bucket, which removes the older messages it replaces.
 
-With "manages streams", an application in `shared` can also drop other applications' messages by changing or purging their streams.
-
 To keep an application's subjects and streams where no other application can reach them, connect it with an account of its own (`account` set to `own`). That application then exchanges no messages through the service with any other. An application in an account of its own can join `shared` later, by connecting it again with `account` set to `shared`; the streams it had in its own account stay behind on the volume, where it no longer reaches them. An application in `shared`, including one still connecting as `app`, does not move to an account of its own: disconnect it and connect it again with `account` set to `own`.
 
-- **Connecting.** `NATS_USER` and `NATS_PASSWORD` carry the application's own user, from a Secret generated for it in the cluster (`nats-user-<suffix>` in the service's namespace); Ankra never sees the password. Choose with `account` (`shared` or `own`) and `manages_streams` (`true` or `false`) when you connect it; connecting it again with either changes its user. A connect that names a `credential` is refused wherever the application gets a user of its own. The application's deploys deliver the user once the NATS server has loaded it, which it does without a restart, normally within two minutes of connecting.
+- **Connecting.** `NATS_USER` and `NATS_PASSWORD` carry the application's own user, from a Secret generated for it in the cluster (`nats-user-<suffix>` in the service's namespace); Ankra never sees the password. Choose with `account` (`shared`, the default, or `own`) and `manages_streams` (`true`, the default, or `false`) when you connect it; connecting it again with either changes its user. A connect that names a `credential` is refused wherever the application gets a user of its own. The application's deploys deliver the user once the NATS server has loaded it, which it does without a restart, normally within two minutes of connecting.
 - **Disconnecting.** Ankra switches the user off on the server, which disconnects every client still logged in as it, and then removes the user and its Secret: see [Disconnect an application from a managed service](/guides/disconnect-an-application-from-a-managed-service). The application's streams stay on the service's volume: in `shared` for the applications there, or in its own account, which it finds again if it is connected again in the same namespace with an account of its own.
 - **Passwords.** The server reads the users' passwords in clear from the Secret `nats-accounts` in the service's namespace, which only the server and its configuration reloader can read; anyone who can read Secrets in that namespace can already read the users' own Secrets there.
 - **The cluster.** A user of its own needs the [native deployment engine](/concepts/deployment-engines) and a cluster agent that runs a command in a pod (2.1.1166 or later). On a cluster without them the application connects as the shared user `app`, in the account `shared`, and the service keeps `app` for it; a connect that names `account` or `manages_streams` there is refused with the reason, since `app` may do everything in `shared`. Once the cluster has them, Ankra gives the application a user of its own in `shared`, which it uses from its next deploy.
@@ -167,7 +177,7 @@ To keep an application's subjects and streams where no other application can rea
 
 ### Upgrading an older service
 
-An upgrade from 1.3.0 to 1.4.0 restarts the NATS server once, and its clients reconnect. The streams the service holds are served in an account named `shared`, from where they are on the volume; nothing is moved or deleted and every stored message is kept. The applications connected then keep connecting as `app`, with the same subjects and streams. Each of them gets a user of its own in the account `shared`, which manages streams as `app` did and which it uses from its next deploy; connect it again with `manages_streams` set to `false` to take that away. Applications connected after the upgrade join `shared` too, so they exchange messages with the ones connected before, unless you connect them with an account of their own. Ankra removes `app` once nothing has connected as it for a day, every application connected then has its own user, and the service admits no namespace you added to its `client_sources` by hand, where a client of `app` could run. The review says all of this before you confirm.
+An upgrade from 1.3.0 to 1.4.0 restarts the NATS server once, and its clients reconnect. The streams the service holds are served in an account named `shared`, from where they are on the volume; nothing is moved or deleted and every stored message is kept. The applications connected then keep connecting as `app`, with the same subjects and streams. Each of them gets a user of its own in the account `shared`, which manages streams as `app` did and which it uses from its next deploy; connect it again with `manages_streams` set to `false` to restrict it. Applications connected after the upgrade join `shared` too and manage streams the same way, so they exchange messages with the ones connected before, unless you connect them restricted or with an account of their own. Ankra removes `app` once nothing has connected as it for a day, every application connected then has its own user, and the service admits no namespace you added to its `client_sources` by hand, where a client of `app` could run. The review says all of this before you confirm.
 
 Package 1.4.0 runs one server, so a service set up with three servers stays on 1.3.0: the review refuses the upgrade and says so.
 
