@@ -2,16 +2,11 @@
 title: Ankra Cloud Kubernetes
 description: Create, import and operate Ankra Cloud Kubernetes clusters, whose control plane the Ankra team runs in Ankra Cloud, with autoscaling node pools.
 icon: "cloud"
-tag: "Closed Beta"
 ---
 
 import { CliVersion } from "/snippets/cli-version.jsx";
 
 Ankra Cloud Kubernetes is the managed Kubernetes service of [Ankra Cloud](https://cloud.ankra.app). The Ankra team runs the control plane inside Ankra Cloud; Ankra creates the cluster through the Ankra Cloud API, installs the Ankra Agent, and manages everything on top - node pools, Kubernetes upgrades, add-ons, stacks, GitOps, and AI-assisted operations.
-
-<Warning>
-**Closed beta.** Ankra Cloud as a cluster provider is in closed beta. The workflow is stable but the surface may still change, and it is enabled per organisation on request. Until it is, **Ankra Cloud** is not among the providers under **Add a cluster**. [Contact support](/platform/support) to have it turned on for your organisation.
-</Warning>
 
 This page covers Ankra Cloud Kubernetes specifically. For the shared concepts across all managed providers - live options, discovery and import, and day-2 API patterns - see [Managed Kubernetes](/guides/managed-kubernetes). To run kubeadm or k3s yourself on Ankra Cloud servers instead, see [Ankra Cloud Clusters](/guides/ankra-cloud-clusters).
 
@@ -46,7 +41,7 @@ A **dev cluster** is a different shape, described in [Dev clusters](#dev-cluster
 
 ### Who can create a production control plane
 
-The production control plane is in invite-only early access, in Stockholm (`se-sto1`). Ankra offers it only to an organisation whose Ankra Cloud account can create it. For any other organisation, the create form shows no **Control plane** choice, `GET /api/v1/clusters/managed/ankracloud_k8s/options` lists the development control plane alone, as the default, and a create that names no control plane gets a development one. A preflight that asks for `production` fails its `control_plane` check and names the control planes the account can create. In the options, a control plane your account is offered only as early access carries `early_access: true`. To ask for early access, [contact support](/platform/support).
+The production control plane is offered to every organisation in Stockholm (`se-sto1`), and a create there that names no control plane gets it. In a zone that offers the development control plane only, the create form shows no **Control plane** choice, `GET /api/v1/clusters/managed/ankracloud_k8s/options` lists the development control plane alone, as the default, and a create that names no control plane gets a development one. A preflight that asks for `production` there fails its `control_plane` check and names the control planes the account can create.
 
 A production control plane costs €49 a month per cluster, billed by the hour like every Ankra Cloud resource. Each of its three replicas has reserved memory and a guaranteed CPU share that can burst above it while its host has room, not dedicated cores. It comes with priority support in a Slack channel you share with the Ankra team.
 
@@ -269,6 +264,42 @@ Ankra labels the cluster in Ankra Cloud with `platform.ankra.io/managed-by=ankra
 Ankra Cloud installs its own cloud controller manager and CSI driver in the cluster, so `LoadBalancer` Services get Ankra Cloud load balancers and persistent volumes use Ankra Cloud storage. Run `kubectl get storageclass` to see the classes Ankra Cloud installed and which one is the default; the storage tiers are described under [Cloud controller and storage](/guides/ankra-cloud-clusters#cloud-controller-and-storage). Ankra does not add a cloud-provider stack of its own.
 
 Pods on different nodes reach each other through Cilium, which carries their traffic over the cluster's private network, and metrics-server answers `kubectl top`. A cluster keeps the network settings it was created with until its next Kubernetes upgrade, which applies the current ones.
+
+## Restricting access to the Kubernetes API
+
+A cluster's Kubernetes API endpoint answers every address until you turn on its API firewall. The API still asks every caller for credentials; the firewall decides who can reach it at all. With the firewall on, the endpoint accepts connections only from the networks you list and drops the rest before they reach the API server.
+
+Two things are always admitted, so they never go on the list:
+
+- **The cluster's own nodes**, including the ones scaling or autoscaling adds later.
+- **Ankra.** The portal, the `ankra` CLI and [Ankra's kubeconfig](/guides/kubeconfig) work through the Ankra agent, which connects outwards from the cluster.
+
+A firewall that is on with an empty list is therefore valid: nothing outside the cluster reaches the endpoint, and you keep working through Ankra.
+
+The firewall is a setting of the cluster in Ankra Cloud. In the [Ankra Cloud console](https://cloud.ankra.app), open the cluster and use the **API firewall** card: turn on **Restrict access to the listed networks**, list one network per line and choose **Save**. The console asks you to confirm before it restricts access.
+
+With the Ankra Cloud API, using an API token from the console:
+
+```bash
+curl -X PUT "https://cloud.ankra.app/v1/kubernetes-clusters/<ankra-cloud-cluster-id>/api-firewall" \
+  -H "Authorization: Bearer $ANKRA_CLOUD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": true, "allowed_networks": ["203.0.113.0/24", "2001:db8:1234::/48"]}'
+```
+
+The answer is the cluster, with the `api_firewall` it now has. Over the Ankra Cloud MCP server the same call is `replace_kubernetes_cluster_api_firewall`, and `create_kubernetes_cluster` takes an `api_firewall`, so a new cluster starts with it on. The Ankra portal, the `ankra` CLI and Terraform do not set the firewall.
+
+`<ankra-cloud-cluster-id>` is the cluster's id in Ankra Cloud, which is not its id in Ankra. `GET /v1/kubernetes-clusters` lists your clusters there, and one Ankra created carries the label `platform.ankra.io/cluster-id` with its Ankra id.
+
+| Rule | Value |
+|------|-------|
+| `enabled` | Required. `false` opens the endpoint to every address again |
+| `allowed_networks` | Up to 32 IPv4 or IPv6 networks in CIDR form. A single address is taken as a `/32` or `/128` |
+| Private ranges | Refused. The endpoint is public, so list the public address your connection leaves from |
+| Each request | Replaces the whole setting. Send the complete list every time |
+| A change | Applies within seconds. Connections that are already open are not cut |
+
+A kubeconfig downloaded from the Ankra Cloud console talks to the endpoint directly, so it works only from a listed network. When a client has both an IPv4 and an IPv6 address, list the one it reaches the endpoint with, or both.
 
 ## Verify
 
