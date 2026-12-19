@@ -103,7 +103,7 @@ In the Ankra Cloud API, the same change is `PATCH /v1/kubernetes-clusters/{id}` 
         Name the cluster (lowercase letters, digits and hyphens, at most 40 characters) and answer **What will this cluster run?**. The answer decides which control plane is preselected in the next step.
       </Step>
       <Step title="Where it runs">
-        Pick the **Ankra Cloud Kubernetes credential** and the **Region**, the Ankra Cloud zone. Once it is chosen, pick the **Control plane**: each option names its replicas and its monthly fee, or `free`. To move the cluster to the other control plane later, see [Changing the control plane](#changing-the-control-plane).
+        Pick the **Ankra Cloud Kubernetes credential** and the **Region**, the Ankra Cloud zone. A zone that takes no new cluster right now is listed as **Unavailable** and cannot be picked. Once a zone is chosen, pick the **Control plane**: each option names its replicas and its monthly fee, or `free`. To move the cluster to the other control plane later, see [Changing the control plane](#changing-the-control-plane).
       </Step>
       <Step title="Worker nodes">
         Define one or more node groups, which become the cluster's node pools: name, node size (with its price), count, and optionally autoscaling bounds under **At least** and **At most**. Labels and taints are under **Placement, labels and taints**.
@@ -133,7 +133,7 @@ In the Ankra Cloud API, the same change is `PATCH /v1/kubernetes-clusters/{id}` 
 
     `location` is the Ankra Cloud zone and `size` is the plan name. This request creates a production control plane. For a development one, add `"ankracloud_k8s": {"control_plane": "development"}` to the body.
 
-    `GET /api/v1/clusters/managed/ankracloud_k8s/options?credential_id=<id>` lists the zones, versions and plans, and the control planes on offer in `control_planes`, each with its replica count and monthly fee.
+    `GET /api/v1/clusters/managed/ankracloud_k8s/options?credential_id=<id>` lists the zones, versions and plans, and the control planes on offer in `control_planes`, each with its replica count and monthly fee. A zone that takes no new cluster right now carries `unavailable_reason`, and a create there is refused.
   </Tab>
   <Tab title="CLI">
 
@@ -261,9 +261,38 @@ Ankra Cloud hands out a kubeconfig whose token expires eight hours after it is i
 
 Ankra labels the cluster in Ankra Cloud with `platform.ankra.io/managed-by=ankra-platform` and `platform.ankra.io/cluster-id=<cluster-id>`, so Ankra Cloud knows the platform already manages it.
 
-Ankra Cloud installs its own cloud controller manager and CSI driver in the cluster, so `LoadBalancer` Services get Ankra Cloud load balancers and persistent volumes use Ankra Cloud storage. Run `kubectl get storageclass` to see the classes Ankra Cloud installed and which one is the default; the storage tiers are described under [Cloud controller and storage](/guides/ankra-cloud-clusters#cloud-controller-and-storage). Ankra does not add a cloud-provider stack of its own.
+Ankra Cloud installs its own cloud controller manager and CSI driver in the cluster, so `LoadBalancer` Services get Ankra Cloud load balancers (IPv6 unless you ask for IPv4, see [Reaching a Service over IPv4](#reaching-a-service-over-ipv4)) and persistent volumes use Ankra Cloud storage. Run `kubectl get storageclass` to see the classes Ankra Cloud installed and which one is the default; the storage tiers are described under [Cloud controller and storage](/guides/ankra-cloud-clusters#cloud-controller-and-storage). Ankra does not add a cloud-provider stack of its own.
 
 Pods on different nodes reach each other through Cilium, which carries their traffic over the cluster's private network, and metrics-server answers `kubectl top`. A cluster keeps the network settings it was created with until its next Kubernetes upgrade, which applies the current ones.
+
+## Reaching a Service over IPv4
+
+On a cluster with a managed control plane, a `LoadBalancer` Service gets an Ankra Cloud load balancer with a public IPv6 address. It has no IPv4 address unless you ask for one, so visitors on IPv4-only networks cannot reach it. A [dev cluster](#dev-clusters) has no Ankra Cloud load balancer: k3s's bundled Traefik and ServiceLB answer on the server's own addresses, so the annotation below does nothing there, and IPv4 visitors reach it only when the server has a public IPv4 address.
+
+To give the load balancer a public IPv4 address as well, set the annotation when you create the Service:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  annotations:
+    load-balancer.ankra.cloud/ipv4: "true"
+spec:
+  type: LoadBalancer
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+```
+
+- The annotation is read only when the load balancer is created. Added to a Service that already has one, it changes nothing, and the Service gets an `ImmutableSetting` event. To apply it, recreate the Service. The load balancer then gets new addresses.
+- Each public IPv4 address is billed monthly. See [Kubernetes cloud controller manager](https://cloud.ankra.app/docs/kubernetes-ccm) in the Ankra Cloud documentation for every load balancer annotation and the price of an IPv4 address.
+- Allow a few minutes after the Service shows its address before the first request answers.
+
+The ingress controller of the cluster's networking stack also gets a load balancer with only an IPv6 address. When the cluster's domain is on Ankra Cloud DNS, Ankra publishes the hostnames under it through Ankra's edge by default, which answers on IPv4 too, so those sites need no IPv4 address. See [Hostnames over IPv4](/guides/ankra-cloud-clusters#hostnames-over-ipv4). A hostname outside that domain, such as your own domain, also reaches IPv4 visitors through Ankra's edge when it is a CNAME to a hostname under the cluster's domain and the Ingress names it in the annotation `external-dns.alpha.kubernetes.io/webhook-ankra-cloud-proxy-aliases`. Ankra sets that annotation for an application's own domain, see [Put an application on your own domain](/guides/use-your-own-domain#put-an-application-on-your-own-domain). Any other hostname outside that domain is reachable over IPv4 only from a load balancer created with `load-balancer.ankra.cloud/ipv4`.
 
 ## Restricting access to the Kubernetes API
 
@@ -276,20 +305,50 @@ Two things are always admitted, so they never go on the list:
 
 A firewall that is on with an empty list is therefore valid: nothing outside the cluster reaches the endpoint, and you keep working through Ankra.
 
-The firewall is a setting of the cluster in Ankra Cloud. In the [Ankra Cloud console](https://cloud.ankra.app), open the cluster and use the **API firewall** card: turn on **Restrict access to the listed networks**, list one network per line and choose **Save**. The console asks you to confirm before it restricts access.
+Set it when you create the cluster or change it on a running one. A dev cluster has no API firewall. A change needs the `clusters.write` permission.
 
-With the Ankra Cloud API, using an API token from the console:
+<Tabs>
+  <Tab title="Portal">
+    Open **Clusters → &lt;your cluster&gt; → Settings → Network** and use the **API firewall** card: turn on **Restrict access to the listed networks**, list one network per line and choose **Save**. The portal asks you to confirm before it restricts access. When you create a cluster, the same option is under **Advanced configuration**.
+  </Tab>
+  <Tab title="CLI">
+    <CliVersion since="0.113.0" command="cluster managed api-firewall" />
 
-```bash
-curl -X PUT "https://cloud.ankra.app/v1/kubernetes-clusters/<ankra-cloud-cluster-id>/api-firewall" \
-  -H "Authorization: Bearer $ANKRA_CLOUD_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"enabled": true, "allowed_networks": ["203.0.113.0/24", "2001:db8:1234::/48"]}'
-```
+    ```bash
+    ankra cluster managed api-firewall set my-cluster --enabled=true \
+      --allowed-network 203.0.113.0/24 --allowed-network 2001:db8:1234::/48
+    ankra cluster managed api-firewall get my-cluster
+    ankra cluster managed api-firewall set my-cluster --enabled=false
+    ```
 
-The answer is the cluster, with the `api_firewall` it now has. Over the Ankra Cloud MCP server the same call is `replace_kubernetes_cluster_api_firewall`, and `create_kubernetes_cluster` takes an `api_firewall`, so a new cluster starts with it on. The Ankra portal, the `ankra` CLI and Terraform do not set the firewall.
+    The command asks before it turns the firewall on or narrows the list; `--yes` answers for you. `ankra cluster managed create` takes `--api-firewall` and `--api-allowed-network`, so a new cluster starts with it on.
+  </Tab>
+  <Tab title="API">
+    ```bash
+    curl -X PUT https://platform.ankra.app/api/v1/clusters/managed/ankracloud_k8s/<cluster-id>/api-firewall \
+      -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"enabled": true, "allowed_networks": ["203.0.113.0/24", "2001:db8:1234::/48"]}'
+    ```
 
-`<ankra-cloud-cluster-id>` is the cluster's id in Ankra Cloud, which is not its id in Ankra. `GET /v1/kubernetes-clusters` lists your clusters there, and one Ankra created carries the label `platform.ankra.io/cluster-id` with its Ankra id.
+    The answer carries the cluster's `cluster_id` and the `api_firewall` it now has, and `GET .../status` reports it. At create, put the same object in `ankracloud_k8s.api_firewall`.
+  </Tab>
+  <Tab title="MCP and Ask Ankra">
+    The `replace_managed_cluster_api_firewall` tool changes it on a running cluster, and `create_managed_cluster` takes `api_firewall` in its `ankracloud_k8s` options.
+  </Tab>
+  <Tab title="Ankra Cloud">
+    In the [Ankra Cloud console](https://cloud.ankra.app), open the cluster and use the **API firewall** card. With the Ankra Cloud API, using an API token from the console:
+
+    ```bash
+    curl -X PUT "https://cloud.ankra.app/v1/kubernetes-clusters/<ankra-cloud-cluster-id>/api-firewall" \
+      -H "Authorization: Bearer $ANKRA_CLOUD_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"enabled": true, "allowed_networks": ["203.0.113.0/24", "2001:db8:1234::/48"]}'
+    ```
+
+    Over the Ankra Cloud MCP server the same call is `replace_kubernetes_cluster_api_firewall`, and `create_kubernetes_cluster` takes an `api_firewall`. `<ankra-cloud-cluster-id>` is the cluster's id in Ankra Cloud, which is not its id in Ankra. `GET /v1/kubernetes-clusters` lists your clusters there, and one Ankra created carries the label `platform.ankra.io/cluster-id` with its Ankra id.
+  </Tab>
+</Tabs>
 
 | Rule | Value |
 |------|-------|
