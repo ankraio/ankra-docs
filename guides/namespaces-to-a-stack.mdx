@@ -1,0 +1,190 @@
+---
+title: Namespaces to a Stack
+description: Read what runs in chosen namespaces, see how each object would become part of a Stack, and generate stack profiles that launch the same workloads on another cluster.
+---
+
+import { CliVersion } from "/snippets/cli-version.jsx";
+
+Workloads installed with plain `helm install` or `kubectl apply` run on a connected cluster without Ankra knowing what belongs together. Namespaces to a Stack reads the namespaces you choose and answers, in four steps, how what runs in them would become Ankra Stacks:
+
+1. **The inventory** gives every object one verdict, with the evidence for it.
+2. **The relationship map** draws how the objects depend on each other, suggests the Stacks, and lists the questions it cannot decide alone.
+3. **The plan** shows exactly what each suggested Stack would hold.
+4. **The stack profiles** write one profile draft per Stack, so the same workloads can be launched on another cluster.
+
+The first three steps only read. None of the four changes anything on the cluster you read: the workloads keep running as they are, and the profiles are for other clusters. Namespaces to a Stack is served over the [API](/api-reference), the [MCP server](/platform/mcp-tools) and the CLI; it has no page in the portal.
+
+## Before you start
+
+- **The cluster is connected and its agent is online.** Objects are read live through the [Ankra agent](/concepts/cluster-agent). An offline cluster, or one with no agent, is refused with the same errors as the cluster's other Kubernetes reads.
+- **Your role holds `kubernetes.read` on the cluster.** Every step needs it. Generating stack profiles also needs `profiles.write`. See [Roles and Access](/guides/roles-and-access).
+- **An API token restricted to a list of scopes** needs `kubernetes.read` in that list, and `profiles.write` for the profile step. A token whose list leaves one out is refused before anything is read.
+- **Over MCP**, the three reads need a token with `mcp:read`, and generating stack profiles needs `mcp:write`.
+- **The Ankra CLI**, for the inventory:
+
+<CliVersion since="0.109.0" />
+
+```bash
+ankra org current
+```
+
+## 1. Read the inventory
+
+Name between 1 and 20 namespaces:
+
+<CodeGroup>
+```bash CLI
+ankra cluster inventory my-cluster --namespace shop --namespace billing
+```
+
+```bash cURL
+curl -sS -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+  "https://platform.ankra.app/api/v1/clusters/<cluster-id>/namespace-inventory?namespace=shop&namespace=billing"
+```
+</CodeGroup>
+
+Over MCP the tool is `get_namespace_inventory`, with the namespaces in `namespaces`.
+
+The CLI prints the count per verdict first, then the objects grouped by verdict with the evidence for each, then the namespaces' Helm releases. `-o json` prints the whole answer.
+
+Each object gets exactly one verdict. When several rules match an object, the first one in this order decides, and the evidence lists every rule that matched:
+
+| Verdict | What it means | How it travels |
+|---|---|---|
+| `managed` | A Stack already manages it, Ankra made it, or the Helm release that installed it carries Ankra's ownership marker | Already under Ankra |
+| `other_owner` | Another tool owns it: Flux, Argo CD, OLM, the Helm controller of k3s and RKE2, or an owner reference or `app.kubernetes.io/managed-by` label Ankra does not recognise | Not carried: carrying it would give what it deploys two owners |
+| `data` | A PersistentVolumeClaim, or a CloudNativePG or Percona database | As a manifest, or with the workload that makes it. Its data is not carried: the claim or database is made again, empty |
+| `part_of_release` | Helm's own ownership metadata names a live Helm release | With its release, as an add-on |
+| `generated` | Another object made it (an owner reference), or a known producer did: Helm's release records, service-account tokens, cert-manager and CloudNativePG Secrets, `kube-root-ca.crt`, the `default` ServiceAccount and Endpoints | Not carried: the target cluster makes its own |
+| `secret` | A Secret no rule above explains | As a secret: by its key names, never its values |
+| `shared` | The cluster-wide CustomResourceDefinition of a custom resource in the namespaces | Not carried: the operator or chart that brings it must be in place first, and the map asks about it |
+| `loose` | Nothing claims it: it was applied by hand | As a manifest |
+
+`carried` says whether a Stack would carry the object, and `reason` says why not when it would not. A `loose` Pod with no owner, a finished Job and a Helm hook that no live release answers to are listed and not carried, because applying them again would run them again.
+
+`not_read` names every type that could not be read, with the namespaces and the reason, so a type in `not_read` is unknown, not empty. A listing the agent did not answer in time is named there too, and so are Events, which are never read. When the cluster's Stacks could not be read, `not_read` says so and every object notes that a Stack may still declare it.
+
+Every other type is read live. Secrets are read from the copy Ankra keeps in sync, which holds their key names and a digest of each value, never the values. `read_from_stored_copy` says so and when that copy last listed every Secret. A Secret is shown by its key names only. CustomResourceDefinitions are also read from that copy.
+
+### Read a large inventory in pages
+
+The answer holds up to 1,000 objects by default, and `limit` asks for up to 5,000. `summary` and `total_objects` always count every object. When `truncated` is `true`, read the next page with the same `namespace` parameters and the answer's `continue` value. Every page is cut from the first page's read, which Ankra holds for 15 minutes, so the pages add up to one read; after that, a `continue` value is refused and the read starts again from the first page.
+
+`ankra cluster inventory` reads every page for you (`--page-size` sets the page size). `get_namespace_inventory` answers 200 objects per page by default and at most 1,000.
+
+## 2. Read the relationship map
+
+The map reads the same objects with the same verdicts and answers how they would become Stacks:
+
+```bash
+curl -sS -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+  "https://platform.ankra.app/api/v1/clusters/<cluster-id>/namespace-stack-map?namespace=shop&namespace=billing"
+```
+
+Over MCP the tool is `get_namespace_stack_map`. The CLI has no command for the map.
+
+The answer has four parts:
+
+- **`stacks`** are the suggested Stacks. A Helm release becomes an add-on and every other carried object a manifest of its own. Each member lists its parents in the shape a Stack takes them, with the relationships that put each parent there, and Ankra checks the order with the same rules it uses when you create a Stack before it answers. An operator whose definitions other Stacks' custom resources need, and a namespace several Stacks share, are suggested as a platform Stack in an earlier deploy wave.
+- **`groups`** are the products: the objects tied together, the links that tie them in plain words, and the objects of the group that do not travel, with why.
+- **`questions`** are what the map cannot decide alone: a reference to an object in a namespace you did not choose, a cluster-wide dependency such as a CustomResourceDefinition, a type that was not read, a dependency that is not carried, an existing Stack whose deploy wave could not be read, or an order it had to break. Each question has the answer the map assumed for its order (`proposed`) and the answers it offers (`choices`).
+- **`nodes`** and **`edges`** are the object graph. Every edge has its kind, the field or label it was read from, what was seen, and how sure it is: `certain` (a field whose meaning Kubernetes or the owning tool defines, or a selector that matches), `declared` (a label the author set to say two objects belong together) or `inferred` (a name found in configuration, a reference-shaped field of a custom resource Ankra does not know, or an operator matched to its definitions by name).
+
+Configuration is searched only for the names of other objects, such as a Service's DNS name. The map returns no Secret value and no configuration value.
+
+Pass `stack=<name>` to narrow the answer to one suggested Stack; `summary` still counts the whole map. `include_graph=false` leaves the nodes and edges out. `get_namespace_stack_map` leaves them out unless you pass `include_graph: true`.
+
+The map is drawn whole, so it refuses a selection of more than 5,000 objects rather than drawing part of it. Map fewer namespaces at a time.
+
+{/* TODO(ankra-ekcw03): steps 3 and 4 describe cluster#8002 (the Stack plan and the stack profile output), which is not merged yet. Check both against the merged code, including the fix of ankra-ekcw03.52 (plan_digest moving with a Lease) and the 409 rows below, and remove this comment before this page merges. */}
+
+## 3. Make the plan
+
+The plan makes the suggested Stacks concrete before anything is written:
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"namespaces": ["shop", "billing"]}' \
+  https://platform.ankra.app/api/v1/clusters/<cluster-id>/namespace-stack-plan
+```
+
+Over MCP the tool is `get_namespace_stack_plan`. Pass `stacks` to plan only some of the suggested Stacks, by the names the map gives them.
+
+Beyond what the map reads, the plan reads each Helm release a Stack adopts whole (its chart, chart version and the values it was installed with), each namespace's labels and annotations, and each carried object other than a Secret whole. It answers:
+
+- **`stacks`**, each with its deploy wave, its add-ons (chart, version, the connected Helm registry the chart comes from, and the values) and its manifests with their content and parents.
+- **`secrets`**: every place a secret sits, and where its value is read. The plan holds no secret value: each one is a `${NAMESPACE_STACK_SECRET:<id>}` placeholder. That covers every key of a Secret, every release value Ankra hides from someone who may not reveal secrets, and every other value that looks like a credential, such as a known provider's key, a URL with a password or a private key.
+- **`parameters`**: literal hostnames, storage classes, ingress classes and cluster issuers, each with an `id` and every place it was found. None is applied until you accept it.
+- **`questions`**: what the plan cannot decide alone, such as where a chart comes from when no connected registry, or more than one, offers it at that version, or a release that is failed or pending. A question with `blocking` set holds the plan back, and `ready` stays `false` until every blocking question is answered.
+- **`not_carried`**: every object no Stack carries, with its verdict and why.
+
+Each question's `choices` say how it is answered. A `chart_source` question is answered in `answers.chart_sources`, or by connecting a registry that offers the chart. A `release_not_deployed` question is answered in `answers.releases`. A question about a Stack you did not plan is answered by adding that Stack to `stacks`, and one about something that could not be read by making the plan again. Accept parameters in `answers.parameters`, then make the plan again:
+
+```json
+{
+  "namespaces": ["shop", "billing"],
+  "answers": {
+    "chart_sources": {
+      "shop/cache": { "registry_name": "my-registry", "registry_url": "https://charts.example.com" }
+    },
+    "releases": { "billing/old-worker": "leave_out" },
+    "parameters": ["<parameter-id>"]
+  }
+}
+```
+
+Name a Helm registry connected to the organisation as a chart source; see [Helm Registries](/guides/registries). `releases` takes `carry` or `leave_out`. Keep the `plan_digest` of the plan you reviewed: the next step needs it.
+
+## 4. Generate stack profiles
+
+Send the same namespaces, `stacks` and `answers` as the plan you reviewed, with its `plan_digest`:
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"namespaces": ["shop", "billing"], "plan_digest": "<plan-digest>"}' \
+  https://platform.ankra.app/api/v1/clusters/<cluster-id>/namespace-stack-profiles
+```
+
+Over MCP the tool is `create_stack_profiles_from_namespaces`.
+
+Ankra makes the plan again and refuses it unless it is the plan you reviewed and it is ready. It then writes one [stack profile](/concepts/stack-profiles) draft per Stack:
+
+- Every secret becomes a required secret launch input of the profile. The source cluster's secret values are never copied.
+- Every accepted parameter that defines a Stack variable becomes a launch input that defaults to the value it replaced.
+- A draft is named after its Stack unless `profile_names` names it. When the organisation already has a profile of that name, the draft becomes the candidate for its next version.
+- A profile holds one Stack, so a member's wait for a member of another Stack is left out of it and listed in `waits_outside`.
+- Data in volumes and databases is not copied: a profile makes each claim or database again, empty. Move the data with a [backup](/guides/backups).
+
+The answer has one entry per Stack: `created` with its `draft_id`, its `parameters` (the launch inputs) and warnings, and `existing_profile_id` when the draft is the next version of a profile, or `refused` with the reason, for example when a draft of that name is already open. Nothing is published and nothing is deployed. Review each draft and publish it in the profile builder or from the CLI:
+
+```bash
+ankra stack-profiles drafts get <draft-id>
+ankra stack-profiles drafts publish <draft-id>
+```
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Namespaces in one read | 1 to 20 |
+| Objects per inventory page | 1,000 by default, up to 5,000 (`get_namespace_inventory`: 200 by default, up to 1,000) |
+| How long the pages of one inventory read can be read | 15 minutes from its first page |
+| Objects one map, plan or profile request reads | 5,000; more is refused |
+| Objects of one type in one namespace | 5,000; more puts the type in `not_read` |
+| Helm releases in one namespace | 256; a namespace that answers 256 is named in `not_read`, since it may hold more |
+
+## Troubleshooting
+
+| Answer | Why | What to do |
+|---|---|---|
+| `404` `Not Found` on every route, and the tools are not offered | Namespaces to a Stack is not available to your organisation | [Contact support](/platform/support) |
+| `403` naming `kubernetes.read`, or `You need profiles.write permission to modify stack profiles.` | Your role, or your token's list of scopes, does not hold `kubernetes.read` on this cluster, or `profiles.write` | Ask an organisation admin; see [Why was I refused?](/guides/why-was-i-refused) |
+| `422` `The inventory of the chosen namespaces is too large to hold between pages` | The read spans several pages and is too large to hold for them | Read fewer namespaces at a time, or ask for a `limit` that covers every object |
+| `409` `The inventory this cursor continues is no longer held` | More than 15 minutes passed since the first page | Read the inventory again from the first page |
+| `422` `The continue cursor is not valid for this inventory.` | The request names other namespaces, or another cluster, than the read the cursor continues | Send the same `namespace` parameters as the first page |
+| `503` with `INVENTORY_PAGES_NOT_HELD` | A read that spans several pages cannot be held right now | Ask for a larger `limit`, or read again shortly |
+| `422` `The chosen namespaces hold ... objects, and one map draws at most 5000` | The selection holds more than 5,000 objects | Map fewer namespaces at a time |
+| `409` `The plan is not the one you reviewed` | What runs in the namespaces, your answers or the organisation's registries changed since you read the plan | Read the plan again, review it, and generate from its new `plan_digest` |
+| `409` `The plan has open questions` | A blocking question is not answered | Answer it in `answers`, read the plan again and generate from its `plan_digest` |
