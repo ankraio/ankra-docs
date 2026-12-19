@@ -6,10 +6,11 @@ description: Skip the stages a change cannot reach, let the newest commit win, b
 
 import { CliVersion } from "/snippets/cli-version.jsx";
 
-The fastest step is the one that does not run. Ankra Pipelines gives you five ways to skip work, and each one is built to fail safe. When Ankra cannot prove a skip is safe, the stage runs.
+The fastest step is the one that does not run. Ankra Pipelines gives you six ways to skip work, and each one is built to fail safe. When Ankra cannot prove a skip is safe, the stage runs.
 
 | Technique | What it saves | Where it is set |
 |---|---|---|
+| [Automatic: `changes: auto`](#automatic-changes-auto) | Every test, lint and audit stage a change does not reach, with no filter written | `changes: auto` on the pipeline |
 | [Path filters](#run-only-what-a-change-touches) | Stages whose files did not change | `paths:` and `when.paths` on a stage, `on.<event>.paths` on the pipeline |
 | [Dependency graph](#follow-the-imports-affected) | Tests a change cannot reach through imports | `affected:` on a stage |
 | [Newest commit wins](#newest-commit-wins) | Runs for commits that were already superseded | `concurrency` |
@@ -37,6 +38,76 @@ flowchart TD
 ```
 
 The rule at every branch is the same: a file Ankra could not see is not a file that did not change. An unreadable diff, a change of more than 300 files, a created branch or a force push all mean "run it", and the run's `paths_unverified` records why.
+
+## Automatic: `changes: auto`
+
+With `changes: auto`, you write no filters. For every `run` stage without a filter of its own, Ankra reads what the stage's script reads and runs the stage only when a change reaches it. In a monorepo, a frontend-only pull request runs the frontend stages and leaves the API and agent tests out.
+
+```yaml
+apiVersion: ankra.io/v1
+kind: Pipeline
+metadata:
+  name: cloud
+changes: auto            # auto | manual (the default) | all
+stages:
+  - name: checkout
+    kind: checkout
+  - name: api
+    kind: run
+    needs: [checkout]
+    run: bash ci/api-test.sh              # the script does: cd api && go test ./...
+  - name: console
+    kind: run
+    needs: [checkout]
+    run: make PNPM="corepack pnpm" console-test
+  - name: smoke
+    kind: run
+    needs: [checkout]
+    changes: all                           # never inferred: runs on every change
+    run: ./smoke.sh
+```
+
+**What Ankra reads.** The run's checkout reads the inputs from the commit it checked out:
+
+- the stage's `working_directory`, and every directory a `cd`, `pushd`, `make -C`, `pnpm --dir` or `cargo --manifest-path` moves to
+- the Makefile targets the stage builds, with their prerequisites, recipes and included Makefiles
+- the scripts in your repository that the stage runs or sources, and the scripts those run in turn
+- the `package.json` scripts of a pnpm, npm or yarn project the stage runs commands in
+- the Go and pnpm packages those directories import, through local `replace` directives and `workspace:` dependencies, the same graph as [`affected:`](#follow-the-imports-affected)
+- the files a stage's cache keys hash, and the files and directories named on its command lines
+
+A stage that needs another stage is read together with it, because it reads what that stage leaves in the workspace. The two run together or are left out together.
+
+**When the stage runs anyway.** Ankra runs the stage whenever it cannot narrow what the stage reads:
+
+- a tool runs in the repository root and names no narrower path (`go test ./...` at the root, `pnpm -r`, `syft scan dir:.`)
+- a `cd` to a directory the script computes, a command named by a variable, `eval`, or a script that is not in the repository
+- a Makefile target that only a pattern rule makes, or a prerequisite make computes
+- a change to `.ankra/` or to a root manifest, lockfile or toolchain pin (`go.work`, `package.json`, `pnpm-lock.yaml`, `Cargo.lock`, `.tool-versions`)
+- the change list could not be read in full, or the run is a [full run](#full-runs-set-the-filters-aside)
+
+**What auto does not infer.** A build, scan, gate, publish or deploy always runs. Skipping a build changes what your registry holds for the commit, so use `when.paths` on a component's chain. A run stage also keeps running when a build needs it, a gate requires it, another stage reads its outputs, or it needs a stage that runs on every change. The plan names the reason for each stage.
+
+**Manual always wins.** A stage that declares `paths:`, `affected:` or `when.paths`, or whose `if:` reads `event.changed_files`, keeps its own filter. A stage with `changes: all` runs on every change. Under a manual pipeline, `changes: auto` on one stage opts in just that stage.
+
+**Existing pipelines do not change.** A pipeline without the key is `manual` and plans exactly as before. Pipelines Ankra writes for you, converted from GitHub Actions, GitLab CI, CircleCI or Bitbucket, start as `changes: auto`. `changes: all` sets every path filter aside, like a [full run](#full-runs-set-the-filters-aside) on every event.
+
+**Why each stage runs or is skipped.** The run page shows the reason on each stage, and so does the dry run:
+
+```bash
+ankra pipeline validate --changed-file frontend/console/src/app.ts
+```
+
+```text
+    api (api, run) [auto: skipped: no change under ci/api-test.sh, api/]
+    console (console, run) [auto: runs: frontend/console/src/app.ts is under frontend/console/]
+  changes: auto
+    build-console: runs on every change, not inferred: it is a build, and skipping a build changes what the registry holds for this commit; put when.paths on it
+```
+
+A file your code opens by a path written in the code is invisible to the inference, for example a schema a test reads with `../docs/openapi.yaml`. For that stage, write `paths:` or `affected:`. That replaces inference for the stage.
+
+Pushes to the default branch follow your organisation's **full run on the default branch** setting, which runs everything when it is on. A merge train car plans against the combined changes of its batch.
 
 ## Run only what a change touches
 
