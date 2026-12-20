@@ -1,11 +1,11 @@
 ---
 title: Change a Managed NATS Service
-description: Resize a running managed NATS service or grow its storage, upgrade it, roll back an upgrade whose roll failed, change its password, and back it up.
+description: Resize a running managed NATS service or grow its storage, upgrade it, roll back an upgrade whose roll failed, give each application a user of its own, change its password, and back it up.
 ---
 
-A managed NATS service that Ankra runs in your cluster can change after setup: its storage, CPU and memory can be resized, it can be upgraded to a newer version of the `nats` package, and its password can be changed. From package 1.3.0 it is also backed up. Its number of servers cannot change.
+A managed NATS service that Ankra runs in your cluster can change after setup: its storage, CPU and memory can be resized, it can be upgraded to a newer version of the `nats` package, and its password can be changed. From package 1.3.0 it is also backed up, and from package 1.4.0 every application connected to it has a [user of its own](#users-of-their-own). Its number of servers cannot change.
 
-A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its streams and its connections. A resize and an upgrade keep its credentials too; a password change replaces the password of the `app` user, as [Change the password](#change-the-password) describes.
+A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its streams and its connections. A resize and an upgrade keep its credentials too, except that the upgrade to 1.4.0 gives each connected application a user of its own and later removes the shared user `app`, as [Upgrading an older service](#upgrading-an-older-service) describes; a password change replaces the password of `app`, as [Change the password](#change-the-password) describes.
 
 Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI resizes it from version 0.109.0, with `ankra services reconfigure`. The web app has no page for them yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its password changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
@@ -85,15 +85,16 @@ In both cases, ask for the `storage_gib` the service already has. Instead of ans
 
 ## Upgrade the service
 
-An upgrade moves the service to a newer version of the `nats` package. Package 1.3.0 runs NATS 2.15.3 from an image pinned by its digest, and is the first version that backs the service up. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+An upgrade moves the service to a newer version of the `nats` package. Package 1.3.0 runs NATS 2.15.3 from an image pinned by its digest, and is the first version that backs the service up. Package 1.4.0 is the first that gives each application a [user of its own](#users-of-their-own); what upgrading to it does to the applications connected then is under [Upgrading an older service](#upgrading-an-older-service). Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. Move a service on 1.2.0 or earlier to 1.3.0 first, naming it as `target_version_id`, and then to 1.4.0: leaving the version out would take it straight to 1.4.0, a move this page does not describe. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
 
 How far an upgrade may move NATS:
 
 - **A newer release of the same minor version**, such as 2.15.0 to 2.15.3, is upgraded in place and can be rolled back.
 - **A newer minor version** may move the JetStream store to a format an older NATS cannot read, so it is forward-only: it is prepared and confirmed only while the service has a complete restore point younger than 24 hours, and once the server ran the new version it is not rolled back. The restore point is the way back.
 - **Another major version** is refused in place.
+- **The move from 1.3.0 to 1.4.0** keeps NATS 2.15.3 and leaves the streams where they are on the volume. A review does not move the service back to 1.3.0 afterwards. Ankra takes no restore point first: take one before you confirm if you want the stored messages as they were to return to. Restoring it brings back the messages, not package 1.3.0. See [Upgrading an older service](#upgrading-an-older-service).
 
-The review shows the package version, profile version and NATS image the service moves from and to, the changelog between them, what happens to the running server, the applications connected, and the stack's backup policy. The server restarts once onto the new image; its clients reconnect once it is back. No backup is taken first.
+The review shows the package version, profile version and NATS image the service moves from and to, the changelog between them, what happens to the running server, the applications connected, and the stack's backup policy. The server restarts once, onto the new image where the version changes it; its clients reconnect once it is back. No backup is taken first.
 
 Upgrading a service from package 1.2.0 or earlier to 1.3.0 decides its backups as setting up a new service would, and the upgrade review's `plan.protection` says which: backed up into the organisation's verified backup vault, or the reason it is not.
 
@@ -120,7 +121,7 @@ Upgrading a service from package 1.2.0 or earlier to 1.3.0 decides its backups a
 
 ### Roll back an upgrade whose roll failed
 
-The roll of an upgrade failed when its deployment failed or was cancelled, or when the deployment succeeded and the NATS server was still not ready on the new image within its start window. Ankra reads the server itself, because a deployment that succeeded is not proof it moved. While the roll stands as failed, prepare an upgrade again back to the version the service ran before, naming it as `target_version_id` (`plan.from.package_version_id` in the review of the upgrade that failed). The review then carries `plan.rollback: true`. A rollback does not restore data: the service keeps its streams as they are.
+The roll of an upgrade failed when its deployment failed or was cancelled, or when the deployment succeeded and the NATS server was still not ready on the new image within its start window. An upgrade from 1.3.0 to 1.4.0 is the exception: a review that rolls it back is refused. See [If the upgrade to 1.4.0 fails](#if-the-upgrade-to-1-4-0-fails). Ankra reads the server itself, because a deployment that succeeded is not proof it moved. While the roll stands as failed, prepare an upgrade again back to the version the service ran before, naming it as `target_version_id` (`plan.from.package_version_id` in the review of the upgrade that failed). The review then carries `plan.rollback: true`. A rollback does not restore data: the service keeps its streams as they are.
 
 ---
 
@@ -132,13 +133,70 @@ The copy is taken while NATS runs, without pausing it. When it is restored, JetS
 
 ---
 
+## Users of their own
+
+From package 1.4.0, every application you connect to the service gets a NATS user of its own. Ankra can switch that user off for this application alone, and no application's user can administer the server, the account or the cluster.
+
+By default the user is in an account named `shared`, with every other application connected to the service. The applications there use it as one NATS account: they exchange messages (publish and subscribe, request and reply), share JetStream, and each can create, change and delete the streams and consumers there, its own and the others'. What a user may do:
+
+| An application's user | By default | Restricted (`manages_streams` set to `false`) |
+| --- | --- | --- |
+| Publish, subscribe, request and reply | Yes | Yes |
+| Create streams, consumers, key-value and object stores, and use them | Yes | Yes |
+| Update, delete or purge a stream, delete a message, delete or reset a consumer, restore a stream | Yes | No |
+| Administer JetStream, the server or the account (leader changes, peer removal, account purge, `$SYS` subjects) | No | No |
+
+A restricted user suits an application that only reads and writes messages, so that it cannot remove streams other applications depend on. Common client calls change or purge a stream and fail for it:
+
+| Call (nats.go; other clients have the same calls) | Restricted user |
+| --- | --- |
+| `CreateStream`, `AddStream`, also again with the same configuration | Works |
+| `CreateOrUpdateStream`, `UpdateStream` | Fails |
+| `CreateOrUpdateKeyValue`, `UpdateKeyValue` | Fails |
+| Key-value `Put`, `Get`, `Delete` of a key | Works |
+| Listing key-value keys or their history, and listing objects (`Keys`, `History`, object-store `List`) | Returns the answer, but only after waiting for the client's timeout: the client deletes the consumer it made for the listing, which is refused |
+| Object store `Put` of a new name, `Get` | Works |
+| Object store `Put` of a name that exists | Stores the new object, but waits for the client's timeout, because the purge of the old object's chunks is refused: they stay in the stream and take its space. nats.go's older `nats.JetStreamContext` API then returns that timeout as an error, although the object is stored |
+| Object store `Delete` | Deletes the object, then returns a timeout: the purge of its chunks is refused, so they stay in the stream and take its space |
+| `DeleteStream`, `PurgeStream`, `DeleteMsg`, `DeleteConsumer`, key-value `PurgeDeletes` | Fails |
+| `Unsubscribe` or `Drain` of a legacy `js.Subscribe` subscription whose consumer nats.go created, which deletes that consumer | Fails |
+
+A call that fails gets no answer, so it looks like a slow or unreachable service rather than a refusal: the client waits until its timeout and reports `context deadline exceeded` (with the nats CLI, for example, `could not edit Stream ORDERS: context deadline exceeded`). The refusal itself, `Permissions Violation for Publish to "$JS.API.STREAM.UPDATE.<stream>"`, appears only in the client library's asynchronous error handler and the server's log. When an application on a restricted user times out on one of these calls, connect it again with `manages_streams` set to `true`.
+
+Sharing an account also lets every application there do these things to the others, whatever their users may do:
+
+- **Take messages from another application's durable consumer.** An application can pull and acknowledge messages from another's consumer, which that consumer then does not deliver.
+- **Change another application's durable consumer.** Creating and updating a consumer is one request, so an application can change another's consumer, for example its filter, or pause it. On a stream with interest retention a changed filter drops the messages only that consumer wanted.
+- **Consume a work-queue stream's messages.** A message one application takes from a work queue is gone for the others.
+- **Send a rollup** to a stream that allows rollups, such as a key-value bucket, which removes the older messages it replaces.
+
+To keep an application's subjects and streams where no other application can reach them, connect it with an account of its own (`account` set to `own`). That application then exchanges no messages through the service with any other. An application in an account of its own can join `shared` later, by connecting it again with `account` set to `shared`; the streams it had in its own account stay behind on the volume, where it no longer reaches them, so copy them first if it needs them. An application in `shared`, including one still connecting as `app`, does not move to an account of its own: disconnect it and connect it again with `account` set to `own`.
+
+- **Connecting.** `NATS_USER` and `NATS_PASSWORD` carry the application's own user, from a Secret generated for it in the cluster (`nats-user-<suffix>` in the service's namespace); Ankra never sees the password. Choose with `account` (`shared`, the default, or `own`) and `manages_streams` (`true`, the default, or `false`) when you connect it. Connecting it again changes `manages_streams`, and moves it from an account of its own into `shared`, and keeps each choice the connect leaves out; connecting an application in `shared` again with `account` set to `own` is refused, so disconnect it first. A changed choice reaches the running application without a deploy, usually within two minutes: the server reloads the user, and clients of a user that moved account reconnect into the new one. An application that still logs in as `app`, such as one connected before an upgrade and not deployed since, is restricted only once its next deploy moves it to its own user, and fully only once `app` is gone or its password is changed. A connect that names a `credential` is refused wherever the application gets a user of its own. The application's deploys deliver the user once the NATS server has loaded it, which it does without a restart, normally within two minutes of connecting.
+- **Disconnecting.** Ankra switches the user off on the server, which disconnects every client still logged in as it, and then removes the user and its Secret: see [Disconnect an application from a managed service](/guides/disconnect-an-application-from-a-managed-service). The application's streams stay on the service's volume: in `shared` for the applications there, or in its own account, which it finds again if it is connected again in the same namespace with an account of its own.
+- **Passwords.** The server reads the users' passwords in clear from the Secret `nats-accounts` in the service's namespace, which is mounted only in the server's pod. Anyone who can read Secrets in that namespace can read every application's password there, as they can in the users' own Secrets.
+- **The cluster.** A user of its own needs the [native deployment engine](/concepts/deployment-engines) and a cluster agent that runs a command in a pod (2.1.1166 or later). On a cluster without them the application connects as the shared user `app`, in the account `shared`, and the service keeps `app` for it; a connect that names `account` or `manages_streams` there is refused with the reason, since `app` may do everything in `shared`. Once the cluster has them, Ankra gives the application a user of its own in `shared`, which it uses from its next deploy.
+- **Readiness.** The service's readiness check connects as a user of its own, `ankra-canary`, in an account of its own with room for one small stream, from its Secret `nats-canary`. While an upgrade to 1.4.0 is still being deployed it connects as `app`.
+
+### Upgrading an older service
+
+An upgrade from 1.3.0 to 1.4.0 restarts the NATS server once, and its clients reconnect. The streams the service holds are served in an account named `shared`, from where they are on the volume; nothing is moved or deleted and every stored message is kept. The applications connected then keep connecting as `app`, with the same subjects and streams. Each of them gets a user of its own in the account `shared`, which manages streams as `app` did and which it uses from its next deploy; connect it again with `manages_streams` set to `false` to restrict it, which takes effect from its next deploy, and fully once `app` is gone. Applications connected after the upgrade join `shared` too and manage streams the same way, so they exchange messages with the ones connected before, unless you connect them restricted or with an account of their own. Ankra removes `app` once nothing has connected as it for a day, every application connected then uses its own user, which takes a deploy after the upgrade, and the service's client port admits only the namespaces of its connected applications. The server must have run for a full day without a restart, and its record of closed connections must reach back that far, so a cluster that is stopped every night never removes `app`, and a very busy server may not: change the password of `app` there once every application uses its own user. A namespace you added to `client_sources` by hand, one you kept with `keep_network_access` when you disconnected an application, or a client port open to every namespace keeps `app`, since a client of `app` could run there. Ankra reads only the service's own client port settings, so a client you let in with a NetworkPolicy of your own, such as one on another cluster, does not keep `app`: it loses its login once nothing has connected as `app` for a day. The review says what happens to the streams and the applications' users, and that Ankra removes `app` once no application connects with it; the conditions above are the ones that keep `app`.
+
+Until Ankra removes `app`, an application that connected as `app`, before the upgrade or while the cluster could not carry users of their own, can still log in as `app` with the password its running pods, or earlier copies of its connection Secret, hold. Disconnecting it switches off its own user, not `app`. The review says so for an application that has not been disconnected and connected again since; for one that has, it can say that no rotation is needed although `app` still works. Whatever the review says, [change the password](#change-the-password) of `app` to cut such an application off before Ankra removes it.
+
+A review does not move the service back to 1.3.0, which has none of the applications' own users. Ankra takes no restore point before the upgrade. Take one first if you want the stored messages as they were to return to, with `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`: restoring it brings back the stored messages as they were then, and leaves the service on 1.4.0.
+
+### If the upgrade to 1.4.0 fails
+
+When the new server does not become ready in time, the cluster puts the 1.3.0 server back on its own once the deployment's wait has run out, which is 10 minutes unless the add-on sets another. The service is unavailable while the new server waits and the old one starts. The 1.3.0 server serves the same streams, with every message stored so far, and the applications keep connecting as `app`. The upgrade's deployment shows as failed. Find out why the new server was not ready from the service's health and the events in its namespace, and deploy the service's stack again once the cause is gone: that finishes the upgrade, and the messages stored in between are kept.
+
 ## Change the password
 
-Rotating changes the password of `app`, the user every application connected to the service authenticates as, which the service keeps in the Secret `nats-credentials`. Ankra raises the service's credential generation by one, and the next deploy generates a new password in the cluster, writes it into that Secret, and restarts the NATS server once onto it. The password the servers use to reach each other is kept. Ankra never sees, stores or logs the password. A service that runs package 1.2.0 or earlier is refused, with a sentence that says so: [upgrade it](#upgrade-the-service) to 1.3.0 first, which keeps its password, and then change the password. A password change never upgrades the service itself.
+Rotating changes the password of `app`, the shared user, which the service keeps in the Secret `nats-credentials`. Before package 1.4.0 every application authenticates as `app`. From 1.4.0 only some do: the applications connected before the upgrade until their next deploy, and the applications on a cluster that cannot carry a user of their own, for as long as they are connected. Once Ankra has removed `app` from a 1.4.0 service, rotating changes a password nothing logs in with and still restarts the server, so there is nothing to gain from it. Ankra raises the service's credential generation by one, and the next deploy generates a new password in the cluster, writes it into that Secret, and restarts the NATS server once onto it. The password the servers use to reach each other is kept. Ankra never sees, stores or logs the password. A service that runs package 1.2.0 or earlier is refused, with a sentence that says so: [upgrade it](#upgrade-the-service) to 1.3.0 first, which keeps its password, and then change the password. A password change never upgrades the service itself. An application with a [user of its own](#users-of-their-own) keeps its password, but is disconnected while the server restarts, like every other client. Ankra cannot change one application's own password yet. Disconnecting the application and connecting it again in the same namespace gives it a new user with a new password, in the account you connect it to: in `shared`, the default, it finds the account's streams as before, and in an account of its own it finds the streams it had there. An application that moves between `shared` and an account of its own, in either direction, leaves its streams behind; copy them first if it needs them, for example with `nats stream backup` and `nats stream restore`.
 
 A password change also needs `applications.deploy` and `clusters.operate` on the cluster of every connected application environment, not only on the service's cluster.
 
-Every connected application is affected, and the review names each one. Its clients are disconnected when the server restarts and are refused with the old password when they reconnect. Its next deploy copies the new password into its connection and rolls the pods that read it, so deploy each one once you have confirmed. There is no period in which both passwords work. A copy of the password made by hand stops working too.
+An application that connects as `app` is affected, and the review names every connected application and whether the change breaks it. Its clients are disconnected when the server restarts and are refused with the old password when they reconnect. Its next deploy copies the new password into its connection and rolls the pods that read it, so deploy each one once you have confirmed. There is no period in which both passwords work. A copy of the password made by hand stops working too.
 
 <Tabs>
   <Tab title="API">
