@@ -12,6 +12,8 @@ Workloads installed with plain `helm install` or `kubectl apply` run on a connec
 3. **The plan** shows exactly what each suggested Stack would hold.
 4. **The stack profiles** write one profile draft per Stack, so the same workloads can be launched on another cluster.
 
+You then publish the drafts and [launch the profiles on the other cluster](#5-launch-the-profiles-on-another-cluster), in order.
+
 The first three steps only read. None of the four changes anything on the cluster you read: the workloads keep running as they are, and the profiles are for other clusters. Namespaces to a Stack is served over the [API](/api-reference), the [MCP server](/platform/mcp-tools) and the CLI; it has no page in the portal.
 
 ## Before you start
@@ -20,7 +22,7 @@ The first three steps only read. None of the four changes anything on the cluste
 - **Your role holds `kubernetes.read` on the cluster.** Every step needs it. Generating stack profiles also needs `profiles.write`. See [Roles and Access](/guides/roles-and-access).
 - **An API token restricted to a list of scopes** needs `kubernetes.read` in that list, and `profiles.write` for the profile step. A token whose list leaves one out is refused before anything is read.
 - **Over MCP**, the three reads need a token with `mcp:read`, and generating stack profiles needs `mcp:write`.
-- **The Ankra CLI**, for the inventory:
+- **The Ankra CLI**, for the inventory and to publish and launch the profiles:
 
 {/* TODO(ankra-ekcw03): set since to the ankra-cli release cut at go-live, the first that lists `ankra cluster inventory` in help. */}
 <CliVersion since="0.0.0-GO-LIVE-RELEASE" />
@@ -52,9 +54,9 @@ Each object gets exactly one verdict. When several rules match an object, the fi
 
 | Verdict | What it means | How it travels |
 |---|---|---|
-| `managed` | A Stack already manages it, Ankra made it, or the Helm release that installed it carries Ankra's ownership marker | Already under Ankra |
+| `managed` | A Stack already manages it, Ankra made it, or the Helm release that installed it carries Ankra's ownership marker. Ankra's registry pull Secret, `ankra-registry-pull`, is one Ankra made | Already under Ankra, so not carried. The target cluster gets its own pull Secret from Ankra |
 | `other_owner` | Another tool owns it: Flux, Argo CD, OLM, the Helm controller of k3s and RKE2, or an owner reference or `app.kubernetes.io/managed-by` label Ankra does not recognise | Not carried: carrying it would give what it deploys two owners |
-| `data` | A PersistentVolumeClaim, or a CloudNativePG or Percona database | As a manifest, or with the workload that makes it. Its data is not carried: the claim or database is made again, empty |
+| `data` | A PersistentVolumeClaim, or a CloudNativePG or Percona database | With the add-on of the Helm release whose chart makes it, with the object that makes it, or else as a manifest. Its data is not carried: the claim or database is made again, empty |
 | `part_of_release` | Helm's own ownership metadata names a live Helm release | With its release, as an add-on |
 | `generated` | Another object made it (an owner reference), or a known producer did: Helm's release records, service-account tokens, cert-manager and CloudNativePG Secrets, `kube-root-ca.crt`, the `default` ServiceAccount, Endpoints, and what the control plane makes for itself, such as the `kubernetes` Service in `default` | Not carried: the target cluster makes its own |
 | `secret` | A Secret no rule above explains | As a secret: by its key names, never its values |
@@ -86,7 +88,7 @@ Over MCP the tool is `get_namespace_stack_map`. The CLI has no command for the m
 
 The answer has four parts:
 
-- **`stacks`** are the suggested Stacks. A Helm release becomes an add-on and every other carried object a manifest of its own. Each member lists its parents in the shape a Stack takes them, with the relationships that put each parent there, and Ankra checks the order with the same rules it uses when you create a Stack before it answers. An operator whose definitions other Stacks' custom resources need, and a namespace several Stacks share, are suggested as a platform Stack in an earlier deploy wave.
+- **`stacks`** are the suggested Stacks. A Helm release becomes an add-on and every other carried object a manifest of its own, except a claim or database that something else makes: one a chart makes belongs to that release's add-on, and one another carried object makes belongs to that object's member. That member lists it in `restore`, because it is made again, empty. Each member lists its parents in the shape a Stack takes them, with the relationships that put each parent there, and Ankra checks the order with the same rules it uses when you create a Stack before it answers. An operator whose definitions other Stacks' custom resources need, and a namespace several Stacks share ([the namespace Stack](#the-namespace-stack)), are suggested as a platform Stack in an earlier deploy wave.
 - **`groups`** are the products: the objects tied together, the links that tie them in plain words, and the objects of the group that do not travel, with why.
 - **`questions`** are what the map cannot decide alone: a reference to an object in a namespace you did not choose, a cluster-wide dependency such as a CustomResourceDefinition, a type that was not read, a dependency that is not carried, an existing Stack whose deploy wave could not be read, or an order it had to break. Each question has the answer the map assumed for its order (`proposed`) and the answers it offers (`choices`).
 - **`nodes`** and **`edges`** are the object graph. Every edge has its kind, the field or label it was read from, what was seen, and how sure it is: `certain` (a field whose meaning Kubernetes or the owning tool defines, or a selector that matches), `declared` (a label the author set to say two objects belong together) or `inferred` (a name found in configuration, a reference-shaped field of a custom resource Ankra does not know, or an operator matched to its definitions by name).
@@ -113,7 +115,7 @@ Over MCP the tool is `get_namespace_stack_plan`. Pass `stacks` to plan only some
 Beyond what the map reads, the plan reads each Helm release a Stack adopts whole (its chart, chart version and the values it was installed with), each namespace's labels and annotations, and each carried object other than a Secret whole. It answers:
 
 - **`stacks`**, each with its deploy wave, its add-ons (chart, version, the connected Helm registry the chart comes from, and the values) and its manifests with their content and parents.
-- **`secrets`**: every place a secret sits, and where its value is read. The plan holds no secret value: each one is a `${NAMESPACE_STACK_SECRET:<id>}` placeholder. That covers every key of a Secret, every release value Ankra hides from someone who may not reveal secrets, and every other value that looks like a credential, such as a known provider's key, a URL with a password or a private key.
+- **`secrets`**: every place a secret sits, and where its value is read. The plan holds no secret value: each one is a `${NAMESPACE_STACK_SECRET:<id>}` placeholder. That covers every key of a Secret, every release value Ankra hides from someone who may not reveal secrets, and every other value that looks like a credential, such as a known provider's key, a URL with a password or a private key. A value that only names a key inside an existing Secret, such as Grafana's `admin.passwordKey: admin-password` beside `admin.existingSecret`, is not a secret: it stays in the add-on's values.
 - **`parameters`**: literal hostnames, storage classes, ingress classes and cluster issuers, each with an `id` and every place it was found. None is applied until you accept it. Once accepted, a storage class, an ingress class, a cluster issuer or a hostname under this cluster's own domain is replaced by the target cluster's own, and any other hostname becomes a variable of the Stack.
 - **`questions`**: what the plan cannot decide alone. A question with `blocking` set holds the plan back, and `ready` stays `false` until every blocking question is answered.
 - **`not_carried`**: every object no Stack carries, with its verdict and why. A claim or database a Stack makes again is listed here too, because its data does not travel.
@@ -124,7 +126,7 @@ The `kind` of a blocking question says how to answer it:
 
 | `kind` | Why it is asked | How to answer it |
 |---|---|---|
-| `chart_source` | Ankra cannot tell which Helm registry the release's chart came from: no connected registry offers it at that version, more than one does, or one does while the index of another registry you connected could not be read | Name the registry in `answers.chart_sources`, with its name and its URL. If no connected registry offers the chart, [connect the one it came from](/guides/registries) first |
+| `chart_source` | Ankra cannot tell which Helm registry the release's chart came from: no connected registry offers it at that version, more than one does, or one does while the index of another registry you connected could not be read | When no connected registry offers the chart, [connect the one it came from](/guides/registries), wait until Ankra has read its charts (`ankra helm registries get <name>` lists them), and make the plan again: when that registry is the only one that offers the chart at that version, the plan names it and the question is gone. Otherwise name the registry in `answers.chart_sources`, with its name and its URL. On GitHub Container Registry, connect the chart at its own address, `oci://ghcr.io/<owner>/charts/<chart>`: an address above it is refused with `403`, because [GitHub does not list what it holds](/guides/registries#what-an-oci-address-can-name) |
 | `release_not_deployed` | The release is failed, pending or being uninstalled | `carry` or `leave_out` in `answers.releases` |
 | `type_not_read` | A type could not be read in a namespace you chose, so a Stack could miss objects of it | Make the plan again, or put the question's `id` in `answers.types_left_out`. The Stacks then carry nothing of that type from that namespace |
 | `release_not_read`, `release_changed`, `namespace_not_read`, `object_not_read` | Something was not read whole, or changed while it was read | Make the plan again |
@@ -132,7 +134,7 @@ The `kind` of a blocking question says how to answer it:
 
 Two answers have limits:
 
-- **`answers.releases` applies only to a release that is not deployed.** A deployed release always travels with its Stack. To leave it out, remove its add-on from the profile draft, or plan without that Stack.
+- **`carry` in `answers.releases` applies only to a release that is not deployed.** A deployed release travels with its Stack unless you answer `leave_out` for it, which leaves out any release, deployed or not.
 - **Some types cannot be left out**, because other objects cannot be judged without them: Helm releases, Secrets, the Flux `HelmRelease` and k3s or RKE2 `HelmChart` resources that install charts, and custom resources whose definition Ankra does not have. Their question offers only `read_again`. If the type still cannot be read, plan without that namespace.
 
 The map's questions are in the plan too, with the `kind` `map`. They do not hold it back, and `answers` has no field for them. They name what to check yourself, such as an operator that must be on the target cluster first. A `shared_namespace` question does not hold it back either: several Stacks install into that namespace, so none of them declares it, and its labels and annotations are not carried.
@@ -173,7 +175,7 @@ Ankra makes the plan again and refuses it unless it is the plan you reviewed and
 - Every secret becomes a required secret launch input of the profile. The source cluster's secret values are never copied. At launch, give the raw value, not its base64 form; for a registry login (`.dockerconfigjson`), give the raw JSON of a Docker `config.json`.
 - Every accepted hostname that became a Stack variable is a launch input that defaults to the value it replaced. The other accepted parameters need no input: they follow the target cluster.
 - A draft is named after its Stack unless `profile_names` gives that Stack another name. When the organisation already has a profile of that name, the draft becomes the candidate for its next version.
-- A profile holds one Stack, so a member's wait for a member of another Stack is left out of it and listed in `waits_outside`.
+- A profile holds one Stack, so a member's wait for a member of another Stack is left out of it and listed in `waits_outside`. You [launch the profiles in order](#launch-in-order) instead.
 - Data in volumes and databases is not copied: a profile makes each claim or database again, empty. Move the data with a [backup](/guides/backups).
 
 The answer has one entry per Stack in `profiles`, each with an `outcome`:
@@ -193,6 +195,35 @@ Nothing is published and nothing is deployed. Review each draft and publish it i
 ankra stack-profiles drafts get <draft-id>
 ankra stack-profiles drafts publish <draft-id>
 ```
+
+## 5. Launch the profiles on another cluster
+
+Launch each published profile on the target cluster, [in order](#launch-in-order). Bind every launch input by the `name` of its entry in that profile's `parameters` in the profiles answer; `ankra stack-profiles get <profile-name>` lists them too. Give a secret from a file, so its value stays out of your shell history:
+
+```bash
+ankra stack-profiles apply namespaces --cluster my-other-cluster --deploy
+ankra stack-profiles apply cache --cluster my-other-cluster --deploy
+ankra stack-profiles apply orders --cluster my-other-cluster --deploy \
+  --set-file manifest.orders-secrets-secret.stringData.cloud.conf=./cloud.conf
+```
+
+Without `--deploy`, a launch leaves a Stack draft on the target cluster for you to review and deploy. Over MCP the tool is `instantiate_stack_profile`, which always leaves a draft and takes a secret input only as an organisation secret. Over the API the route is `POST /api/v1/org/clusters/imported/{cluster_id}/stacks/from-profile`. Versions, organisation secrets and launching from the portal are in [Instantiate a profile](/concepts/stack-profiles#instantiate-a-profile).
+
+### The namespace Stack
+
+A manifest is applied into its namespace, so the namespace must exist first. When a namespace holds manifests and its objects go to more than one Stack, none of those Stacks declares the namespace, because removing that Stack would delete the others' objects with it. The map then suggests one more Stack, named `namespaces` (`namespaces-2` when the cluster already has a Stack of that name), whose `reason` names the namespaces it declares. It holds one Namespace manifest for each of them, with the labels and annotations set on it, such as Pod Security labels, and it is in deploy wave 0. Every Stack with a member in one of those namespaces waits for it.
+
+Plan and generate the `namespaces` Stack with the others: a plan that leaves it out of `stacks` answers a blocking `stack_not_generated` question for it. Launch it first.
+
+### Launch in order
+
+A profile does not wait for a member of another Stack: each such wait is listed in the profile's `waits_outside` in the profiles answer, with the member's `kind` and `name`, and named in the profile's description. Launch a profile only once every Stack it waits for runs on the target cluster:
+
+1. The `namespaces` Stack.
+2. Each Stack that holds a member another profile's `waits_outside` names, such as a cache before the application that calls it. The plan's `stacks` show which Stack holds each member.
+3. The others.
+
+The plan's `deploy_wave` gives the same order: launch lower waves first. `ankra cluster stacks list --cluster my-other-cluster` shows the state of each Stack on the target. A member in `waits_outside` that no generated Stack holds is in the plan's `existing_members`: a Stack already on the source cluster holds it, so make sure the target cluster runs that Stack first.
 
 ## Limits
 
