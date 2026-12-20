@@ -19,7 +19,7 @@ A new service is set up at the newest version of its package unless you name ano
 |---------|----------------|----------------------------------|
 | `postgresql` | 1.13.0 | 1.9.0 |
 | `valkey` | 1.5.0 | 1.4.0 |
-| `nats` | 1.3.0 | 1.3.0 |
+| `nats` | 1.4.0 | 1.3.0 |
 | `opensearch` | 1.4.0 | 1.4.0 |
 | `seaweedfs` | 1.5.0 | 1.5.0 |
 | `victoria-logs` | 1.2.0 | 1.2.0 |
@@ -49,6 +49,43 @@ In the portal, the setup's **Configure** step offers a **Backup vault** choice w
 
 With one instance the database keeps no PodDisruptionBudget, so draining its node restarts it rather than blocking node maintenance. With 2 or 3 instances, the PodDisruptionBudget lets a drain proceed through a switchover and never takes every instance down at once.
 
+### PostgreSQL alerts on a cluster with Prometheus
+
+From `postgresql` 1.6.0, a PostgreSQL service on a cluster that runs its own Prometheus gets nine alert rules, which that Prometheus evaluates. They are separate from the [alerts you turn on in the service's Settings](/concepts/managed-services#alerts), which Ankra judges itself and which need no Prometheus. A service on an earlier version gets them when you [upgrade it](/guides/change-a-managed-postgresql-service#upgrade-the-service).
+
+The service's stack carries a release named `pg-monitoring`. It installs the rules only where both of these hold:
+
+- The cluster runs the Prometheus operator, so it serves the `Prometheus`, `PodMonitor` and `PrometheusRule` kinds.
+- At least one Prometheus selects both PodMonitors and PrometheusRules in the service's namespace. Its `podMonitorSelector` and `ruleSelector` must be set, and its `podMonitorNamespaceSelector` and `ruleNamespaceSelector` must take in the namespace: left unset, they take in only the Prometheus's own namespace. A selector that uses `matchExpressions` is not used. kube-prometheus-stack's defaults are served.
+
+Where they hold, the release installs three objects in the service's namespace. Elsewhere it installs nothing.
+
+| Object | Name | What it does |
+|--------|------|--------------|
+| PodMonitor | `postgresql-metrics` | Has Prometheus scrape each instance's metrics port, 9187. |
+| PrometheusRule | `postgresql-alerts` | The nine rules below, each limited to this service's namespace. |
+| NetworkPolicy | `postgresql-metrics` | Admits port 9187 from the pods of the Prometheus servers that select these objects. The service's own NetworkPolicy keeps refusing it from every other namespace. |
+
+The PodMonitor and the PrometheusRule carry the labels the Prometheus selects them by, such as `release: <release>` for kube-prometheus-stack. The objects are installed when the service is applied, and again at every later apply of its stack, so a Prometheus installed after the service is found at its next apply. Each apply replaces them: an alert that is pending starts its time again, and one that is firing can resolve and fire again. They are deleted with the service.
+
+| Rule | Fires when | For | Severity |
+|------|-----------|-----|----------|
+| `ManagedPostgreSQLDiskUsageHigh` | An instance's data or write-ahead log volume is more than 80% full. | 10 minutes | `warning` |
+| `ManagedPostgreSQLDiskUsageCritical` | An instance's data or write-ahead log volume is more than 90% full. | 5 minutes | `critical` |
+| `ManagedPostgreSQLConnectionsNearMax` | An instance holds more than 80% of its `max_connections`. | 10 minutes | `warning` |
+| `ManagedPostgreSQLReplicationLagHigh` | A replica is more than 30 seconds behind its primary. | 10 minutes | `warning` |
+| `ManagedPostgreSQLWALArchiveFailing` | The latest attempt to archive the write-ahead log failed, with no success since. | 15 minutes | `warning` |
+| `ManagedPostgreSQLBackupFailed` | The newest base backup failed, with no successful backup since. Only a backed-up service reports backups. | 15 minutes | `warning` |
+| `ManagedPostgreSQLNoRecentBackup` | A service that has been backed up before has no successful base backup newer than 8 days. | 1 hour | `warning` |
+| `ManagedPostgreSQLMetricsDown` | Prometheus cannot scrape an instance. | 10 minutes | `warning` |
+| `ManagedPostgreSQLMetricsAbsent` | Prometheus has no target for any instance of the service. Left out where the Prometheus runs more than one shard. | 15 minutes | `warning` |
+
+Every rule carries the labels `severity`, `cnpg_cluster: postgresql` and `ankra_alert_scope: customer-managed-service`, and every alert carries `namespace`, which is the service's name. Route on them in your Alertmanager.
+
+The alerts arrive through your own Alertmanager, which sends them where you route them. They reach Ankra too when your Alertmanager sends to Ankra through an alert ingest credential: see [Send your Alertmanager alerts to Ankra](/guides/alertmanager-to-ankra).
+
+The two disk rules read the kubelet's volume statistics (`kubelet_volume_stats_available_bytes` and `kubelet_volume_stats_capacity_bytes`), which come from your Prometheus's scrape of the kubelets, on by default in kube-prometheus-stack. Some storage drivers never report them, `local-path` among them. On such a cluster the disk rules never fire, and no rule says they are missing.
+
 ## Valkey
 
 Package `valkey` 1.5.0: Valkey 9.1.5. From 1.5.0 the service is backed up daily, and each restore point carries every pod's snapshot volume. [Back Up and Restore a Managed Valkey Service](/guides/back-up-and-restore-a-managed-valkey-service) says which vault, and what a service rolled back to an earlier version keeps.
@@ -64,7 +101,7 @@ Package `valkey` 1.5.0: Valkey 9.1.5. From 1.5.0 the service is backed up daily,
 
 ## NATS
 
-Package `nats` 1.3.0: NATS 2.15.3 with JetStream, from an image pinned by its digest, backed up daily into your backup vault. Package 1.2.0 ran NATS 2.15.0 and is not backed up.
+Package `nats` 1.4.0: NATS 2.15.3 with JetStream, from an image pinned by its digest, backed up daily into your backup vault, with a [user of its own](/guides/change-a-managed-nats-service#users-of-their-own) for every application connected to it: by default in the account `shared`, where the applications exchange messages and manage streams, without server, account or cluster administration, or in an account of its own. Package 1.3.0 gave every application the shared user `app`, and 1.2.0 ran NATS 2.15.0 and is not backed up.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
@@ -165,7 +202,7 @@ Every service has a [readiness](/concepts/managed-services#readiness) check: a s
 |---------|-------|------------------------------------------------------|
 | PostgreSQL | `postgres:16-alpine` | `username`, `password` and `dbname` of `postgresql-app` |
 | Valkey | `valkey/valkey:9.1.2-alpine` | `username` and `password` of `valkey-credentials` |
-| NATS | `natsio/nats-box:0.19.3` | `username` and `password` of `nats-credentials` |
+| NATS | `natsio/nats-box:0.19.3` | `username` and `password` of `nats-canary` on package 1.4.0, of `nats-credentials` before and while an upgrade to 1.4.0 is still being deployed |
 | OpenSearch | `curlimages/curl:8.16.0` | `username`, `password` and `ca.crt` of `opensearch-credentials` |
 | SeaweedFS | `curlimages/curl:8.16.0` | `admin_access_key_id` and `admin_secret_access_key` of `seaweedfs-s3-secret` |
 | VictoriaLogs | `curlimages/curl:8.16.0` | `username` and `password` of `victoria-logs-credentials` |
