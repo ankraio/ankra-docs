@@ -56,7 +56,7 @@ Each object gets exactly one verdict. When several rules match an object, the fi
 | `other_owner` | Another tool owns it: Flux, Argo CD, OLM, the Helm controller of k3s and RKE2, or an owner reference or `app.kubernetes.io/managed-by` label Ankra does not recognise | Not carried: carrying it would give what it deploys two owners |
 | `data` | A PersistentVolumeClaim, or a CloudNativePG or Percona database | As a manifest, or with the workload that makes it. Its data is not carried: the claim or database is made again, empty |
 | `part_of_release` | Helm's own ownership metadata names a live Helm release | With its release, as an add-on |
-| `generated` | Another object made it (an owner reference), or a known producer did: Helm's release records, service-account tokens, cert-manager and CloudNativePG Secrets, `kube-root-ca.crt`, the `default` ServiceAccount and Endpoints | Not carried: the target cluster makes its own |
+| `generated` | Another object made it (an owner reference), or a known producer did: Helm's release records, service-account tokens, cert-manager and CloudNativePG Secrets, `kube-root-ca.crt`, the `default` ServiceAccount, Endpoints, and what the control plane makes for itself, such as the `kubernetes` Service in `default` | Not carried: the target cluster makes its own |
 | `secret` | A Secret no rule above explains | As a secret: by its key names, never its values |
 | `shared` | The cluster-wide CustomResourceDefinition of a custom resource in the namespaces | Not carried: the operator or chart that brings it must be in place first, and the map asks about it |
 | `loose` | Nothing claims it: it was applied by hand | As a manifest |
@@ -97,8 +97,6 @@ Pass `stack=<name>` to narrow the answer to one suggested Stack; `summary` still
 
 The map is drawn whole, so it refuses a selection of more than 5,000 objects rather than drawing part of it. Map fewer namespaces at a time.
 
-{/* TODO(ankra-ekcw03): steps 3 and 4 describe cluster#8002 (the Stack plan and the stack profile output), which is not merged yet. Check both against the merged code, including the fix of ankra-ekcw03.52 (plan_digest moving with a Lease) and the 409 rows below, and remove this comment before this page merges. */}
-
 ## 3. Make the plan
 
 The plan makes the suggested Stacks concrete before anything is written:
@@ -110,17 +108,36 @@ curl -sS -X POST -H "Authorization: Bearer $ANKRA_API_TOKEN" \
   https://platform.ankra.app/api/v1/clusters/<cluster-id>/namespace-stack-plan
 ```
 
-Over MCP the tool is `get_namespace_stack_plan`. Pass `stacks` to plan only some of the suggested Stacks, by the names the map gives them.
+Over MCP the tool is `get_namespace_stack_plan`. Pass `stacks` to plan only some of the suggested Stacks, by the names the map gives them. One plan reads at most 24 Helm releases. When the suggested Stacks adopt more, plan them in several calls.
 
 Beyond what the map reads, the plan reads each Helm release a Stack adopts whole (its chart, chart version and the values it was installed with), each namespace's labels and annotations, and each carried object other than a Secret whole. It answers:
 
 - **`stacks`**, each with its deploy wave, its add-ons (chart, version, the connected Helm registry the chart comes from, and the values) and its manifests with their content and parents.
 - **`secrets`**: every place a secret sits, and where its value is read. The plan holds no secret value: each one is a `${NAMESPACE_STACK_SECRET:<id>}` placeholder. That covers every key of a Secret, every release value Ankra hides from someone who may not reveal secrets, and every other value that looks like a credential, such as a known provider's key, a URL with a password or a private key.
-- **`parameters`**: literal hostnames, storage classes, ingress classes and cluster issuers, each with an `id` and every place it was found. None is applied until you accept it.
-- **`questions`**: what the plan cannot decide alone, such as where a chart comes from when no connected registry, or more than one, offers it at that version, or a release that is failed or pending. A question with `blocking` set holds the plan back, and `ready` stays `false` until every blocking question is answered.
-- **`not_carried`**: every object no Stack carries, with its verdict and why.
+- **`parameters`**: literal hostnames, storage classes, ingress classes and cluster issuers, each with an `id` and every place it was found. None is applied until you accept it. Once accepted, a storage class, an ingress class, a cluster issuer or a hostname under this cluster's own domain is replaced by the target cluster's own, and any other hostname becomes a variable of the Stack.
+- **`questions`**: what the plan cannot decide alone. A question with `blocking` set holds the plan back, and `ready` stays `false` until every blocking question is answered.
+- **`not_carried`**: every object no Stack carries, with its verdict and why. A claim or database a Stack makes again is listed here too, because its data does not travel.
 
-Each question's `choices` say how it is answered. A `chart_source` question is answered in `answers.chart_sources`, or by connecting a registry that offers the chart. A `release_not_deployed` question is answered in `answers.releases`. A question about a Stack you did not plan is answered by adding that Stack to `stacks`, and one about something that could not be read by making the plan again. Accept parameters in `answers.parameters`, then make the plan again:
+### Answer the questions
+
+The `kind` of a blocking question says how to answer it:
+
+| `kind` | Why it is asked | How to answer it |
+|---|---|---|
+| `chart_source` | Ankra cannot tell which Helm registry the release's chart came from: no connected registry offers it at that version, more than one does, or one does while the index of another registry you connected could not be read | Name the registry in `answers.chart_sources`, with its name and its URL. If no connected registry offers the chart, [connect the one it came from](/guides/registries) first |
+| `release_not_deployed` | The release is failed, pending or being uninstalled | `carry` or `leave_out` in `answers.releases` |
+| `type_not_read` | A type could not be read in a namespace you chose, so a Stack could miss objects of it | Make the plan again, or put the question's `id` in `answers.types_left_out`. The Stacks then carry nothing of that type from that namespace |
+| `release_not_read`, `release_changed`, `namespace_not_read`, `object_not_read` | Something was not read whole, or changed while it was read | Make the plan again |
+| `stack_not_generated` | A member waits for a member of a Stack you did not plan | Add that Stack to `stacks` |
+
+Two answers have limits:
+
+- **`answers.releases` applies only to a release that is not deployed.** A deployed release always travels with its Stack. To leave it out, remove its add-on from the profile draft, or plan without that Stack.
+- **Some types cannot be left out**, because other objects cannot be judged without them: Helm releases, Secrets, the Flux `HelmRelease` and k3s or RKE2 `HelmChart` resources that install charts, and custom resources whose definition Ankra does not have. Their question offers only `read_again`. If the type still cannot be read, plan without that namespace.
+
+The map's questions are in the plan too, with the `kind` `map`. They do not hold it back, and `answers` has no field for them. They name what to check yourself, such as an operator that must be on the target cluster first. A `shared_namespace` question does not hold it back either: several Stacks install into that namespace, so none of them declares it, and its labels and annotations are not carried.
+
+Accept parameters by their `id` in `answers.parameters`, then make the plan again:
 
 ```json
 {
@@ -130,12 +147,13 @@ Each question's `choices` say how it is answered. A `chart_source` question is a
       "shop/cache": { "registry_name": "my-registry", "registry_url": "https://charts.example.com" }
     },
     "releases": { "billing/old-worker": "leave_out" },
+    "types_left_out": ["<question-id>"],
     "parameters": ["<parameter-id>"]
   }
 }
 ```
 
-Name a Helm registry connected to the organisation as a chart source; see [Helm Registries](/guides/registries). `releases` takes `carry` or `leave_out`. Keep the `plan_digest` of the plan you reviewed: the next step needs it.
+Keep the `plan_digest` of the plan you reviewed: the next step needs it.
 
 ## 4. Generate stack profiles
 
@@ -152,13 +170,24 @@ Over MCP the tool is `create_stack_profiles_from_namespaces`.
 
 Ankra makes the plan again and refuses it unless it is the plan you reviewed and it is ready. It then writes one [stack profile](/concepts/stack-profiles) draft per Stack:
 
-- Every secret becomes a required secret launch input of the profile. The source cluster's secret values are never copied.
-- Every accepted parameter that defines a Stack variable becomes a launch input that defaults to the value it replaced.
-- A draft is named after its Stack unless `profile_names` names it. When the organisation already has a profile of that name, the draft becomes the candidate for its next version.
+- Every secret becomes a required secret launch input of the profile. The source cluster's secret values are never copied. At launch, give the raw value, not its base64 form; for a registry login (`.dockerconfigjson`), give the raw JSON of a Docker `config.json`.
+- Every accepted hostname that became a Stack variable is a launch input that defaults to the value it replaced. The other accepted parameters need no input: they follow the target cluster.
+- A draft is named after its Stack unless `profile_names` gives that Stack another name. When the organisation already has a profile of that name, the draft becomes the candidate for its next version.
 - A profile holds one Stack, so a member's wait for a member of another Stack is left out of it and listed in `waits_outside`.
 - Data in volumes and databases is not copied: a profile makes each claim or database again, empty. Move the data with a [backup](/guides/backups).
 
-The answer has one entry per Stack: `created` with its `draft_id`, its `parameters` (the launch inputs) and warnings, and `existing_profile_id` when the draft is the next version of a profile, or `refused` with the reason, for example when a draft of that name is already open. Nothing is published and nothing is deployed. Review each draft and publish it in the profile builder or from the CLI:
+The answer has one entry per Stack in `profiles`, each with an `outcome`:
+
+| `outcome` | What it means |
+|---|---|
+| `created` | The draft was written. The entry has its `draft_id`, its `parameters` (the launch inputs) and any warnings, and `existing_profile_id` when the draft is the next version of a profile |
+| `refused` | No draft was written, and `refusal` says why, for example because a draft of that name is already open |
+| `failed` | Writing the draft failed, and `failure` says why |
+| `not_attempted` | The write stopped before this Stack |
+
+When the write stops before the last Stack, the request answers `500` with every Stack's outcome. The drafts already written stay. Send the same request again to write the rest: a draft that is already there is answered as `refused`.
+
+Nothing is published and nothing is deployed. Review each draft and publish it in the profile builder or from the CLI:
 
 ```bash
 ankra stack-profiles drafts get <draft-id>
@@ -173,6 +202,7 @@ ankra stack-profiles drafts publish <draft-id>
 | Objects per inventory page | 1,000 by default, up to 5,000 (`get_namespace_inventory`: 200 by default, up to 1,000) |
 | How long the pages of one inventory read can be read | 15 minutes from its first page |
 | Objects one map, plan or profile request reads | 5,000; more is refused |
+| Helm releases one plan or profile request adopts | 24; more is refused, and a single Stack that adopts more cannot be planned |
 | Objects of one type in one namespace | 5,000; more puts the type in `not_read` |
 | Helm releases in one namespace | 256; a namespace that answers 256 is named in `not_read`, since it may hold more |
 
@@ -187,5 +217,7 @@ ankra stack-profiles drafts publish <draft-id>
 | `422` `The continue cursor is not valid for this inventory.` | The request names other namespaces, or another cluster, than the read the cursor continues | Send the same `namespace` parameters as the first page |
 | `503` with `INVENTORY_PAGES_NOT_HELD` | A read that spans several pages cannot be held right now | Ask for a larger `limit`, or read again shortly |
 | `422` `The chosen namespaces hold ... objects, and one map draws at most 5000` | The selection holds more than 5,000 objects | Map fewer namespaces at a time |
-| `409` `The plan is not the one you reviewed` | What runs in the namespaces, your answers or the organisation's registries changed since you read the plan | Read the plan again, review it, and generate from its new `plan_digest` |
-| `409` `The plan has open questions` | A blocking question is not answered | Answer it in `answers`, read the plan again and generate from its `plan_digest` |
+| `422` `The Stacks to plan adopt ... Helm releases, and one plan reads at most 24` | The Stacks you plan adopt more than 24 Helm releases | Name fewer Stacks in `stacks`, and plan the others in another call |
+| `409` `The plan is not the one you reviewed` | What runs in the namespaces, the cluster's Stacks, your answers or the organisation's registries changed since you read the plan | Read the plan again, review it, and generate from its new `plan_digest` |
+| `409` `The plan has open questions` | A blocking question is not answered | [Answer it](#answer-the-questions), read the plan again and generate from its `plan_digest` |
+| `500` `Not every stack profile draft was written` | The write stopped before the last Stack | Read each Stack's `outcome`, then send the same request again to write the rest |
