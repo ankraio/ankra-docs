@@ -1,6 +1,6 @@
 ---
 title: Ankra Pages reference
-description: Site and alias names, limits, the _access, _headers and _redirects files, Markdown and Claude artifacts built at deploy, how a request path is answered, and the headers and caching every Ankra Pages response carries.
+description: Site and alias names, limits, the _access, _headers and _redirects files, grants, guest sign-in, the organisation's Pages rules and allowed networks, Markdown and Claude artifacts built at deploy, how a request path is answered, and the headers and caching every Ankra Pages response carries.
 ---
 
 Exact values for [Ankra Pages](/concepts/pages). For the commands, see [`ankra pages`](/reference/cli/pages); for the MCP tools, see [MCP tools](/platform/mcp-tools#ankra-pages).
@@ -20,7 +20,7 @@ When `ankra pages deploy` is given no `--site`, it names the site after the fold
 
 | Limit | Value | When it is reached |
 |-------|-------|--------------------|
-| Sites per organisation | 25 | Creating another site is refused until one is deleted |
+| Sites per organisation | 25 without a payment card; no limit with a card on file or on a plan Ankra invoices | Creating another site is refused until one is deleted or a card is added. `GET /api/v1/org/pages/usage` answers `sites_limit: null` when there is no limit |
 | Pages storage per organisation | 10 GiB, across every site and deployment, deleted sites included | A deployment that does not fit is refused. Deleting a site does not free its storage yet |
 | Files per deployment | 20,000 | The deployment is refused |
 | Size of one file | 25 MiB | The deployment is refused |
@@ -72,6 +72,101 @@ What an organisation-only site answers:
 | Any other request that is not signed in, such as an image, a script or `curl` without `Accept: text/html` | `401` |
 | Signed in, but not a member of the organisation that owns the site | `403` |
 | Signed in as a member | The file, with `Cache-Control: private, no-store`, `X-Robots-Tag: noindex, nofollow`, `Referrer-Policy: no-referrer` and `Cross-Origin-Resource-Policy: same-origin` |
+
+## Grants
+
+A grant shares a site with one subject. Grants are added with `POST /api/v1/org/pages/sites/{site_name}/grants` (the `pages_share` MCP tool, the web app's **Share** dialog and `ankra pages share` take members, roles and projects), listed with `GET /api/v1/org/pages/sites/{site_name}/sharing` and removed with `DELETE /api/v1/org/pages/sites/{site_name}/grants/{grant_id}`. [Share a Pages site](/guides/share-a-pages-site) walks through it.
+
+| Subject | In the request | Who it lets in | Opens the site when its setting is |
+|---------|----------------|----------------|------------------------------------|
+| `member` | `{"kind": "member", "user_id": "..."}` | One member, signed in to Ankra | `named`; on a `password` site, beside the password |
+| `role` | `{"kind": "role", "role": "admin"}`, a built-in role's name or a custom role's id | Every member who holds the organisation role | `named`; on a `password` site, beside the password |
+| `project` | `{"kind": "project", "project_id": "..."}` | Every member who can open the project | `named`; on a `password` site, beside the password |
+| `group` | `{"kind": "group", "group": "..."}`, the group as the identity provider sends it | Members whose last single sign-on sign-in put them in the group, while that sign-in is within the connection's re-verify interval (24 hours unless the organisation set 1 to 720). Accepted once someone's sign-in has asserted the group, or it is mapped to a role | `named`; on a `password` site, beside the password |
+| `guest` | `{"kind": "guest", "email": "...", "name": "..."}` | One person outside the organisation, with a one-time code sent to the address. The address must be at one of the rules' guest domains when that list is not empty, and never at a throwaway mail service | `organisation` or `named` |
+| `domain` | `{"kind": "domain", "domain": "partner.example"}` | Anyone who proves an address at the domain with a one-time code. A domain anyone can get an address at is refused | `organisation` or `named` |
+
+A grant on an organisation-only site changes nothing for members: the site's project decides who opens it. On a `password` site, the password page offers "Sign in with Ankra" while the site holds a grant that names members, and either opens the site.
+
+| Field | Value |
+|-------|-------|
+| `ends_at` | When the grant ends, or `null` for never. Required for a guest or a domain, at most the rules' longest (90 days by default) from now; the grant's owner is told 3 days before a guest or domain grant ends. Changed with `PATCH /api/v1/org/pages/sites/{site_name}/grants/{grant_id}` |
+| `notify` | `false` sends no share email |
+| `message` | A note in the share email, at most 1,000 characters |
+| `subject_state` | `current`; `gone` for a member who left, a deleted role or project, or a group whose single sign-on connection was disabled or removed, which lets nobody in; `unknown` |
+
+| Limit | Value |
+|-------|-------|
+| Subjects in one share | 50, all shared with or none |
+| Grants per site | 500 |
+| Guests and domains per organisation | 5,000 |
+| Share candidates (`GET /api/v1/org/pages/share-candidates`) | 5 of each kind for the typed text; someone who may not list the organisation's members finds a member only by their whole address, and a group only by its whole name |
+
+Grants are read on every request, so a removed or ended grant stops opening the site on the visitor's next request. When a member leaves the organisation, every `member` grant that named them ends at once. A removed grant stays in the site's History. A grant whose owner left is taken over with `POST /api/v1/org/pages/sites/{site_name}/grants/{grant_id}/take-over`, and a member's or guest's share email is sent again with `POST /api/v1/org/pages/sites/{site_name}/grants/{grant_id}/resend`, at most once every 10 minutes; a guest gets a new link and the old one stops working. Each share, removal, end change, take-over, resend, session end and guest sign-in is in the site's History (`GET /api/v1/org/pages/sites/{site_name}/history`, `applications.read`) and in the organisation's audit log.
+
+## Guest sign-in
+
+A guest, or a visitor at a shared domain, opens a site at its own address, never at a preview or a deployment address:
+
+| Step | What happens |
+|------|--------------|
+| The page before sign-in | "This page is shared with some people. Type your email and Ankra sends you a code.", a field **Your email** and **Send me a code**; a member uses "In the organisation? Sign in with Ankra". Shown only while the site has a live guest or domain grant; otherwise a visitor goes to Ankra sign-in |
+| The code | 8 digits, emailed by Ankra Pages with the subject `<code> is your code for <site>`. It works for 10 minutes and once, for that site and that address. 5 wrong guesses end it. 10 wrong guesses in an hour for one address from one network lock that network out for the rest of the hour, and the guest can still open the site from another network; 50 from every network together lock the address out for everyone for the rest of the hour. The page says the same whether or not a grant covers the address |
+| The link in a share email | Sends the code to the guest's address at once and asks for it; a later resend makes a new link and the old one stops working |
+| The session | 30 days at most, and never past the grant's end. It is checked with the grant on every request, so an ended or removed grant shuts the guest out on their next page |
+| Codes sent | At most 1 a minute and 5 an hour per site and address; 20 an hour and 30 a day per address in one organisation; 300 an hour and 200 a day per site; 500 a day for an organisation with a usable payment method or on a plan Ankra invoices, 50 for one without |
+| A member | A member whose address a guest or domain grant covers is let in as a member. A member who signs in with Ankra at such a site skips the page for 90 days |
+
+`POST /api/v1/org/pages/sites/{site_name}/sessions/end` (`applications.deploy`) ends every guest session of the site, or the sessions of one grant with `{"grant_id": "..."}`; the grants stay, and the guests ask for a new code.
+
+## Limits per network
+
+A guest code request, a code check, an ask and a wrong password at a site with a password are each limited for the network the visitor connects from: one IPv4 address, or one IPv6 /64. Each limit counts per network and site, so a network that used up its tries at one site still has them at every other; over every site together a network gets ten times each number.
+
+| What | Per network and site | Per network, every site |
+|------|----------------------|-------------------------|
+| Code requests | 10 in 10 minutes, 60 a day | 100 in 10 minutes, 600 a day |
+| Code checks | 30 in 10 minutes | 300 in 10 minutes |
+| Asks | 10 a day | 100 a day |
+| Wrong passwords | 10 in 10 minutes, 100 a day, counted loosely: a network can get a few times this many before every try is refused | 100 in 10 minutes, 1,000 a day, counted the same way |
+
+A visitor past a limit gets `429` with `Retry-After`. A code request, a code check or an ask answers the page "Too many tries", which says what was spent and when to try again, such as "Too many codes were tried from your network. Try again in 9 minutes."; the password page shows the same kind of line under "This site needs a password"; a browser asking for a password itself gets a plain `429`. A right password is never counted.
+
+When Ankra cannot count: a code request answers the page "No code right now" with "Ankra cannot send codes right now. Try again in a little while."; a code check answers "Ankra cannot check codes right now", never that the code was wrong, and the guest tries the same code again; an ask still goes through.
+
+## Asks
+
+A guest whose access ended, or a visitor on the code page of a site that holds a guest or domain share, can ask to be let in from the page ("Ask to be let in", or "Ask for more time" once their access ended), with their name, address and a note; a member refused at Ankra sign-in is not offered the ask. One ask a day per address and site, 5 a day per address in an organisation, 50 a day and 100 open per site, 200 a day per organisation. The owners of the site's live grants and the member who made the site are told, with a notification and an email, while they may deploy the site; otherwise the organisation's owners and admins are, at most 20. Emails about asks stop at 40 a day per organisation; the ask is recorded and the notification raised either way. An ask waits 30 days. `POST /api/v1/org/pages/sites/{site_name}/asks/{ask_id}/let-in`, with an `ends_at` or the default end, makes a guest grant held to every rule. `POST /api/v1/org/pages/sites/{site_name}/asks/{ask_id}/turn-down` turns one down and emails the person unless `{"notify": false}`; `POST /api/v1/org/pages/sites/{site_name}/asks/turn-down` takes `{"ask_ids": [...], "notify": ...}`. Every answer needs `applications.deploy`.
+
+## Share emails
+
+A new `member` or `guest` grant sends one email from the sharer, through Ankra, unless `notify` is `false` or the address has stopped Ankra Pages emails, bounced, or reported one as spam. A role, a project, a group or a domain gets none. Limits: 100 a day per sender, 10 a day per recipient in one organisation, 500 a day for an organisation with a usable payment method or on a plan Ankra invoices, 50 a day for one without. The grant is made whether or not the email goes, and the answer says which.
+
+## Pages rules
+
+`GET /api/v1/org/pages/rules` (`applications.read`; the `pages_rules` MCP tool; **Pages rules** in the web app; `ankra pages rules`) answers the rules, their `version`, whether they are `in_force`, what breaks them now and the latest five changes with their ids. `PUT /api/v1/org/pages/rules` (the `pages_set_rule` MCP tool; owner or admin, `organisation.manage` held organisation-wide, so a member or token held to one project is refused) changes one rule per call against `expected_version`: `dry_run: true` answers the change and what it would break and saves nothing, and `undoes` with a change's id and its `from` value puts the latest change of a rule back. A change against an older version answers `409` `pages_rules_stale`.
+
+| Rule | Values | Default | What it decides |
+|------|--------|---------|-----------------|
+| `public_by` | `publishers`, `admins`, `nobody` | `publishers` | Who may open a site to anyone, with the link or with a password. Checked when a site is opened that way, and at a first production deploy whose `_access` file asks for it; a site already open stays open |
+| `guests_by` | `publishers`, `admins`, `nobody` | `publishers` | Who may add guests and whole domains |
+| `guest_domains` | A list of domains, at most 50; `[]` allows any address | `[]` | Where guests may come from |
+| `guest_longest_days` | `30`, `90` | `90` | The longest a guest or domain grant may last |
+| `unhold_by` | `publishers`, `admins`, `nobody` | `admins` | Stored and shown, not applied yet: putting a version held for a secret live needs `security.manage`, whatever it says |
+| `networks` | A list of CIDR ranges, at most 50; `[]` allows anywhere | `[]` | The networks every site opens from, see [Allowed networks](#allowed-networks) |
+| `default_audience` | `organisation`, `named` | `organisation` | Who can open a new site, when its first production deploy has no `_access` file |
+
+`publishers` is anyone who may deploy the site (`applications.deploy` in its project); `admins` is the organisation's owners and admins. The rules are in force once an owner or admin has saved the first change; until then they are the defaults and no site is held to them, except that the three guest rules hold every guest share from the start, and a saved `networks` list holds every site even after Pages sharing is turned off for the organisation. A tighter rule closes nothing by itself: what breaks it is listed in the answer (`breaking.sites` while `public_by` is `nobody`, `breaking.guests` for the guest rules) for someone to fix. Each change is in the organisation's audit log as `pages.rules_changed`, and the rules' change list names who made it by their profile name.
+
+## Allowed networks
+
+The `networks` rule holds every site of the organisation, whatever it opens to, at every address of the site, after the takedown check and before any sign-in or password. A visitor whose address is outside the list answers `403` with the page "Not open from this network" and the text "This site opens only from its organisation's networks.", and so does one whose address Ankra cannot tell. The rule also holds the original of a published canvas at its own address. It never widens who may open a site, and a saved change reaches every site within seconds. The address checked is the one the visitor's browser connects from; a visitor cannot claim another. Visitors reach a Pages address over IPv4, so a list with only IPv6 networks is refused with "A list with only IPv6 networks lets nobody in. Add the IPv4 networks your people connect from.", and an IPv6 entry in a mixed list matches no visitor. `ankra pages read`, the `pages_read` MCP tool and `GET /api/v1/org/pages/read` refuse such a site (the API answers `403` `pages_page_networks_restricted`): open it in a browser on one of the networks. A list of networks for one site is not offered yet.
+
+## Open outside and the access record
+
+- `GET /api/v1/org/pages/outside` (`applications.read`) lists every site open to anyone, with a password, to a guest or to a whole domain: why, since when and by whom, and when the last guest's access ends. `GET /api/v1/org/pages/outside/guests` lists every guest, a page at a time.
+- `POST /api/v1/org/pages/outside/close` (owner or admin, organisation-wide) with `{"all": true}` or `{"sites": [...]}`, and `dry_run` to see what it would do, closes everything outside: a public or password site opens to the organisation, guests and whole domains are removed, previews are held to sign-in, and every guest is signed out. Each site is audited, and `POST /api/v1/org/pages/sites/{site_name}/reopen` (`applications.deploy`) with that `audit_id` puts one site back as it was, held to the rules as they are now, unless who opens it was changed since.
+- `GET /api/v1/org/pages/outside/record.csv` (`audit.read`, organisation-wide) with `from` and `to` is the access record: `time, site, action, actor, subject, from, to` for every access change, share, removal, guest sign-in, closing, rule change and export, at most 400 days and 100,000 lines in one record. Taking it is audited.
 
 ## `_headers`
 
