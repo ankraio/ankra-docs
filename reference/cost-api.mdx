@@ -1,6 +1,6 @@
 ---
 title: Cost API fields
-description: Field meanings for scripts that read cloud cost - readiness states, cost settings, a cluster's monthly parts, the what-if estimate, how provider comparisons pick sizes, and what a change to an application costs.
+description: Field meanings for scripts that read cloud cost - readiness states, cost settings, a cluster's monthly parts, the what-if estimate, how provider comparisons pick sizes, what a change to an application costs, and a Stack's cost by part.
 ---
 
 This page lists what the cost fields mean when you read cost from a script. It complements [Cloud Cost](/platform/cloud-cost), which explains the feature, and the [API Reference](/api-reference/introduction), which lists every cost endpoint with its full schema. Every money figure is an estimate in cents, in the currency the response names.
@@ -233,6 +233,70 @@ The figure is the application's share of its cluster, as its cost shows it; the 
 | `from_monthly_cents`, `to_monthly_cents` | Only for `storage_changed`: the application's storage a month in each week |
 | `at` | When it happened. `null` for `storage_changed` |
 | `monthly_delta_cents` | The cause's own effect on the month |
+
+---
+
+## Stack cost by part
+
+`GET /api/v1/org/cloud-cost/objects/stack/{cluster_id}/{stack_name}` returns what one Stack costs, built from its parts. `get_object_cost` with `kind` `stack` answers the same fields, and `get_stack_cost` the same total, with a `note` whenever it is a floor. [What a Stack costs](/platform/cloud-cost#what-a-stack-costs) explains how the parts are priced.
+
+| Field | Meaning |
+|-------|---------|
+| `monthly_cents` | The Stack's run rate: its parts with an amount, added up. `null` when `priced` is `false` |
+| `priced`, `unpriced_reason` | `false` when nothing of the Stack can be counted: it has nothing deployed, the cluster's latest cost snapshot attributed no namespace, or no part has an amount of its own and no namespace it runs in is counted. `unpriced_reason` says which. The cost is then unknown, not zero |
+| `coverage_incomplete` | `true` when the figure is a floor: `wholeness.state` is not `all`, `left_out` is not empty, or the cluster's own snapshot could not price a node or billed resource |
+| `namespaces` | Only the namespaces whose remainder the figure counts, each at its whole figure. `parts` and `left_out` replace it for a Stack |
+| `parts` | The Stack's add-ons, manifests and applications ordered by kind, then name, then a `namespace_rest` part for each namespace whose remainder is counted. The parts with a `monthly_cents`, plus `truncated_monthly_cents`, add up to `monthly_cents` |
+| `parts_truncated`, `truncated_monthly_cents` | `parts` stops at 200; `truncated_monthly_cents` is what the parts left off the list add |
+| `left_out` | Each namespace the Stack runs in that the figure does not count, with `reason`, the other Stacks there (`stacks`) and `members_outside_stacks`, `true` when something Ankra manages outside any Stack runs there too |
+| `wholeness` | How much of the Stack the figure covers: `parts` (`namespace_rest` not included), `priced` (an amount of its own, zero included), `in_namespace_rest` (no amount, but runs inside a counted remainder) and `not_counted`. `state` is `all` when nothing is `not_counted` and `left_out` is empty, `none` when there is no figure, and `some` otherwise |
+| `metered_since` | When the Stack's cluster was first metered release by release. `trend_30d` and the month so far start here. `null` when no release on the cluster was ever metered |
+| `month_to_date_from` | When the month so far starts, if `metered_since` falls inside this month; `null` otherwise |
+| `spend_coverage_incomplete` | `true` when `trend_30d` and `month_to_date_cents` are a floor, because a part or a namespace of the Stack is in none of their hours. `false` when the trend holds the whole Stack |
+| `spend_floor_reason` | What `spend_coverage_incomplete` leaves out, in the same words as `get_stack_cost`'s `note`. `null` when it is not `true` |
+
+From `parts` on, these fields are `null`, or `false`, on the cost of any other kind of object.
+
+| Part field | Meaning |
+|------------|---------|
+| `kind` | `addon`, `manifest`, `application` or `namespace_rest` |
+| `name` | The member's name, or the namespace for `namespace_rest` |
+| `detail` | One sentence on what the part is and where its amount comes from, or why it has none |
+| `namespace` | An add-on's release namespace, or the namespace a `namespace_rest` part is the rest of. `null` for a manifest, an application, and for an add-on whose namespace variable has no value |
+| `namespaces` | The namespaces the part runs in, with the Stack's variables filled in |
+| `release` | An add-on's Helm release name. `null` for every other kind |
+| `monthly_cents`, `compute_monthly_cents`, `storage_monthly_cents` | The part's run rate and its compute and storage halves. `null` for a part with no amount of its own, which is never a zero |
+| `state` | `priced` (above zero), `runs_nothing_now` (a measured zero) or `not_priced` (no amount: unknown, not zero) |
+| `reason` | Why a part has no amount or runs nothing. `null` for a priced part |
+| `counted_in_rate` | `true` when the part's cost is in `monthly_cents`: it has an amount, or it runs only in namespaces whose remainder is counted |
+| `shared`, `shared_with` | The member also belongs to the Stacks in `shared_with` and is counted whole in each, so never add those Stacks' figures |
+| `application_id` | For an application, the application whose own cost read prices it |
+
+| Part `reason` | Meaning |
+|---------------|---------|
+| `no_workloads_seen` | An add-on whose workloads the latest hourly reading did not see. What it runs is still counted when it runs inside a counted remainder |
+| `down` | An add-on that is down and has no reading: `runs_nothing_now` |
+| `newer_than_last_reading` | An add-on added after the latest hourly reading |
+| `release_claimed_twice` | Another add-on on the cluster installs the same Helm release, so the release cannot be given to one of them |
+| `unresolved_namespace` | The add-on's namespace is named by a variable that has no value |
+| `namespace_not_priced` | The latest cost snapshot attributed no namespace |
+| `manifest_not_priced_by_part` | A manifest, which has no amount of its own. `counted_in_rate` and `detail` say whether what it runs is counted. A manifest with a document that names no namespace is not counted |
+| `cluster_objects_only` | A manifest made only of built-in cluster-wide objects that run nothing, such as a ClusterRole, a CustomResourceDefinition or a StorageClass: a measured zero |
+| `priced_on_application` | An application, which is priced on its own cost read |
+
+| `left_out` `reason` | Meaning |
+|---------------------|---------|
+| `shared` | Another Stack, or something Ankra manages outside any Stack, also runs in the namespace |
+| `system_namespace` | `kube-system`, `kube-public` or `kube-node-lease`, where the cluster's own system runs |
+| `ankra_namespace` | A namespace Ankra itself runs things in, such as the Ankra agent's own. When Ankra has no record of where the cluster's agent runs, both `ankra` and `ankra-system` are left out |
+| `ownership_unknown` | Ankra could not tell where a member of the cluster runs: its definition could not be read, or its namespace is named by a variable that has no value. No namespace's remainder is counted for any Stack on the cluster until that is fixed |
+| `not_in_last_reading` | The cluster's latest cost snapshot attributed no namespace at all |
+| `newer_than_last_reading` | The Stack's member there arrived after the latest snapshot |
+| `unresolved_namespace` | A member's namespace is named by a variable that has no value |
+
+The Stack's add-ons in a left-out namespace are still priced by their own releases. Only the namespaces Ankra runs things in are left out by name: a namespace of yours such as `ankra-team` is counted like any other.
+
+`trend_30d` and the month so far read the same parts hour by hour. An hour counts only when it carries a reading of each of the Stack's add-ons outside its counted namespaces, from the add-on's first deploy on; an hour without one is not metered and is missing from that day's `hours_metered`, never a zero. An add-on moved to another namespace or renamed is a new release, so the hours from its first deploy until the move or the rename have no reading of it and are not metered. An add-on with no reading in any hour of the trend does not stop an hour from counting: the hours are metered without it, and `spend_coverage_incomplete` says the trend is a floor. What only the latest snapshot missed makes `monthly_cents` a floor but not the trend. When nothing of the Stack is counted in any hour, its days have no figure and `month_to_date_cents` is `null`.
 
 ## Routes and the CLI commands that read them
 
