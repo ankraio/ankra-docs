@@ -326,7 +326,7 @@ Terminating deletes the cluster's servers and the network Ankra created, then re
 
 **In the portal:** open **Clusters → &lt;your cluster&gt; → Settings → Terminate or remove** and click **Terminate cluster** under **Terminate the cluster**. Type the cluster's name to confirm. When persistent volumes will be deleted, the dialog lists them and asks you to type `DELETE VOLUME DATA` as well. Terminating needs the `clusters.delete` permission.
 
-<CliVersion since="0.19.0" command="cluster deprovision --accept-volume-data-loss" />
+<CliVersion since="0.19.0" command="cluster deprovision --accept-volume-data-loss" note="On Proxmox VE, accepting the volume loss needs v0.52.3 or later; earlier releases take the flag but never send it." />
 
 ```bash
 ankra cluster deprovision <cluster>                            # names the volumes and asks
@@ -334,7 +334,7 @@ ankra cluster deprovision <cluster> --accept-volume-data-loss  # for scripts
 ```
 
 - **Volumes are deleted only once you accept it.** `--yes` skips the teardown confirmation but never the volume one. The API lists the volumes with `GET .../deprovision-volumes` and needs `?accept_volume_data_loss=true` on the `DELETE`; without it the answer is `409` naming them.
-- **`--force`** deletes leftover load balancers and tolerates infrastructure that no longer answers. It never stands in for accepting the volume loss. On Proxmox VE it finishes the teardown when the host or jumphost is unreachable, leaving the VMs behind.
+- **`--force`** deletes leftover load balancers and tolerates infrastructure that no longer answers. It never stands in for accepting the volume loss. On Proxmox VE, when the host or jumphost is unreachable, it gives up on the VMs and leaves them behind; `ankra cluster proxmox left-behind-vms <cluster_id>` lists them. A cluster with persistent volumes still stays deprovisioning until the host answers and the disks are deleted.
 - **A stopped cluster** can be terminated too: the volumes recorded at stop time are still known and named.
 
 | Provider | What happens to persistent volumes |
@@ -355,6 +355,7 @@ A few choices cannot be changed on a running cluster. They are made in the creat
 - **Distribution.** `kubeadm` (the default everywhere: portal, CLI and API) is upstream Kubernetes with containerd; its versions are plain tags such as `v1.33.2`. `k3s` is a single-binary distribution; its versions look like `v1.33.2+k3s1`.
 - **CNI** (`cni`). kubeadm clusters always run Cilium. k3s clusters choose `flannel` (the default), `calico` or `cilium`; AWS defaults to Cilium for both distributions. The CNI cannot be changed later.
 - **CNI features** (`cni_features`). Cilium offers `kube_proxy_replacement`, `hubble` and `wireguard_encryption`; Calico offers `ebpf_dataplane`; flannel takes none. On k3s, `kube_proxy_replacement` and `ebpf_dataplane` need a single control plane.
+- **Network mode** (`network_mode`). Ankra Cloud clusters take `ipv6_only` (the default) or `ipv4_nat`. UpCloud and Proxmox VE clusters take `private_network` (the default) or `wireguard_mesh` (kubeadm only); an UpCloud zone pool spread over several zones takes `wireguard_mesh` by itself and refuses `wireguard_encryption` beside it. A mesh cannot be added to a running cluster. Hetzner, OVHcloud, DigitalOcean, Scaleway, AWS EC2 and HPE Morpheus take no network mode.
 - **etcd topology** (kubeadm only). `stacked` (the default) runs etcd on the control plane nodes. `external` runs it on 3 or 5 dedicated machines (`etcd_node_count`), sized by a provider-specific field:
 
 | Provider | Field that sizes the etcd machines |
@@ -383,6 +384,15 @@ The release is set when the cluster is created and when a cluster state snapshot
 With stacked etcd, the one upgrade that moves an older cluster onto the etcd Ankra pins is the one from 1.36 to 1.37. etcd needs every member on `3.6.11` or later before any member moves to 3.7, and kubeadm's 1.36 etcd is `3.6.8-0`. So when you start that upgrade and a member runs below `3.6.11`, Ankra first moves every member to `3.6.17-0`, one control plane at a time, while the cluster stays on 1.36. Then the upgrade takes etcd to `3.7.4-0`. The upgrade preflight says beforehand that etcd moves first, and which members run below `3.6.11`. If a move is refused or fails, the upgrade stops before the hop and says why, and the cluster stays on 1.36.
 
 ---
+
+### How the control plane rides out a slow disk
+
+A kubeadm cluster Ankra creates gives etcd and kube-apiserver more time before a slow write to the control plane's disk counts as a failure, so a stall of a few seconds no longer starts an etcd election or restarts kube-apiserver:
+
+- **etcd**, with the default stacked topology, runs with `--heartbeat-interval=500` and `--election-timeout=5000` instead of kubeadm's 100 and 1000 milliseconds. A member waits at least 5 seconds without hearing from the leader before it calls an election.
+- **kube-apiserver** runs with `--etcd-healthcheck-timeout=10s` and `--etcd-readycheck-timeout=10s` instead of 2 seconds. Its liveness check, which the kubelet restarts it on, waits up to 10 seconds for etcd to answer.
+
+The cost is slower failover: when the control plane that holds the etcd leader fails without shutting down cleanly, the other members elect a new leader after 5 to 10 seconds instead of 1 to 2. Clusters created before 20 December 2026, and some created early that day, keep kubeadm's values until Ankra moves them, one control plane at a time; ask support to have yours moved. Ankra moves only clusters with stacked etcd: an older cluster with `external` etcd keeps kube-apiserver's 2 second timeouts. When a cluster's `kubeadm-config` already sets any of these flags to a value of its own, the move changes none of the four, and the cluster keeps its own values.
 
 ## Next steps
 
