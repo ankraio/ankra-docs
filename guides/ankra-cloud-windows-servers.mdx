@@ -1,0 +1,142 @@
+---
+title: Windows Servers on Ankra Cloud
+description: Run Windows Server on Ankra Cloud with your own image and licence - import the image, create the server, read its Admin password and connect with Remote Desktop.
+---
+
+Ankra Cloud runs Windows servers from a Windows image you bring. You import your own Windows Server image as a custom image, create servers from it like from any other image, and connect with Remote Desktop, SSH or the serial console.
+
+<Warning>
+**Bring your own licence.** Ankra Cloud does not provide, sell or license Windows, and offers no Windows template. You are responsible for having a Windows licence that permits running Windows on Ankra Cloud. Ankra Cloud does not check it.
+</Warning>
+
+## Before you start
+
+- **An Ankra Cloud account**, with the [`ankra-cloud` CLI](https://cloud.ankra.app/docs/cli) signed in or an API token from **Settings** in the [Ankra Cloud console](https://cloud.ankra.app), exported as `ANKRA_CLOUD_TOKEN`.
+- **A Windows Server image** that meets the requirements below, as a qcow2, raw or single-file VMDK, at an https URL you control, and its SHA-256.
+- **An RSA SSH key** (`ssh-rsa`) among the server's keys. Windows encrypts its first `Admin` password to an RSA key only, so a server with no RSA key gets no password.
+
+## What the image needs
+
+A server boots your image as it is. These are what make it start, find its network and let you in:
+
+| Requirement | Why |
+|---|---|
+| x86-64, generalised with sysprep | Windows servers run on x86-64 only. A generalised image takes a new identity on each server. |
+| UEFI boot from `\EFI\BOOT\BOOTX64.EFI` | Servers start with UEFI firmware that keeps no boot entries and boots the removable-media path. An image installed for BIOS boot does not start. |
+| virtio storage and network drivers (the virtio-win `viostor` and `NetKvm` drivers) | Without them Windows finds no disk and no network adapter. |
+| A cloud-init-compatible agent for Windows that reads the NoCloud seed | Every server gets a seed: a FAT volume labelled `CIDATA` on a disk of its own, with no partition table. From it the server gets its hostname (`local-hostname`), its static IPv6 and IPv4 addresses, routes, MTU and nameservers (`network-config`, netplan version 2), its SSH keys (`public-keys`) for an `Admin` user your agent adds to Administrators, and your `user-data` (PowerShell starting `#ps1_sysnative`, or cloud-config). |
+| The agent applies the IPv6 default route | The IPv6 gateway is a link-local address. Check that your agent version adds it as a route; some apply only the IPv4 one, and the server then has no IPv6. |
+| The agent sets the first `Admin` password and posts it to the metadata service | The agent sets a random password, encrypts it with one of the server's RSA keys (PKCS#1 v1.5) and posts the result. Point the agent at the OpenStack-compatible metadata service under `http://169.254.169.254/password/` (or `http://[fd00:ec2::254]/password/` on an IPv6-only server): there it lists only the server's first RSA key, so the password the agent posts to `openstack/latest/password` is encrypted to that key, the one **Get password** and `ankra-cloud servers password` decrypt with. |
+| OpenSSH Server, with the server's keys in `administrators_authorized_keys` | SSH with your keys works on every server, with or without a password. |
+| Remote Desktop on, with Network Level Authentication, and its firewall rule open for every profile | Remote Desktop is the usual way in. |
+| Emergency Management Services on COM1 at 115200 | The serial console then reaches the Special Administration Console, even when the network is down. |
+| The clock in UTC (`RealTimeIsUniversal` set to 1) | Ankra Cloud keeps the hardware clock in UTC. |
+
+The image is as up to date as the media you built it from. Run Windows Update after the first boot, or rebuild your image regularly.
+
+## 1. Import the image
+
+<Tabs>
+  <Tab title="CLI">
+    ```bash
+    ankra-cloud custom-images import --zone se-sto1 --title windows-server-2025 \
+      --url https://images.example.com/windows-server-2025.qcow2 \
+      --sha256 <sha256-of-the-file> --guest-family windows
+    ```
+  </Tab>
+  <Tab title="API">
+    ```bash
+    curl -X POST https://cloud.ankra.app/v1/custom-images \
+      -H "Authorization: Bearer $ANKRA_CLOUD_TOKEN" \
+      -H 'Content-Type: application/json' \
+      -d '{ "zone": "se-sto1", "title": "windows-server-2025", "source_url": "https://images.example.com/windows-server-2025.qcow2", "sha256": "<sha256-of-the-file>", "guest_family": "windows" }'
+    ```
+  </Tab>
+  <Tab title="MCP">
+    The Ankra Cloud MCP tool `import_custom_image` takes the same fields, `guest_family: windows` included.
+  </Tab>
+</Tabs>
+
+`guest_family: windows` is what makes it a Windows image: servers from it start with Windows' hypervisor enlightenments and a stable identity, and get the Remote Desktop and password features below. Left out, the image is imported as Linux.
+
+The import returns an operation. When it finishes, the image is `online` and listed among your custom images in the console. It counts against your storage quota and is billed at the snapshot price per GiB of its size and month. An image belongs to one zone; copy it to another with `POST /v1/custom-images/{id}/copy`. The URL rules, formats and size limits are those of any [imported image](https://cloud.ankra.app/docs/concepts/storage-and-backups#importing-an-image-from-a-url).
+
+## 2. Create the server
+
+Create the server in the console, or with the CLI or API, with the image's id as its template:
+
+```bash
+ankra-cloud servers create --zone se-sto1 --hostname win1 --plan <plan> \
+  --template <custom-image-id> --ssh-key-file ~/.ssh/id_rsa.pub --public-ipv4
+```
+
+- **Plan.** A Windows server needs at least 2 vCPUs and 4 GiB of memory. A smaller plan is refused, and the console marks it **Too small for Windows**.
+- **Public IPv4.** The console turns it on for a Windows image, so Remote Desktop works from networks that have no IPv6. It is a priced add-on and you can turn it off. Windows has no IPv4 translation of its own, so an IPv6-only Windows server reaches IPv4 sites only by name, through DNS64 and NAT64.
+- **SSH keys.** Include an RSA key. The console warns when none of the chosen keys is one.
+
+First boot takes a few minutes while Windows applies the seed and restarts.
+
+## 3. Read the Admin password
+
+The server encrypts its first `Admin` password to its first RSA key and posts it once. Nothing on Ankra Cloud can decrypt it: you decrypt it with your private key.
+
+- **Console.** On the server's **Overview**, the **Connect with Remote Desktop** panel has **Get password**. Paste your private key or read it from a file. It is used in your browser only and never sent.
+- **CLI.**
+
+  ```bash
+  ankra-cloud servers password <server-id> --identity ~/.ssh/id_rsa
+  ```
+
+  A key with a passphrase also needs `--passphrase-file`.
+- **API.** `GET /v1/servers/{id}/password` returns the ciphertext with the fingerprints of the server's RSA keys. It answers 404 until the server has posted a password.
+
+A reboot keeps the password. A rebuild starts from a fresh disk, and the server posts a new one. Change the password in Windows whenever you like; Ankra Cloud keeps only the first one, encrypted.
+
+A server without an RSA key posts no password. Sign in over SSH with your key and set one with `net user Admin <password>` before you use Remote Desktop.
+
+## 4. Connect
+
+- **Remote Desktop.** Connect to the server's RDP address and sign in as `Admin`. The **Connect with Remote Desktop** panel shows it with **Download .rdp file**, and the API returns it as `rdp_address`. With a public IPv4 the address is `<ipv4>:3389`, reachable from any network as long as Remote Desktop is on in the image and no firewall blocks port 3389. Without one it is `[<ipv6>]:3389`, reachable from networks that have IPv6, or through a bastion.
+- **SSH.** With OpenSSH Server in the image, `ssh Admin@<address>` with one of the server's keys.
+- **Serial console.** With Emergency Management Services on in the image, the server's **Console** shows the Special Administration Console, a text console, not the Windows desktop. Type `cmd`, then `ch -si 1`, to open a command prompt. It works when the network does not.
+
+## Server identity and activation
+
+Each Windows server has a firmware (SMBIOS) identity named after it: its system UUID and serial number are the server's id, the manufacturer is `Ankra` and the product is `Ankra Cloud Server`. The identity stays the same across stop and start, moves between hosts and rebuilds, so Windows activation and software licensed to the machine see the same machine. Check it in PowerShell:
+
+```powershell
+Get-CimInstance Win32_ComputerSystemProduct | Select-Object UUID
+```
+
+## Virtual TPM
+
+A server can have a virtual TPM 2.0, for measured boot and BitLocker. Choose it when you create the server, with `tpm: tpm2` in `POST /v1/servers`, `--tpm tpm2` on `ankra-cloud servers create`, or `tpm` in Terraform. It cannot be added later.
+
+- Its state is kept on a small storage of the server's own, which the plan pays for, backups included. It is not listed among your storages or backups.
+- It moves and is backed up with the server under the boot storage's backup rule, and is deleted with the server.
+- A rebuild clears it, so a rebuilt Windows finds none of the keys the old one sealed. Keep your BitLocker recovery key outside the server.
+- A server with a TPM never moves live: host maintenance moves it stopped, with its TPM state.
+
+## Limits
+
+- Ankra Cloud offers no Windows template and no licence-included Windows.
+- There is no graphical console: reach the desktop with Remote Desktop.
+- Secure Boot is not offered for Windows servers yet.
+- A Linux server cannot be rebuilt into Windows. Create a new server from the Windows image.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| The server does not start, or the console shows no boot loader | The image was installed for BIOS boot or has no `\EFI\BOOT\BOOTX64.EFI`. Rebuild it as a UEFI image. |
+| Windows stops with `INACCESSIBLE_BOOT_DEVICE` | The image has no virtio storage driver. Add it before sysprep. |
+| Create is refused for the plan | A Windows server needs at least 2 vCPUs and 4 GiB of memory. Pick a larger plan. |
+| **Get password** or `servers password` answers 404 | The server has not posted a password yet: wait a few minutes after first boot. If it never comes, the server has no RSA key, the metadata service is off for it (`PUT /v1/servers/{id}/metadata` turns it on), or the image's agent does not post one. Sign in over SSH and set a password. |
+| The password does not decrypt | The private key is not the one it was encrypted to. Use the key whose fingerprint the dialog or the API lists first. |
+| Remote Desktop does not answer over IPv6 but IPv4 works | The image's agent did not apply the IPv6 default route. Fix the agent in the image, or connect over IPv4. |
+| Remote Desktop does not answer at all | The server has no public address (`rdp_address` is null), Remote Desktop or its firewall rule is off in the image, or the server's firewall in Ankra Cloud blocks port 3389. The serial console still reaches the server. |
+
+## Related
+
+- [Importing an image from a URL](https://cloud.ankra.app/docs/concepts/storage-and-backups#importing-an-image-from-a-url) - formats, URL rules and billing of custom images.
+- [Ankra Cloud servers, disks and quota](/guides/ankra-cloud-servers-and-disks)
