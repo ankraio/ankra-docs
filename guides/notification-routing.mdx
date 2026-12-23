@@ -39,6 +39,36 @@ Two consequences follow, and both matter when you are deciding how to configure 
 
 The netting happens before anything is queued, so a de-duplicated rule never produces a delivery at all. The one case where a destination can see the same firing twice is if the alert's trigger record has already been removed by the time routing runs: Ankra then cannot tell what the alert covered, and delivers rather than risk staying silent. It errs towards a duplicate, never towards a missed alert.
 
+## Repeats and resolutions reply in one thread
+
+On a Slack destination where **How Ankra posts** is **To a channel**, the first message about a problem starts a thread. Everything after it replies in that thread and is not sent to the channel: a reminder that it is still firing, the same problem firing again, and the message that it is resolved. When Ankra AI posts the ticket filed for an alert to the same Slack channel, the ticket joins the alert's thread and its updates reply there. In another channel, the ticket opens its own thread.
+
+A new AI ticket that Ankra AI is going to work may ask for a person within its first minutes. When the ticket would open its own thread, and its **AI ticket needs a person** notification goes to the same Slack channel through a destination that posts **To a channel**, the ticket's conversation waits before it starts: about three minutes at most, and less when the ticket's first run ends without asking. If the ticket asks in that time, the notification is the only message in the channel, with its buttons, and the ticket's conversation replies in its thread. Otherwise the ticket opens its own thread as before. A ticket that joins an alert's thread, or the thread of an earlier ticket for the same problem, does not wait, and its notification is a message of its own in the channel. A destination that uses a template of your own is not waited for either: its message carries no buttons, so the ticket's conversation starts at once and its question carries the buttons, unless the board posts only a ticket's first message.
+
+A thread takes replies for 7 days after its first message. After that, or once the destination points at another channel, the next message starts a new thread.
+
+When an alert that reached a destination through a routing rule clears, that destination is told it resolved. This includes alerts an external [Alertmanager](/guides/alertmanager-to-ankra) sends to Ankra.
+
+An AI insight, an agent that went offline, a failed pipeline run, security scans that stopped, a resource whose health degraded (`resource_health_degraded`), a failed deployment (`resource_deployment_failed`, and `resource_deployment_still_failing` when it kept failing), a failed backup (`backup_run_failed`) and the [node disk, volume and certificate notifications](#disk-and-certificate-kinds) are announced the same way: when one resolves, each destination that was told about it is told it resolved. A degraded resource resolves when it reports healthy again, and a failed deployment when a later deployment of the resource succeeds; a resource that was deleted or taken down closes either card without telling anyone, because nothing recovered. A failed backup resolves when a later backup of the same stack on the same cluster succeeds. A deployment that fails again after its recovery was announced is announced again at once. For a failed pipeline run, a destination that also gets the passing run's own notification (`pipeline_run_succeeded`) hears about the recovery from that one instead: it is not told that the failed run resolved, and the failed run's card there stays as it was posted.
+
+On a Slack channel the Ankra bot posts to, the message that it resolved replies in the thread and, unless the destination uses a template of your own, the thread's first card turns resolved: its icon becomes a check mark, **Fired again** or **Still firing** is gone, and it gains the line **Resolved on its own** and when. A failed pipeline run's first card becomes the message that it recovered, naming the run that passed. Other notifications do not announce that they resolved, and their cards stay as they were posted.
+
+A notification can also close because what it was about is gone: its node, certificate, resource, application or cluster was deleted. Nothing was fixed, so no destination is sent a message. On a Slack channel the Ankra bot posts to, a card Ankra posted or replied under in the last 14 days changes in place: its icon turns white and it gains a line such as **Closed: the cluster was deleted.** and when. Ankra cannot change an older card, a message it sent any other way, or a card drawn from a template of your own, so those stay as they were posted.
+
+A Slack incoming webhook, Microsoft Teams, Discord, PagerDuty and other webhooks are not threaded: each alert message there is a new post.
+
+## What a delivered card shows
+
+A card Ankra builds for Slack or Microsoft Teams says what the notification is about before anything else:
+
+- **The headline** is the notification's title and a short summary. An AI insight's summary is the opening sentences of its root-cause analysis that fit in 300 characters. When those say too little, it reads on to the last whole word that fits and ends with `…`. The card carries only this summary, not the rest of the analysis.
+- **Cluster**, **Resource**, **Namespace** and **Job** follow, each one only when the notification has it. An AI insight names the resources it is about, for example `kube-apiserver-prod-cp-1 (Pod)`, and counts any past the third (`api-1, api-2, api-3 and 2 more`).
+- **Then** when it happened and, when they apply, how many times it happened in the last 24 hours and whether it fired again or is still firing.
+
+The short text a phone shows for a Slack message names the cluster too: `Critical · Critical AI Insight: <title> on <cluster>`. A pipeline run's card shows its repository, its branch, tag or pull request, and its commit instead of a resource.
+
+A webhook with a [template of your own](/guides/webhooks#template-variables) gets the same facts as `{{cluster_name}}`, `{{resource_name}}`, `{{resource_type}}` and `{{namespace}}`.
+
 ## How a rule matches
 
 A routing rule sets any combination of six filters. Every filter it sets must match; a filter it leaves empty matches everything.
@@ -47,7 +77,7 @@ A routing rule sets any combination of six filters. Every filter it sets must ma
 |---|---|---|
 | Kind | All kinds | The notification's kind is in the rule's kind list (or, for a negated list, is not in it) |
 | Severity | All severities | The notification's severity is exactly the rule's severity |
-| Cluster | All clusters | The notification is about that cluster |
+| Cluster | All clusters | The notification is about that cluster, about one of the clusters the rule lists, or about a cluster whose environment label the rule lists. A rule sets one of the three. The label is read when the notification is delivered, so a cluster labelled later is covered; a notification about no cluster, or about a cluster with no label, never matches a rule that sets this filter |
 | Source | All sources | The notification's source id is exactly the rule's source id - for alert firings, the alert id |
 | Application | All applications | The notification is about that application. A notification that names no application never matches a rule that sets this filter |
 | Reference pattern | All branches, tags and pull requests | The branch, tag or pull request the notification is about matches the rule's glob, see [Scope a route to one application and its default branch](#scope-a-route-to-one-application-and-its-default-branch). A notification that names no reference never matches a rule that sets this filter |
@@ -61,12 +91,12 @@ Adding, changing and deleting rules needs a role that manages alerts; without it
 1. Open **Integrations & alerts → Notification routes** and click **Add rule**.
 2. Under **Send to**, choose **A destination** and pick it under **Destination**, or **The Ankra app** for a push to phones and choose **Who** (see [Send to phones](#send-to-phones)).
 3. Under **Which notifications**, choose **Every kind**, **Only these kinds** or **Every kind except these**, and tick the kinds.
-4. Narrow it, if you like, with **Severity**, **Cluster**, **Application** and **Branch or reference**.
+4. Narrow it, if you like, with **Severity**, **Cluster**, **Application** and **Branch or reference**. **Cluster** here takes one cluster. A rule for several clusters or for an environment label is made under **Security → Alerts → New alert**, through the API or with the MCP tools (`cluster_ids`, `environments`); the CLI does not take them yet. Changing such a rule here keeps them (**As it is: …**) unless you choose another **Cluster**.
 5. Under **When it matches**, keep **Send it there**, or choose **Keep it away from there**.
 6. Set **Priority** (lower numbers are checked first; a new rule starts at 100) and, if this rule should end the walk, switch on **Stop here when it matches**.
 7. Click **Add rule**.
 
-**You should see** the rule in the list under **Routing rules**, titled with its kinds (for example **Every kind**), with a line such as **To Platform alerts · Any severity · every cluster · Priority 100**. A **Keep it away from there** rule wears **Keeps it away**.
+**You should see** the rule in the list under **Routing rules**, titled with its kinds (for example **Every kind**), with a line such as **To Platform alerts · Any severity · every cluster · Priority 100**. A rule for several clusters says how many (**3 clusters**), and one for environment labels names them (**clusters labelled production or staging**). A **Keep it away from there** rule wears **Keeps it away**.
 
 To check it, open the rule's options menu (**…**) and choose **Send a test**. The page says **Test sent** and **A sample is on its way to** the destination; check it there in a minute. **Send a test** is on rules that send, not on rules that keep notifications away. Then check where real notifications go with [Where would it go?](#preview-what-would-be-delivered).
 
@@ -199,6 +229,31 @@ To send them somewhere specific, such as a security channel, create a rule that 
 ankra alerts routes create --destination-id <destination-id> --kinds cluster_access_policy_changed,cluster_access_elevated_grant
 ```
 
+## Disk and certificate kinds
+
+Four kinds tell you that something is about to stop working, without an alert rule and without a Prometheus. Ankra looks at every online cluster about every ten minutes. They are **not** opt-in: they reach catch-all rules (**Every kind**) and, when no rule matches, the [home channel](#the-home-channel-fallback), with no configuration.
+
+| Kind | What it reports | Severity |
+|---|---|---|
+| `node_disk_pressure` | A node's own disk is at 85% or more, or the node reports that it is under disk pressure and Kubernetes starts removing pods from it. | `warning` from 85%, `critical` from 95% or under disk pressure |
+| `volume_nearly_full` | A PersistentVolumeClaim is at 85% or more of its size. It needs agent 2.1.1442 or later on the cluster, and a pod that mounts the claim. | `warning` from 85%, `critical` from 95% |
+| `certificate_expiring` | A cert-manager certificate expires within 14 days or has expired, and cert-manager should have renewed it more than an hour ago. One that is about to renew on time is never reported. | `warning`, `critical` from 3 days before it expires |
+| `certificate_renewal_failed` | cert-manager tried to issue or renew a certificate, failed, and the certificate has not been ready for at least 30 minutes. | `warning` |
+
+Each node, volume and certificate is reported once at each level. A cluster without cert-manager gets no certificate notifications.
+
+When the problem clears, the notification closes and each destination that was told about it is told it resolved: a disk or volume once it is under 80%, a certificate once cert-manager has renewed or issued it. A volume's notification also closes when its claim is deleted, but no destination is told it resolved, because nothing recovered: a Slack card the Ankra bot posted is changed to say the volume was deleted, and a webhook, Teams or a phone hears nothing. A node that stops reporting disk pressure while its disk is still at 80% or more keeps its notification open and `critical`, with the disk's usage in it, until the disk is under 80%; this is not sent again. If Ankra cannot read that node's disk, the notification closes 30 minutes after the node stopped reporting disk pressure, and is announced as resolved. Any other notification about a disk Ankra cannot read stays as it is.
+
+A disk at 85% is a `warning` notification. At 95% a `critical` one takes its place, and that is the one whose resolution is announced. A destination whose rule takes only `warning` hears about the disk at 85% but not when it clears; on a Slack channel the bot posts to, its card changes to say a newer notification took its place.
+
+When you delete a cluster, Ankra closes its open notifications about the cluster and what ran on it: its agent, deployments and syncs, alerts and security findings, backups and restores, nodes, disks and certificates, and upgrades or OS updates that were planned. Other notifications stay open, for example the ones about cost and credit, access, support, pipelines, Ankra AI's requests and sessions, and ones that record something that already happened.
+
+To send them somewhere specific, create a rule that names them:
+
+```bash
+ankra alerts routes create --destination-id <destination-id> --kinds node_disk_pressure,volume_nearly_full,certificate_expiring,certificate_renewal_failed
+```
+
 ## Automatic OS updates notice
 
 One kind tells you, 14 days ahead, that Ankra will start patching a cluster's nodes without anyone asking. It is `warning` severity and **not** opt-in: it reaches catch-all rules (**Every kind**) and, when no rule matches, the [home channel](#the-home-channel-fallback), with no configuration.
@@ -236,6 +291,21 @@ The **Notification routes** page does not offer these kinds. To send them somewh
 ankra alerts routes create --destination-id <destination-id> --kinds cluster_upgrade_started,cluster_upgrade_completed,cluster_upgrade_verify_failed
 ankra alerts routes update <route-id> --exclude-kinds cluster_upgrade_started,cluster_upgrade_completed
 ```
+
+## Backup, restore and clone kinds
+
+A [backup, restore or clone run](/guides/backups#follow-a-run) reports its outcome once, when the run ends, as a kind of its own. Only `backup_run_succeeded` is [opt-in](#opt-in-kinds); the others reach catch-all rules (**Every kind**) with no configuration.
+
+| Kind | Severity | What it reports |
+|---|---|---|
+| `backup_run_failed` | `warning` | A backup run of a Stack failed, or finished but its restore point could not be completed. |
+| `backup_run_succeeded` | `info` | A backup run succeeded. |
+| `restore_run_failed` | `critical` | A restore failed, or a run of kind `dr_drill` or `environment_hydrate` did. |
+| `restore_run_succeeded` | `info` | A restore succeeded, or a run of kind `dr_drill` or `environment_hydrate` did. |
+| `data_clone_failed` | `warning` | Cloning a Stack with its data failed. |
+| `data_clone_completed` | `info` | Cloning a Stack with its data finished. |
+
+The steps that move a run's data (**Verify backup vault access**, **Back up stack data**, **Verify uploaded backup objects** and **Restore stack data**) raise no **Operation failed** (`execution_failed`) or **Operation stalled** (`execution_stalled`) card: a step that fails may be tried again within its run, and the run's own card says how the run ended. So a failed backup is one card, at the severity in this table. A clone that deploys its Stack after the restore deploys it like any other Stack, so a failed deploy also raises that Stack's own cards. A run someone cancels raises no card.
 
 ## Evaluation order
 
@@ -287,6 +357,27 @@ So that rule is a global mute for route-driven delivery, and only for route-driv
 **Stop on match** (**Stop here when it matches** in the rule form, `--stop-on-match` in the CLI) halts the walk at the first matching rule that carries it. Rules with a lower priority are never evaluated, whatever their mode. Combined with priority it gives you a first-match-wins rule: put the specific rule at a low priority with Stop on match, and let the catch-all sit at priority 100.
 
 Stop on match does not by itself deliver or suppress anything - it only ends the walk. The running set at that moment is what gets delivered.
+
+## Decide from Slack
+
+When a route sends a notification that asks a person to decide something to a Slack channel the Ankra bot posts to, the card carries the decision's own buttons:
+
+| Notification | Buttons |
+|---|---|
+| Pipeline authority approval needed, the repository's default branch | **Approve**, **Reject**, **Review in Ankra** |
+| Pipeline authority approval needed, another branch or a pull request | **Reject**, **Review in Ankra** |
+| AI ticket needs a person | The question's options when the ticket asks one, **Assign to me**, **Review in Ankra** |
+| AI ticket plan awaiting approval | **Review the plan in Ankra** |
+
+The buttons act when the Slack workspace's AI mode is **Agent**. In **Ask** mode, where a new connection starts, the card still shows them, and a press is answered privately and changes nothing. An organisation admin sets the mode on the workspace's row ([Connecting Slack](/platform/ai-connections#connecting-slack)).
+
+From Slack you approve pipeline settings for the repository's default branch only. Settings for another branch or a pull request are approved in Ankra, where the whole change is shown: approving them lets code that has not merged run with the protected settings. Ankra checks this when you press **Approve**, so a card that still shows the button for such a request answers privately with a link to Ankra and loses the button. **Approve** on a default-branch card asks you to confirm, naming the repository and the branch. Runs of that pipeline definition then get the protected settings the card lists, and the runs that waited for them run again.
+
+A button acts as the person who presses it, with the same permissions as in the web app: approving or rejecting pipeline settings needs `pipelines.manage`. Someone whose Slack account is not linked to Ankra is asked to connect it first. Someone Ankra does not permit, such as a member whose role can only view, is told so privately with a link to the request, and stays connected. The same holds for **Acknowledge** and **Snooze 1h** on an alert card. For pipeline settings, the audit log records the approval or rejection under their name, from Slack.
+
+Your Slack link acts in one project. A pipeline settings request in another project is answered privately with a link to open it in Ankra.
+
+Once a pipeline settings request is decided, here or anywhere else, the next press replaces the buttons with who decided what, and when. On an AI ticket card, a press on a ticket that no longer waits says where the ticket stands now. A repeated card says **Still firing** when it is a reminder and **Fired again** when the request was reopened, as other routed cards do. A card sent through an incoming webhook URL, or to a destination that uses a template of your own, keeps a link instead of buttons.
 
 ## Send to phones
 
