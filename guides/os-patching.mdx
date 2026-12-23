@@ -36,7 +36,7 @@ curl -fsS -H "Authorization: Bearer $ANKRA_API_TOKEN" \
 ```
 </CodeGroup>
 
-The answer carries the cluster's policy, with when the window next opens and whether it is open now, the newest run host by host, the last dry run, and the **security lag** verdict: whether held-back security updates have been pending longer than the policy's `security_lag_days`. A cluster nobody configured reads the default policy, marked as not stored. The policy also carries the cluster's OS updates `mode` (`automatic` or `advisory`), why it has it in `mode_source` (`chosen`, `environment` or `notice_period`) and in a sentence in `mode_reason`, any node group overrides in `node_group_modes`, and, once the organisation has been told that the cluster becomes automatic, the moment it does in `automatic_from`.
+The answer carries the cluster's policy, with when the window next opens and whether it is open now, the newest run host by host, the last dry run, and the **security lag** verdict (see [The security lag](#the-security-lag)). A cluster nobody configured reads the default policy, marked as not stored. The policy also carries the cluster's OS updates `mode` (`automatic` or `advisory`), why it has it in `mode_source` (`chosen`, `environment` or `notice_period`) and in a sentence in `mode_reason`, any node group overrides in `node_group_modes`, and, once the organisation has been told that the cluster becomes automatic, the moment it does in `automatic_from`.
 
 Over MCP and in chat the same read is `get_os_patch_status`.
 
@@ -119,7 +119,7 @@ On the CLI, `--enable` chooses the `automatic` mode and `--disable` chooses `adv
 | `window_duration_hours` | `4` | 1 to 12. A window that runs past midnight belongs to the day it opened on |
 | `cadence_days` | `7` | 1 to 90 |
 | `include_stateful_nodes` | `false` | Whether runs drain nodes with single-replica stateful workloads |
-| `security_lag_days` | `14` | 1 to 90. How long held-back security updates may stay pending before the cluster reports a security lag |
+| `security_lag_days` | `14` | 1 to 90. How long held-back security updates may stay pending, and hosts may wait for a reboot, before the cluster reports a security lag |
 
 Whether a cluster nobody configured is patched automatically depends on what it is used for, see [When nobody chose a mode](#when-nobody-chose-a-mode); a production cluster is not, because patching drains and can reboot every node. Until the status shows a run Ankra started on its own, start runs by hand as in step 3. The default window has no Friday or weekend starts, so a run that goes wrong meets a working day. A person can always run a patch by hand, whatever the mode.
 
@@ -195,6 +195,26 @@ A name that is not one of the cluster's node groups is refused with `409`, which
 ### The daily dry run
 
 Ankra takes the dry run of step 2 on its own, about once a day, on every running cluster it built on the providers above, whatever its mode, so the status read's last dry run and its security-lag verdict stay about a day old at most. It changes nothing on the hosts, never queues ahead of a dry run a person starts, and is listed with the cluster's operations (`ankra cluster operations list` and the cluster's **Operations** page) as started by the platform, not by a person. Ankra leaves a cluster for later while it is not running, while a dry run or another operation that changes its nodes is in flight, and while none of its nodes is up. When a daily dry run fails, the cluster shows one warning, which stands until a later dry run succeeds, and the next daily attempt waits a week rather than a day.
+
+### The security lag
+
+The security lag verdict says whether the cluster's hosts are getting their security updates. It counts three kinds, because unattended upgrades clears only one of them and a rolling run clears the other two:
+
+| Kind | Field | Cleared by | Behind after |
+|---|---|---|---|
+| Held-back security updates | `held_back` | Rolling runs only | The policy's `security_lag_days` |
+| Every other security update | `not_held_back` | Unattended upgrades, every morning | 2 days |
+| Hosts waiting for a reboot (`/var/run/reboot-required`) | `reboot_pending` | A rolling run that reboots them; unattended upgrades never reboots | The policy's `security_lag_days` |
+
+Each kind's verdict is `none`, `behind` or `unknown`, with how many are pending and for how many days. The top-level `state`, `days_pending`, `threshold_days` and `message` lead with the worst kind. A `not_held_back` lag means a host missed its daily unattended upgrades run: a node that lived less than a day, or a host where unattended upgrades does not run. A `reboot_pending` lag means hosts are still running the kernel or libraries they booted with: run a rolling patch to reboot them.
+
+## New nodes
+
+A node Ankra installs on a kubeadm cluster, whether the cluster is being built, scaled up or a node replaced, installs its pending OS updates before it joins the cluster, and reboots once when an update asks for it. It installs what unattended upgrades would install on that node and nothing else: the held-back packages still arrive only through rolling runs. It adds at most about 40 minutes to a node's install, the reboot included. When the update step fails or runs out of time, the node joins anyway, and the next morning's unattended upgrades and the security lag pick up what is left. A node that does not come back from its reboot fails its install, as any unreachable node does. Nodes of k3s clusters still join with their image's pending updates.
+
+A worker of a node group with autoscaling on joins without this step, as every node did before it existed. The autoscaler gives a new node 15 minutes to register, and on an image with many updates pending the step alone can take that long, so the autoscaler would give up on the node while it was still updating. Its pending updates arrive with the next morning's unattended upgrades, which never reboot a node, so an update that needs a reboot, such as a new kernel, takes effect only once a rolling run reboots it. Until then the security lag counts the node among the hosts waiting for a reboot. Control planes and the nodes of node groups without autoscaling still install them before they join.
+
+On Ankra Cloud, `debian-13`, `debian-12` and `ubuntu-24.04` name the newest build of each template that Ankra has published, not a fixed image, so a server created today boots that build rather than the one that was current when the cluster was built. A server that is already running keeps the build it booted.
 
 ## Troubleshooting
 
