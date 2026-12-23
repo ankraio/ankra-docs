@@ -141,7 +141,7 @@ A healthy application robot comes back enabled, with `expires_at: -1` and exactl
 
 The robots above are Ankra's: one push robot per application, and the organisation's `ankra-harbor-ci` and `ankra-harbor-pull` logins. For anything that logs in to your project without Ankra in the loop - a CI system you run yourself, a laptop pushing an image by hand, a cluster Ankra does not manage pulling from the project - create a robot of your own.
 
-A robot is a named login bound to **one project**: your organisation's own, unless you [pick another](#scoping-a-robot-to-one-project). It is a project-level robot on the registry, so whatever it is allowed to do, it does it on that project and reaches nothing else on the registry. Its secret is shown exactly once, when it is created or rotated. The login is also stored as the managed registry credential `ankra-harbor-robot-<name>`, so clusters and applications can reference it like any other registry credential; it cannot be edited or deleted through the generic credential lanes, only revoked here.
+A robot is a named login bound to **one project**, your organisation's own unless you [pick another](#scoping-a-robot-to-one-project), or to [several](#one-robot-for-several-projects). Whatever it is allowed to do, it does on those projects and reaches nothing else on the registry. Its secret is shown exactly once, when it is created or rotated. The login is also stored as the managed registry credential `ankra-harbor-robot-<name>`, so clusters and applications can reference it like any other registry credential; it cannot be edited or deleted through the generic credential lanes, only revoked here.
 
 ```bash
 # Mint one. The secret is printed once, with the docker login that uses it.
@@ -211,7 +211,7 @@ Because some of these permissions delete images, creating a robot with any permi
 
 ### Scoping a robot to one project
 
-Everything your organisation publishes lands in one registry project, so a robot bound to it can reach all of it. To give a login less, keep some images apart: create an extra project, push those images there, and bind the robot to that project. A robot reaches the one project it is bound to and nothing else on the registry.
+Everything your organisation publishes lands in one registry project, so a robot bound to it can reach all of it. To give a login less, keep some images apart: create an extra project, push those images there, and bind the robot to that project. A robot reaches the projects it is bound to and nothing else on the registry.
 
 <CliVersion since="0.49.0" command="registry robots create --registry-project" note="From v0.22.0 to v0.48.x the flag is spelled --project." />
 
@@ -233,7 +233,7 @@ ankra registry robots create staging-ci --registry-project staging
 | **Names** | 2 to 30 lower-case letters, digits and single hyphens, starting and ending on a letter or digit. `default` is your organisation's own project |
 | **How many** | Up to 5 extra projects per organisation |
 | **Settings** | Private, with the same scan policy, retention policy and storage quota as your own project |
-| **Robots** | One project per robot. A job that needs two projects uses two robots |
+| **Robots** | A robot can be bound to this project alone or to [several projects](#one-robot-for-several-projects) |
 | **Permissions** | Listing needs `credentials.read`, creating `credentials.write`, deleting `credentials.delete` |
 
 Deleting a project never deletes anything else on the way. `ankra registry projects delete staging` is refused while the project still holds repositories, and while robot accounts are still bound to it: delete the repositories from the registry and revoke the robots first. Your organisation's own project cannot be deleted.
@@ -242,7 +242,7 @@ Ankra's own lanes keep using your organisation's own project: applications build
 
 ### Robots on a Harbor you run yourself
 
-If your organisation runs its own Harbor and has connected it to Ankra as an OCI registry, the same commands create robots there too. Name the registry entry, a credential of yours that may manage robot accounts on it, and the **one project** of that registry the robot is bound to. Ankra mints, rotates and revokes the robot with that credential, and never uses its own registry administrator on a registry it does not run. Under **Build & delivery → Registries**, in the **Registry robots** list, pick the registry under **Registry** in the create dialog: the projects it offers are the ones your Harbor holds.
+If your organisation runs its own Harbor and has connected it to Ankra as an OCI registry, the same commands create robots there too. Name the registry entry, a credential of yours that may manage robot accounts on it, and the project of that registry the robot is bound to, or [several](#one-robot-for-several-projects). Ankra mints, rotates and revokes the robot with that credential, and never uses its own registry administrator on a registry it does not run. Under **Build & delivery → Registries**, in the **Registry robots** list, pick the registry under **Registry** in the create dialog: the projects it offers are the ones your Harbor holds. Ankra tells the kind of registry from the entry's host: Google's hosts are [Google Artifact Registry](#robots-on-google-artifact-registry), a registry Ankra knows is neither (Docker Hub, GitHub Container Registry, Quay, Amazon ECR, Azure Container Registry and the like) gets no robots, and any other host is taken to be a Harbor.
 
 <CliVersion since="0.49.0" command="registry robots create --registry-project" note="From v0.25.0, when --registry arrived, to v0.48.x the project flag is spelled --project." />
 
@@ -275,11 +275,43 @@ ankra registry robots delete collector-ci --yes
 |---|---|
 | **Registry** | An OCI registry entry of your organisation, other than the Ankra registry |
 | **Admin credential** | A registry credential you stored, with project administrator rights (robot accounts) on the project. A robot login Ankra manages cannot be used |
-| **Project** | Required: one project of that registry, by its name there (such as `platform-charts`). The robot reaches that project and no other |
+| **Project** | Required: at least one project of that registry, by its name there (such as `platform-charts`), and up to 20. The robot reaches those projects and no other |
 | **Login** | `robot$<project>+user-<name>`, with your registry's robot prefix |
 | **Permissions** | The same scopes, permissions and expiry as on the Ankra registry. Creating one, and listing that registry's projects, also needs `credentials.reveal`, because Ankra acts as your admin credential. So does connecting the registry entry itself with a stored credential, which Ankra then sends to that registry's host |
 
 A robot of the same name that already exists on your registry is left alone, and the create is refused: pick another name or delete it in Harbor first. If the registry entry is deleted, or now points at another host, rotating the robot is refused and revoking it removes Ankra's copy of the login only; delete the robot in Harbor yourself if it still exists. A registry that refuses the admin credential is reported as such, so check the credential's rights on the project.
+
+### Robots on Google Artifact Registry
+
+A registry entry that points at Google Artifact Registry takes robots from the same commands, and from the create dialog in the **Registry robots** list. A robot there is a Google Cloud service account that Ankra makes in the entry's Google Cloud project and binds to one Artifact Registry role on each repository it reaches. Its secret is a key of that account, shown once.
+
+```bash
+# The Docker repositories a robot can be bound to there
+ankra registry projects list \
+  --registry my-artifact-registry \
+  --admin-credential my-gcp-robot-admin
+
+# A pull robot on the charts repository
+ankra registry robots create edge-pull --scope pull \
+  --registry my-artifact-registry \
+  --admin-credential my-gcp-robot-admin \
+  --registry-project charts
+
+# Lost or leaked: a new key, and every older key of the account deleted
+ankra registry robots rotate edge-pull
+```
+
+| Setting | What it is |
+|---|---|
+| **Registry** | An entry at `oci://<location>-docker.pkg.dev/<project>`, where a robot can reach any Docker repository of that location, or at `oci://<location>-docker.pkg.dev/<project>/<repository>`, where it reaches that repository only. An entry on `gcr.io`, `us.gcr.io`, `eu.gcr.io` or `asia.gcr.io`, such as `oci://gcr.io/<project>`, has one repository: the one named after the host |
+| **Admin credential** | A registry credential you stored with the username `_json_key` and a service account's JSON key file as the password (or `_json_key_base64` and the key base64-encoded). That service account needs Service Account Admin, Service Account Key Admin and Artifact Registry Administrator on the project |
+| **Project** | A Docker repository of that registry, by its id (such as `charts`), or up to 20 |
+| **Service account** | `ankra-<name>@<project>.iam.gserviceaccount.com`. A name too long for Google's 30 characters becomes `ankra-`, its first 17 characters, a hyphen and 6 characters of its hash |
+| **Login** | `_json_key`, with the key file as the password. The `docker login` Ankra prints pipes the key in on standard input, because the key holds quotes and line breaks |
+| **Rights** | One role on each repository: `pull` is Artifact Registry Reader, `push` is Artifact Registry Writer. With `--permission`, any delete makes it Artifact Registry Repository Administrator, a push or a new tag makes it Writer, and anything else Reader; `ankra registry robots get` shows what that role allows |
+| **Expiry** | Never. Google keys carry no lifetime Ankra can set, so a create with `--expires-in-days` is refused: rotate the key instead |
+
+Creating a robot there, and listing the repositories, needs `credentials.reveal`, as on a Harbor you run yourself. Rotating makes a new key and then deletes every other key made for the account, so only the new key logs in; if Google keeps an older key, the rotate says so and that key still logs in until you rotate again. Revoking removes the robot from each repository's access policy and deletes the service account, which deletes its keys. A service account with the robot's id that Ankra did not create is left alone, and the create is refused. If the registry entry now points at another Google Cloud project, location or repository, rotating the robot is refused and revoking it removes Ankra's copy of the login only: delete the service account in Google Cloud yourself. A robot's repositories cannot be changed after it is made; revoke it and create it again.
 
 ### One robot for several projects
 
@@ -393,6 +425,7 @@ The Secret is built from the declaration's **read** credential, at the declared 
 | `registry set` is refused: `The project 'x' does not exist on 'host', and the registry credential ... may not create it` | The project is missing and the admin credential has no project-creation right | Create the project in Harbor and make the credential its Project Admin, or allow the credential to create projects (a user under *Project creation: Everyone*, or a system robot with `project` create) |
 | `registry set` is refused: `... may not read or list projects on 'host', so the project 'x' could not be checked` | The admin credential has neither project read on `x` nor system-level `project:list` | Grant the robot system `project` list (and create), as in the permission table above |
 | `registry set` is refused: `The project 'x' exists on 'host' but the registry credential ... cannot see it` | The project is private and the admin credential is not a member of it | Make the credential a Project Admin of that project |
+| `registry set` is refused: `The registry 'host' did not answer the check for the project 'x' (...)`, or `The declared registry 'host' could not be reached with the credential ...` | The project check got no answer it could read from the declaration's host and `api_url`: the address did not resolve or answer, its certificate was not trusted, or it answered with something other than a project or a permission refusal, as a wrong `api_url` or a registry that is down does. The second form means the declaration's address is not an `http` or `https` address, or the credential has no username or password. Either way the declaration is not stored, because an unchecked project is not accepted | Read the reason in the parentheses when the message gives one, check the declaration's host and `api_url` (a Harbor serves its API at `https://<host>`) and that it answers from outside your network, then run `registry set` again |
 | A build fails at the push with `project x not found`, and the declaration was set without `--admin-credential` | The project was never checked, because nothing could check it | Create the project, or redeclare with `--admin-credential` so Ankra checks or creates it |
 | Publish readiness says the application never published, but images are in Harbor | No read credential on the declaration, or the credential cannot see the project | Name a read credential with project read + repository list/read |
 | Publish readiness says the workflow publishes elsewhere | The registry was declared after the application was created | `ankra application reconcile <application-id>`, then merge the setup pull request it raises |
