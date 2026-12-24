@@ -11,11 +11,13 @@ A managed PostgreSQL service that Ankra runs in your cluster can change after se
 - **Roll back** an upgrade whose roll failed, to the version the service ran before.
 - **Rotate its owner credential**, the password of the database owner `app`.
 
+Its disk can also [grow by itself](#let-the-disk-grow-by-itself) before it fills, up to a ceiling you choose.
+
 Each change takes two steps. Preparing it stores a review that says what will happen to the running database, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its data and its connections through all five.
 
 All five are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI rotates the owner credential from version 0.108.0, and resizes and changes PostgreSQL parameters from 0.109.0; it has no command for upgrading or rolling back yet. The web app has no page for these changes yet.
 
-A Valkey service can be resized and upgraded too, and its password rotated: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service). A NATS service's storage, CPU and memory can be resized: see [Change a Managed NATS Service](/guides/change-a-managed-nats-service). Other services, such as OpenSearch, cannot be resized, reconfigured or upgraded yet. To give one of them other settings, [delete it](/guides/delete-a-managed-service) and set it up again, which starts it with new credentials and none of its data.
+A Valkey service can be resized and upgraded too, and its password rotated: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service). A NATS service's storage, CPU and memory can be resized: see [Change a Managed NATS Service](/guides/change-a-managed-nats-service). A VictoriaMetrics service's retention, CPU and memory can be changed and its storage grown, it can be upgraded, and from package 1.3.0 its password can be changed: see [Change a Managed VictoriaMetrics Service](/guides/change-a-managed-victoriametrics-service). Other services, such as OpenSearch, cannot be resized, reconfigured or upgraded yet. To give one of them other settings, [delete it](/guides/delete-a-managed-service) and set it up again, which starts it with new credentials and none of its data.
 
 ---
 
@@ -92,6 +94,53 @@ The Production tier needs 3 instances and three nodes that can run them, as at s
     `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
   </Tab>
 </Tabs>
+
+---
+
+## Let the disk grow by itself
+
+A PostgreSQL service whose disk fills stops taking writes. With **storage that grows**, Ankra resizes the service's storage for you before that happens:
+
+- **When it grows.** A data volume of the service has been 90% full or more for 10 minutes.
+- **By how much.** A quarter more, rounded up to a whole GiB, and at least 5 GiB more. The size is per instance: every instance of the service has a disk of that size, and they all grow together.
+- **How often.** At most once every 6 hours, so a grow has time to show before the next one.
+- **How far.** Never past the ceiling you set, nor past 1000 GiB, the most the package allows: a grow that would pass it stops there. The ceiling starts at twice the storage the service was set up with.
+
+Each grow is a [resize](#resize-the-service) of the storage alone, through the same review a resize of yours takes. It does not restart the database where the StorageClass expands volumes online, and storage never shrinks again. **A larger disk costs more each month**: every grow is recorded in your organisation's audit log and sends a `service_storage_autogrow` notification to your [notification routes](/guides/notification-routing) with the old size, the new size and, where Ankra knows it, what the storage now costs a month. Once the disk is at the ceiling, the next time it fills you get a notification instead, and the disk stays as it is until you raise the ceiling or resize it. If the database has already stopped because its disk is full, Ankra grows its volumes directly so it can start again, and the notification says so.
+
+It is on from the start for a service set up on the Production tier, and off for a Standard one. Setup says so, with the size it can grow to, before you confirm. A service set up before this arrived, on 21 December 2026, has it off until you turn it on.
+
+Turning it on or off, and setting the ceiling, need the role a resize needs (see [Before you start](#before-you-start)). Anyone who can see the service can read it. The ceiling can be from the storage the service has now up to 1000 GiB. Turning it off always works, and stops the next grow.
+
+<Tabs>
+  <Tab title="Web app">
+    Open the service and go to **Settings**. **Disk growth** shows whether it is on, how full the fullest instance's disk is, the rule it grows by, the ceiling, the last grow and, when a grow was refused, why. Use **Grow the disk before it fills** to turn it on or off, and **Save ceiling** after changing the ceiling. Both are saved at once.
+  </Tab>
+  <Tab title="API">
+    Read it:
+
+    ```bash
+    curl https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/storage-autogrow \
+      -H "Authorization: Bearer <your-token>"
+    ```
+
+    The answer says whether it is `enabled`, the `ceiling_gib`, the `storage_gib` the service has now, how full the fullest instance's data disk is as `used_percent` (`null` while Ankra has no reading of it), the `maximum_gib` a ceiling can be, whether it `is_at_ceiling`, and the `last_grow` and `last_refusal`. Change it with a `PUT` to the same address, naming `enabled`, `ceiling_gib` or both:
+
+    ```bash
+    curl -X PUT https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/storage-autogrow \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"enabled": true, "ceiling_gib": 200}'
+    ```
+  </Tab>
+  <Tab title="MCP">
+    `get_service_storage_autogrow` with the service's `instance_id` reads it. `set_service_storage_autogrow` with the `instance_id` and `enabled`, `ceiling_gib` or both changes it.
+  </Tab>
+</Tabs>
+
+A grow that cannot happen is skipped and tried again later: for example a StorageClass that does not allow volume expansion, a cluster Ankra cannot reach, or a resize or upgrade review of yours that is still open. When the review refused a grow, for example because of the StorageClass, the service shows why.
+
+The service's **History** lists each grow Ankra made, with the size before and after, and each change to the switch or the ceiling with who made it. **Metrics** shows each instance's disk over time from the readings the cluster's agent sends, so it needs no Prometheus; CPU and memory do.
 
 ---
 
