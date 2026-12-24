@@ -24,6 +24,10 @@ Checks (see STYLEGUIDE.md "Changelog"):
   7. Every dated entry carries an rss title matching its headline. Mintlify
      publishes one feed item per <Update> and titles it with the label, so a
      dated entry reaches subscribers as a bare "2026-09-06" without one.
+  8. In a dated entry, '{', '}' and '<' appear only inside inline code or a
+     fenced code block. Outside them they are MDX syntax, and one stray brace fails the render of the whole
+     page. A pull request that changes only the changelog does not export the
+     site (.ankra/pipeline.yaml), so this check is what catches it.
 
 Usage: check_changelog.py [path ...]   (defaults to changelog.mdx)
 """
@@ -83,6 +87,8 @@ LINK_RE = re.compile(r"\[[^\]]*\]\([^)]+\)")
 ONLY_LINK_RE = re.compile(r"^\s*" + LINK_RE.pattern + r"\s*$")
 RSS_RE = re.compile(r"\brss=\{\{(.*?)\}\}")
 RSS_TITLE_RE = re.compile(r'\btitle:\s*"([^"]*)"')
+INLINE_CODE_RE = re.compile(r"`[^`]*`")
+MDX_SYNTAX_RE = re.compile(r"[{}<]")
 
 
 def plain(text):
@@ -234,6 +240,22 @@ def check_rss_title(block, rel, failures, expected, what):
         )
 
 
+def check_mdx_syntax(block, rel, failures):
+    fenced = False
+    for n, line in block.body:
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if MDX_SYNTAX_RE.search(INLINE_CODE_RE.sub("", line)):
+            failures.append(
+                f"{rel}:{n}: '{{', '}}' or '<' outside inline code. They are "
+                f"MDX syntax there and can fail the render of the whole page; "
+                f"put the text in backticks."
+            )
+
+
 def check_rollup(block, rel, failures):
     check_rss_title(block, rel, failures, block.description or "", "description")
     words = 0
@@ -361,6 +383,7 @@ def check(path, failures):
         if not block.dated:
             continue
         check_tags(block, rel, failures)
+        check_mdx_syntax(block, rel, failures)
         if block.rollup:
             check_rollup(block, rel, failures)
         else:
