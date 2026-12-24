@@ -71,7 +71,7 @@ What the agent reports and what Ankra knows about the cluster's lifecycle show u
 
 While the cluster is starting or stopping, being deleted or archived, that state is shown in place of the connection, for example **Stopping**, **Being deleted** or **Archived**.
 
-**The cluster list.** **Infrastructure → Clusters** can be filtered by state: **Online**, **Offline**, **Being created**, **Provider access needed**, **Provider connected**, **Kubernetes connected**, **Running**, **Stopped**, **Being deleted** and **Archived**.
+**The cluster list.** **Clusters** can be filtered by state: **Online**, **Offline**, **Being created**, **Provider access needed**, **Provider connected**, **Kubernetes connected**, **Running**, **Stopped**, **Being deleted** and **Archived**.
 
 While the agent is offline, the cluster's workloads keep running, but Ankra cannot deploy to the cluster or show live resources and logs. Its configuration and history stay available. To bring it back, see [Agent Not Connecting](#agent-not-connecting).
 
@@ -120,8 +120,8 @@ For large clusters (1000+ resources), adjust these settings:
 | `nats_worker_max_workers` | `15` | Worker threads for command processing |
 | `read_worker_count` | `5` | Concurrent worker slots for read jobs |
 | `write_worker_count` | `5` | Concurrent worker slots for write jobs (create/update/delete) |
-| `resources.limits.memory` | `2Gi` | Memory limit |
-| `resources.requests.memory` | `256Mi` | Memory request |
+| `resources.limits.memory` | `2Gi` | Memory limit. Set through Ankra, see [Memory and CPU](#memory-and-cpu) |
+| `resources.requests.memory` | `256Mi` | Memory request. Set through Ankra, see [Memory and CPU](#memory-and-cpu) |
 | `replica_count` | `1` | Number of agent replicas |
 
 Example for large clusters:
@@ -130,10 +130,22 @@ Example for large clusters:
 helm upgrade --install ankra-agent oci://registry.ankra.cloud/ankra/ankra-agent \
   --namespace ankra \
   --set config.token="YOUR_TOKEN" \
-  --set nats_worker_max_workers=25 \
-  --set resources.limits.memory=4Gi \
-  --set resources.requests.memory=512Mi
+  --set nats_worker_max_workers=25
 ```
+
+### Memory and CPU
+
+The agent's memory and CPU limits and requests are values Ankra holds per cluster, so set them through Ankra rather than with `--set`: every install or upgrade command Ankra generates for the cluster carries them, and a value Ankra holds wins over the one the running Deployment carries.
+
+<CliVersion since="0.34.0" />
+
+```bash
+ankra cluster agent resources set --memory-limit 4Gi --memory-request 512Mi --cluster my-cluster
+```
+
+Only the flags you pass are sent, and `""` clears a member back to the chart default. The platform accepts a memory limit from `512Mi` to `16Gi`, a memory request from `128Mi` to `2Gi`, a CPU limit from `100m` to `8` and a CPU request from `50m` to `2`, and refuses a request above its limit. An online agent new enough to accept held sizing re-renders its release at once and restarts onto it; an older one picks it up at its next upgrade, and an offline one when it reconnects. The command prints which happened. Read the stored values back with `ankra cluster agent resources get`. The same setting is the MCP tool `set_cluster_agent_resources` and the API route `PUT /api/v1/org/clusters/{cluster_id}/agent/resources`. See [`ankra cluster agent resources`](/reference/cli/cluster#ankra-cluster-agent-resources) and [Set through Ankra](/reference/agent-helm-values#set-through-ankra).
+
+A `resources.*` value set by hand with `helm upgrade --set` is carried across the agent's platform-driven upgrades until Ankra holds a value for that member, which then wins.
 
 ### Public IP reporting
 
@@ -210,7 +222,7 @@ The agent requires outbound connectivity to:
 
 No inbound ports need to be opened on your cluster.
 
-If most of your nodes reach the internet through one NAT or gateway, label the nodes that have their own public IP `ankra.io/egress=direct`. The agent then prefers those nodes and stays connected when the gateway fails, if it can run there: a node with a taint the agent does not tolerate is not chosen. See [Where the agent runs](/reference/agent-helm-values#where-the-agent-runs).
+If most of your nodes reach the internet through one NAT or gateway, label the nodes that have their own public IP `ankra.io/egress=direct`. The agent then prefers those nodes and stays connected when the gateway fails, if it can run there: a node with a `NoSchedule` or `NoExecute` taint the agent does not tolerate is not chosen. See [Where the agent runs](/reference/agent-helm-values#where-the-agent-runs).
 
 ---
 
@@ -218,14 +230,17 @@ If most of your nodes reach the internet through one NAT or gateway, label the n
 
 When automatic upgrades are on, the platform rolls clusters forward to the latest published agent release, a few clusters at a time. You can still trigger an upgrade yourself at any time. Upgrading the agent does not change your apps.
 
-- **For the organisation**: the switch is under **Build & delivery → Builds and clusters**, in the **Cluster agents** section. New organisations have it on by default. With it off, each cluster shows when a new agent is out, and you upgrade it from there.
-- **For one cluster**: **Infrastructure → Clusters → &lt;your cluster&gt; → Settings → Agent** shows the agent's **Connection**, **Version**, **Last check-in** and **Automatic upgrades**. **Turn automatic upgrades off** keeps this cluster's agent on its version whatever the organisation setting says; **Turn automatic upgrades on** reverses it.
+- **For the organisation**: the switch is under **Build & delivery → Builds and clusters**, on the **Settings** tab, in the **Cluster agents** section. New organisations have it on by default. With it off, each cluster shows when a new agent is out, and you upgrade it from there.
+- **For one cluster**: **Clusters → &lt;your cluster&gt; → Settings → Agent** shows the agent's **Connection**, **Version**, **Last check-in** and **Automatic upgrades**. **Turn off automatic upgrades** keeps this cluster's agent on its version whatever the organisation setting says; **Turn on automatic upgrades** reverses it.
 - **For an agent older than 2.1.1260**: such an agent upgrades without keeping the settings it was installed with, for example a registry mirror, pull secrets, a proxy or node placement. Ankra upgrades it automatically only when nothing would be reset. Otherwise it holds the upgrade and raises a notification on the cluster that names the settings and the one Helm command that upgrades the agent and keeps them. From 2.1.1260 on, every upgrade keeps them.
+- **From agent 2.1.1442, the old agent stays until the new one is ready**: an upgrade starts the new agent beside the running one and stops the old one only once the new one has connected to Ankra. On a cluster with no room for a second agent pod the upgrade falls back to stopping the old agent first, as before. When the new pod cannot start for any other reason, such as a taint nothing tolerates, the old agent keeps running. The first upgrade from an older agent keeps the running agent on a cluster with more than one node.
 - Every change to either switch is recorded in the [audit log](/guides/audit-log) (as `set_agent_auto_upgrade` for a cluster, on `update_organisation` for the organisation) with who made it, the setting it replaced and, when one was given, the reason (`ankra cluster agent auto-upgrade disable --reason "..."`, or `reason` on the MCP tool `set_cluster_agent_auto_upgrade`). Changes to the agent's sizing and pipeline settings are recorded the same way.
 
 ### From the Platform
 
-On **Infrastructure → Clusters → &lt;your cluster&gt; → Settings → Agent**, **Upgrade agent** opens **Upgrade the agent on `<cluster>`**; confirm with **Upgrade agent**. The button then reads **Upgrade requested**, and the agent upgrades itself with Helm.
+On **Clusters → &lt;your cluster&gt; → Settings → Agent**, **Upgrade agent** opens **Upgrade the agent on `<cluster>`**; confirm with **Upgrade agent**. The button then reads **Upgrade requested**, and the agent upgrades itself with Helm.
+
+When a newer agent is out, the cluster's row on **Clusters** says **Agent upgrade available**, and so does the top of its overview, beside **Connected**. Either one opens this page.
 
 ### From the CLI
 
@@ -287,7 +302,7 @@ kubectl get deployment -n ankra ankra-agent -o jsonpath='{.spec.template.spec.co
 |-------|-------|----------|
 | The cluster's connection reads **Offline** | Agent not running or outbound network blocked | Check the agent pods and allow the [network endpoints](#network-requirements) |
 | The connect step keeps waiting after an import | The agent was never installed, or cannot reach Ankra | Run the install command from the **Connect your cluster** step, then check the agent pods |
-| Token invalid | Token expired or revoked | Make a new install command under **Infrastructure → Clusters → &lt;your cluster&gt; → Settings → Upgrades and maintenance**, in **Agent install command**: **Create install command**, then confirm with **Create command**. From the CLI, `ankra cluster agent token --generate --cluster <cluster>` |
+| Token invalid | Token expired or revoked | Make a new install command under **Clusters → &lt;your cluster&gt; → Settings → Upgrades and maintenance**, in **Agent install command**: **Create install command**, then confirm with **Create command**. From the CLI, `ankra cluster agent token --generate --cluster <cluster>` |
 | Connection refused | Outbound network blocked | Allow connections to `platform.ankra.app:443` |
 | Resources not loading | Agent memory limits too low | Increase `resources.limits.memory` |
 
@@ -305,7 +320,7 @@ curl http://localhost:8080/readyz
 
 ## Uninstalling
 
-To remove the agent from your cluster:
+On a cluster you imported, the agent is not all Ankra put there: the cluster's generated public domain comes with a small `external-dns` stack. Give the domain back with `ankra cluster domain <cluster> --remove` while the agent still runs, and Ankra removes that stack through it; [Remove it again](/get-started/connect-your-cluster#remove-it-again) has the order and the check. Once `kubectl get namespace external-dns` answers `NotFound`, remove the agent:
 
 ```bash
 helm uninstall ankra-agent -n ankra
