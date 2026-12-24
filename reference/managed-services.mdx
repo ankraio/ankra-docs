@@ -1,14 +1,9 @@
 ---
 title: Managed Service Settings
 description: Every setting of the Ankra managed services, with its range, default and unit, and what it changes in the running service - and what Ankra checks for each service's health and readiness.
-tag: "Closed Beta"
 ---
 
-<Warning>
-**Closed beta.** These settings belong to [Managed services](/concepts/managed-services), which is in closed beta and enabled per organisation on request. [Contact support](/platform/support) to have it turned on for your organisation.
-</Warning>
-
-You choose these settings when you [set up a service](/guides/set-up-a-managed-service). Each one is a whole number within its range, and a field left empty takes the default. **Managed services** cannot change a running service's settings, so size it for what you need from the start. Each section below describes the newest version of its package, which a new setup installs unless another version is named, and lists that version's settings.
+You choose these settings when you [set up a service](/guides/set-up-a-managed-service). Each one is a whole number within its range, and a field left empty takes the default. A running PostgreSQL service can be [resized](/guides/change-a-managed-postgresql-service#resize-the-service), and its [PostgreSQL parameters changed](/guides/change-a-managed-postgresql-service#change-postgresql-parameters), with the API, MCP, Ask Ankra and the CLI from 0.109.0; a [Valkey](/guides/change-a-managed-valkey-service) service's replicas, CPU, memory and storage, a [NATS](/guides/change-a-managed-nats-service) service's CPU, memory and storage, and a [VictoriaMetrics](/guides/change-a-managed-victoriametrics-service) service's retention, CPU, memory and storage can be resized the same way. The other services keep the settings they were set up with, so size them for what you need from the start. Each section below describes the newest version of its package, which a new setup installs unless another version is named, and lists that version's settings.
 
 Three rules hold for every service:
 
@@ -16,27 +11,84 @@ Three rules hold for every service:
 - `cpu_millicores` is both the CPU request and the limit, where 1000 is one core, so the service is capped at it.
 - `storage_gib` is the size of each volume, taken from the cluster's default StorageClass. A volume never shrinks, and it can only grow where the StorageClass allows volume expansion.
 
+## Package versions
+
+A new service is set up at the newest version of its package unless you name another, and only at the oldest version below or a later one. Setup refuses an older version and names the oldest it accepts. A service that already runs an older version keeps running and is not changed. A new service also needs the cluster's Ankra agent at 2.1.1347 or later: see [Before you start](/guides/set-up-a-managed-service#before-you-start).
+
+| Package | Newest version | Oldest version for a new service |
+|---------|----------------|----------------------------------|
+| `postgresql` | 1.13.0 | 1.9.0 |
+| `valkey` | 1.5.0 | 1.4.0 |
+| `nats` | 1.4.0 | 1.4.0 |
+| `opensearch` | 1.4.0 | 1.4.0 |
+| `seaweedfs` | 1.5.0 | 1.5.0 |
+| `victoria-logs` | 1.2.0 | 1.2.0 |
+| `victoria-metrics` | 1.3.0 | 1.3.0 |
+| `gpu-chat` | 1.1.0 | Any published version |
+
+A PostgreSQL service [created from another one's backups](/guides/restore-a-managed-postgresql-service) needs `postgresql` 1.10.0 or later. A package your organisation publishes, or one another organisation shares with it, has no oldest version here: its publisher versions it.
+
 ## PostgreSQL
 
-Package `postgresql` 1.8.0: PostgreSQL 18.6, run by the CloudNativePG operator.
+Package `postgresql` 1.13.0: PostgreSQL 18.6 or 17.12, run by the CloudNativePG operator. From 1.13.0 its [PostgreSQL parameters](/guides/change-a-managed-postgresql-service#change-postgresql-parameters) can be changed on a running service.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
+| `postgresql_major` | 17 or 18 | 18 | The PostgreSQL major version: 18 runs 18.6, 17 runs 17.12. It is chosen at setup and kept for the life of the service: a resize refuses it, an upgrade keeps it, and a service [restored from another one's backups](/guides/restore-a-managed-postgresql-service) runs that service's version. A service set up before 1.12.0 runs 18. |
 | `instances` | 1 to 3 | 1 | One primary plus `instances - 1` streaming replicas, spread across nodes where the cluster has more than one. 1 is a single database with no failover; 3 survives the loss of one node, with automatic failover. Each instance has its own volume. |
 | `tier` | 0 or 1 | 0 | Where the instances run. 0 is Standard: each instance prefers a node of its own and shares one when the cluster has no other. 1 is Production: each instance requires a node of its own and prefers a zone of its own. |
 | `storage_gib` | 1 to 1000 GiB | 10 | Size of each instance's data volume. |
-| `memory_mib` | 256 to 16384 MiB | 512 | Memory for each instance. PostgreSQL's `shared_buffers` stays at its 128 MB default, so the rest serves as file cache and per-connection working memory. |
+| `memory_mib` | 256 to 16384 MiB | 512 | Memory for each instance. PostgreSQL's `shared_buffers` is 128 MB unless you [change it](/guides/change-a-managed-postgresql-service#change-postgresql-parameters), up to 40% of this, so the rest serves as file cache and per-connection working memory. |
 | `cpu_millicores` | 100 to 8000 | 250 | CPU for each instance. |
 
-Setup refuses the Production tier with any instance count but 3, on a playground, when Ankra has no recent view of the cluster's nodes, and on a cluster with fewer than three nodes that can run them (Ready, not cordoned, and with no `NoSchedule` or `NoExecute` taint). The check runs only at setup: if the cluster later has fewer than three such nodes, the instance that lost its node stays Pending until a node is added, and draining a node that runs another instance waits too.
+Setup refuses the Production tier with any instance count but 3, on a playground, when Ankra has no recent view of the cluster's nodes, and on a cluster with fewer than three nodes that can run them (Ready, not cordoned, and with no `NoSchedule` or `NoExecute` taint). The check runs at setup and when a service is [resized](/guides/change-a-managed-postgresql-service#resize-the-service): if the cluster later has fewer than three such nodes, the instance that lost its node stays Pending until a node is added, and draining a node that runs another instance waits too.
 
 The Production tier is also refused when the database would come up without backups: in an organisation with no verified [backup vault](/guides/backups) of its own, or with backups not enabled. An organisation with more than one verified vault names the one to use at setup, with `--backup-vault <vault>` on `ankra services setup` from CLI 0.83.0 or `backup_vault` in the API and MCP, and the Production tier is refused until it does. The refusal lists the vaults the setup can name. The Standard tier is not refused for any of these: it comes up without backups and the installation says so.
 
+In the portal, the setup's **Configure** step offers a **Backup vault** choice when the organisation has more than one verified vault, up to 100, and your role can list them (`backups.read`). On the Standard tier the choice also offers **No backups**, and on the Production tier it does not. Where the vaults cannot be listed, the portal names no vault, as a setup that leaves `--backup-vault` out, and, where backups are turned on for the organisation, the review says whether the service will be backed up.
+
 With one instance the database keeps no PodDisruptionBudget, so draining its node restarts it rather than blocking node maintenance. With 2 or 3 instances, the PodDisruptionBudget lets a drain proceed through a switchover and never takes every instance down at once.
+
+### PostgreSQL alerts on a cluster with Prometheus
+
+From `postgresql` 1.6.0, a PostgreSQL service on a cluster that runs its own Prometheus gets nine alert rules, which that Prometheus evaluates. They are separate from the [alerts you turn on in the service's Settings](/concepts/managed-services#alerts), which Ankra judges itself and which need no Prometheus. A service on an earlier version gets them when you [upgrade it](/guides/change-a-managed-postgresql-service#upgrade-the-service).
+
+The service's stack carries a release named `pg-monitoring`. It installs the rules only where both of these hold:
+
+- The cluster runs the Prometheus operator, so it serves the `Prometheus`, `PodMonitor` and `PrometheusRule` kinds.
+- At least one Prometheus selects both PodMonitors and PrometheusRules in the service's namespace. Its `podMonitorSelector` and `ruleSelector` must be set, and its `podMonitorNamespaceSelector` and `ruleNamespaceSelector` must take in the namespace: left unset, they take in only the Prometheus's own namespace. A selector that uses `matchExpressions` is not used. kube-prometheus-stack's defaults are served.
+
+Where they hold, the release installs three objects in the service's namespace. Elsewhere it installs nothing.
+
+| Object | Name | What it does |
+|--------|------|--------------|
+| PodMonitor | `postgresql-metrics` | Has Prometheus scrape each instance's metrics port, 9187. |
+| PrometheusRule | `postgresql-alerts` | The nine rules below, each limited to this service's namespace. |
+| NetworkPolicy | `postgresql-metrics` | Admits port 9187 from the pods of the Prometheus servers that select these objects. The service's own NetworkPolicy keeps refusing it from every other namespace. |
+
+The PodMonitor and the PrometheusRule carry the labels the Prometheus selects them by, such as `release: <release>` for kube-prometheus-stack. The objects are installed when the service is applied, and again at every later apply of its stack, so a Prometheus installed after the service is found at its next apply. Each apply replaces them: an alert that is pending starts its time again, and one that is firing can resolve and fire again. They are deleted with the service.
+
+| Rule | Fires when | For | Severity |
+|------|-----------|-----|----------|
+| `ManagedPostgreSQLDiskUsageHigh` | An instance's data or write-ahead log volume is more than 80% full. | 10 minutes | `warning` |
+| `ManagedPostgreSQLDiskUsageCritical` | An instance's data or write-ahead log volume is more than 90% full. | 5 minutes | `critical` |
+| `ManagedPostgreSQLConnectionsNearMax` | An instance holds more than 80% of its `max_connections`. | 10 minutes | `warning` |
+| `ManagedPostgreSQLReplicationLagHigh` | A replica is more than 30 seconds behind its primary. | 10 minutes | `warning` |
+| `ManagedPostgreSQLWALArchiveFailing` | The latest attempt to archive the write-ahead log failed, with no success since. | 15 minutes | `warning` |
+| `ManagedPostgreSQLBackupFailed` | The newest base backup failed, with no successful backup since. Only a backed-up service reports backups. | 15 minutes | `warning` |
+| `ManagedPostgreSQLNoRecentBackup` | A service that has been backed up before has no successful base backup newer than 8 days. | 1 hour | `warning` |
+| `ManagedPostgreSQLMetricsDown` | Prometheus cannot scrape an instance. | 10 minutes | `warning` |
+| `ManagedPostgreSQLMetricsAbsent` | Prometheus has no target for any instance of the service. Left out where the Prometheus runs more than one shard. | 15 minutes | `warning` |
+
+Every rule carries the labels `severity`, `cnpg_cluster: postgresql` and `ankra_alert_scope: customer-managed-service`, and every alert carries `namespace`, which is the service's name. Route on them in your Alertmanager.
+
+The alerts arrive through your own Alertmanager, which sends them where you route them. They reach Ankra too when your Alertmanager sends to Ankra through an alert ingest credential: see [Send your Alertmanager alerts to Ankra](/guides/alertmanager-to-ankra).
+
+The two disk rules read the kubelet's volume statistics (`kubelet_volume_stats_available_bytes` and `kubelet_volume_stats_capacity_bytes`), which come from your Prometheus's scrape of the kubelets, on by default in kube-prometheus-stack. Some storage drivers never report them, `local-path` among them. On such a cluster the disk rules never fire, and no rule says they are missing.
 
 ## Valkey
 
-Package `valkey` 1.4.0: Valkey 9.1.
+Package `valkey` 1.5.0: Valkey 9.1.5. From 1.5.0 the service is backed up daily, and each restore point carries every pod's snapshot volume. [Back Up and Restore a Managed Valkey Service](/guides/back-up-and-restore-a-managed-valkey-service) says which vault, and what a service rolled back to an earlier version keeps.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
@@ -45,9 +97,11 @@ Package `valkey` 1.4.0: Valkey 9.1.
 | `storage_gib` | 1 to 100 GiB | 2 | Size of each pod's snapshot volume. It needs to hold one snapshot of the data, which is at most 60% of `memory_mib`. Snapshots let a restarted pod come back with its data. |
 | `cpu_millicores` | 50 to 4000 | 100 | CPU for each pod. |
 
+`replicas`, `cpu_millicores`, a larger `storage_gib` and a larger `memory_mib` can be changed on a running service: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service).
+
 ## NATS
 
-Package `nats` 1.2.0: NATS 2.15 with JetStream.
+Package `nats` 1.4.0: NATS 2.15.3 with JetStream, from an image pinned by its digest, backed up daily into your backup vault, with a [user of its own](/guides/change-a-managed-nats-service#users-of-their-own) for every application connected to it: by default in the account `shared`, where the applications exchange messages and manage streams, without server, account or cluster administration, or in an account of its own. Package 1.3.0 gave every application the shared user `app`, and 1.2.0 ran NATS 2.15.0 and is not backed up.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
@@ -55,6 +109,8 @@ Package `nats` 1.2.0: NATS 2.15 with JetStream.
 | `storage_gib` | 1 to 1000 GiB | 10 | Size of the JetStream volume. Streams may use up to 90% of it. |
 | `memory_mib` | 128 to 16384 MiB | 256 | Memory for the server. Its Go runtime is told to stay under 80% of it. |
 | `cpu_millicores` | 50 to 4000 | 100 | CPU for the server. |
+
+`cpu_millicores`, a larger `memory_mib` and a larger `storage_gib` can be changed on a running service, the service can be upgraded to a newer package version, and its password can be changed: see [Change a Managed NATS Service](/guides/change-a-managed-nats-service). `replicas` cannot change.
 
 ## OpenSearch
 
@@ -89,12 +145,12 @@ Package `victoria-logs` 1.2.0: VictoriaLogs 1.52, as a single server.
 
 ## VictoriaMetrics
 
-Package `victoria-metrics` 1.2.0: VictoriaMetrics 1.153, as a single server.
+Package `victoria-metrics` 1.3.0: VictoriaMetrics 1.153.0, as a single server, from an image pinned by its digest. From 1.3.0 it is backed up, its password can be changed, and its admin endpoints answer to no application. Its retention, CPU and memory can change on a running service, and its storage can grow: see [Change a Managed VictoriaMetrics Service](/guides/change-a-managed-victoriametrics-service).
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
-| `retention_days` | 1 to 3650 days | 30 | Days a sample is kept before it is deleted. |
-| `storage_gib` | 1 to 1000 GiB | 20 | Size of the data volume. VictoriaMetrics stops accepting writes when it is full. |
+| `retention_days` | 1 to 3650 days | 30 | Days a sample is kept before it is deleted. A shorter retention on a running service deletes the older samples. |
+| `storage_gib` | 1 to 1000 GiB | 20 | Size of the data volume. VictoriaMetrics stops accepting writes when it is full. It can grow on a running service, never shrink. |
 | `memory_mib` | 256 to 16384 MiB | 512 | Memory for the server. VictoriaMetrics sizes its caches to 60% of it. |
 | `cpu_millicores` | 100 to 8000 | 250 | CPU for the server. |
 
@@ -144,26 +200,26 @@ Every service has a [readiness](/concepts/managed-services#readiness) check: a s
 
 | Service | Image | Credentials, by reference from the service's Secret |
 |---------|-------|------------------------------------------------------|
-| PostgreSQL | `postgres:16-alpine` | `password` of `postgresql-app` |
+| PostgreSQL | `postgres:16-alpine` | `username`, `password` and `dbname` of `postgresql-app` |
 | Valkey | `valkey/valkey:9.1.2-alpine` | `username` and `password` of `valkey-credentials` |
-| NATS | `natsio/nats-box:0.19.3` | `username` and `password` of `nats-credentials` |
+| NATS | `natsio/nats-box:0.19.3` | `username` and `password` of `nats-canary` on package 1.4.0, of `nats-credentials` before and while an upgrade to 1.4.0 is still being deployed |
 | OpenSearch | `curlimages/curl:8.16.0` | `username`, `password` and `ca.crt` of `opensearch-credentials` |
 | SeaweedFS | `curlimages/curl:8.16.0` | `admin_access_key_id` and `admin_secret_access_key` of `seaweedfs-s3-secret` |
 | VictoriaLogs | `curlimages/curl:8.16.0` | `username` and `password` of `victoria-logs-credentials` |
 | VictoriaMetrics | `curlimages/curl:8.16.0` | `username` and `password` of `victoria-metrics-credentials` |
 | GPU chat | `curlimages/curl:8.16.0` | `api-key` and `model` of `gpu-chat-credentials` |
 
-Every check image, PostgreSQL's included, is pinned by digest as well as the tag shown, and the digest decides what the cluster pulls. What each check does is listed under [Readiness](/concepts/managed-services#readiness). The PostgreSQL check runs `psql -h postgresql-rw.<service>.svc.cluster.local -p 5432 -U app -d app -c "SELECT 1"`.
+Every check image, PostgreSQL's included, is pinned by digest as well as the tag shown, and the digest decides what the cluster pulls. What each check does is listed under [Readiness](/concepts/managed-services#readiness). The PostgreSQL check runs one `psql` session against `postgresql-rw.<service>.svc.cluster.local:5432`, with each statement limited to 5 seconds. It stops if the server is in recovery or read-only, creates the schema `ankra_canary` and its table `probe` when the table is missing, then inserts one row keyed by the check run, reads it back and deletes it. It also deletes any row older than an hour, which only a check cut short can leave. The schema and the table are owned by `app` and grant nothing to anyone else.
 
 | Property | Value |
 |----------|-------|
-| Pod label | `app.kubernetes.io/name=ankra-postgres-connection-test` for PostgreSQL, `app.kubernetes.io/name=ankra-service-canary` for the others. The pod is deleted when it finishes. |
+| Pod label | `app.kubernetes.io/name=ankra-service-canary`. The pod is deleted when it finishes. |
 | Credential values | Passed to the pod by reference. They never leave the cluster. |
 | Interval | About every 5 minutes, measured from the last attempt |
 | Result stands | 15 minutes |
 | Pod time limit | 60 seconds |
 | Grace window | While no check has passed yet: 10 minutes after a successful deployment for PostgreSQL, OpenSearch and packages your organisation publishes, 30.5 minutes for GPU chat, 5 minutes for the other services |
-| Agent | The checks for services other than PostgreSQL need an agent recent enough to run them. Until it is, the service reads `unverified` and `readiness_check.reason` says to upgrade the agent. |
+| Agent | 2.1.1347 or later for a new service, which runs every check. On an older agent the checks may not run: the service then reads `unverified` and `readiness_check.reason` says to upgrade the agent. |
 
 At most one check pod runs on a cluster at a time.
 
