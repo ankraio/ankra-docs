@@ -138,6 +138,27 @@ Ankra builds one car per pass, because the next car needs the commit this one wr
 **Picking `max_cars`.** Start with `1` (one pull request at a time on the latest base) and raise it when pull requests wait in the queue. More cars means fewer runs per pull request, and more rounds of testing when a batch fails, because a failed batch is split and tested again. A high merge rate with a reliable test suite is the case for 3 to 8.
 </Tip>
 
+## Several batches at once
+
+`--parallel-cars 2` (1 to 4, default 1) tests two batches of `max_cars` pull requests at the same time. The second batch is built on the last car of the first, and its run starts as soon as its cars are written, so both runs test on CI side by side. Merging stays in order: a batch whose run passed first shows `passed` and waits for the batch ahead. When a batch ahead fails or leaves, every batch built on it is rebuilt (`predecessor_changed`). Each batch is a car run on your CI pool beside the pull requests' own runs.
+
+### Let the train choose
+
+`--parallel-cars auto` lets the train pick the number itself on every pass, from free CI capacity, up to `--parallel-cars-ceiling` (1 to 8, default 4):
+
+```
+batches = batches already testing
+        + (free step slots - steps owed to car runs in flight - reserve) / peak steps per car run
+```
+
+- **Free step slots** are the CI pool's worker slots with no step running on them.
+- **The reserve** is a tenth of the pool's slots, kept for pull request runs.
+- **Peak steps per car run** is the most steps one of the repository's last 10 car runs of the past week ran at once. Until 3 have run, it is the organisation's `ci_max_parallel_steps`.
+
+The train adds no batch while a step waits for a CI slot, while the CI pool is losing runs, or while the pool cannot be read. It never cuts a batch that is already testing, so a full pool only stops new batches from starting. The number is also held to the free run slots under `ci_max_parallel_runs`.
+
+`ankra pipeline train list` shows the number chosen and why, for example `Parallel cars: auto, up to 6 batches at once as free CI allows; now 4 (4: 1 in flight; 53 of 92 step slots free, 4 owed to car runs in flight, 10 kept for pull requests, 12 steps per car run).` `-o json` carries every input under `settings.parallel_cars_decision`. Setting a number with `--parallel-cars` takes the train out of auto.
+
 ## Turn it on
 
 <Steps>
@@ -205,6 +226,12 @@ There are four ways in, and they all lead to the same queue: by hand (portal or 
 
 **Pushing to a pull request in the train takes it out** (`head_changed`). The train merges the head a person put in it, never one that arrived later. Push your fix, then add it again.
 
+### A held pull request
+
+Ankra refuses to add a pull request that carries a hold label: `ankra:hold`, `needs-human`, or one of the repository's [excluded labels](#leave-a-class-of-pull-requests-to-a-person). It refuses whichever way a person asks: by hand, over the API or MCP, with the label or with merge when green. The refusal names the label, for example `pull request #412 carries needs-human; remove the label to add it to the merge train`. Ankra reads the labels from GitHub at the add, and when GitHub cannot be asked, nothing changes. Remove the label, then add the pull request.
+
+A pull request that gets one of these labels while it is in the train leaves it as `hold_label`.
+
 ### A head that already left the train
 
 Ankra refuses to add a pull request at a head that left the train for a reason the same head meets again: `stale_against_main` or `merge_conflict`, or a car that failed there twice. It refuses whichever way a person asks: by hand, over the API or MCP, with the label or with merge when green. The refusal names the departure and its detail. Answer it with a push: merge the base branch, fix what failed, and push. Re-running the pull request's own run does not help, because a re-run tests the base the run was created on, not the base the train tests against now.
@@ -269,7 +296,8 @@ Below the train, `ankra pipeline train list` prints auto-admit's latest decision
 |---|---|
 | `draft` | It is a draft. Mark it ready for review |
 | `held`, `held_unexplained`, `held_expired` | It carries the `ankra:hold` label, and the name says whether the hold [explains itself](#say-why-a-pull-request-is-held). Remove the label |
-| `excluded_path`, `excluded_label`, `excluded_size` | It is in a [class left to a person](#leave-a-class-of-pull-requests-to-a-person). The detail names the path, the label, or the two file or line counts. A person adds it |
+| `excluded_path`, `excluded_size` | It is in a [class left to a person](#leave-a-class-of-pull-requests-to-a-person). The detail names the path or the two file or line counts. A person adds it |
+| `excluded_label` | It carries `needs-human` or one of the repository's [excluded labels](#leave-a-class-of-pull-requests-to-a-person). The detail names the label. Remove the label: [no route adds it](#a-held-pull-request) while it carries one |
 | `review_blocked` | Changes are requested, an approval that branch protection requires is missing, or a review thread is unresolved |
 | `dependency_held` | A pull request its description declares as a dependency is not merged yet, or the checks on that merge commit have not all passed |
 | `cross_repo_held` | Its description names an open pull request of another repository without saying whether it is a dependency. Declare it, as below |
@@ -290,12 +318,12 @@ Below the train, `ankra pipeline train list` prints auto-admit's latest decision
 
 ### Leave a class of pull requests to a person
 
-An exclusion names a class of pull request that auto-admit never adds, whatever its criterion. A person adds those: with `ankra pipeline train add <pr>`, the `ankra:merge-train` label or a merge-when-green request. Nothing is excluded until you set one. Each exclusion is a merge train setting over the API and a flag of `ankra pipeline train enable`.
+An exclusion names a class of pull request that auto-admit never adds, whatever its criterion. A person adds one excluded by a path or its size: with `ankra pipeline train add <pr>`, the `ankra:merge-train` label or a merge-when-green request. One excluded by a label is [held](#a-held-pull-request): no route adds it until the label is removed. Nothing is excluded until you set one. Each exclusion is a merge train setting over the API and a flag of `ankra pipeline train enable`.
 
 | Setting | CLI flag | Leaves out | Decision |
 |---|---|---|---|
 | `auto_admit_excluded_paths` | `--auto-admit-excluded-paths <glob,...>` | A pull request that changes a file matching one of the patterns. Up to 50 patterns of up to 256 characters, in the protected paths' syntax: the last matching pattern wins and a leading `!` excludes | `excluded_path`, naming the path |
-| `auto_admit_excluded_labels` | `--auto-admit-excluded-labels <label,...>` | A pull request that carries one of the labels, in any letter case. Up to 20 labels of up to 50 characters | `excluded_label`, naming the label |
+| `auto_admit_excluded_labels` | `--auto-admit-excluded-labels <label,...>` | A pull request that carries one of the labels, in any letter case, and a person cannot add it either. Up to 20 labels of up to 50 characters | `excluded_label`, naming the label |
 | `auto_admit_max_changed_files` | `--auto-admit-max-changed-files <n>` | A pull request that changes more files than this, from 1 to 100000 | `excluded_size`, naming both numbers |
 | `auto_admit_max_changed_lines` | `--auto-admit-max-changed-lines <n>` | A pull request whose added plus deleted lines, as GitHub shows them, are more than this, from 1 to 10000000 | `excluded_size`, naming both numbers |
 
@@ -314,7 +342,7 @@ That leaves schema migrations, deploy configuration, authentication code and ver
 - **Not the protected paths.** A protected path only makes a pull request wait for its own run to pass under the `ready` criterion. An excluded pull request is never added by auto-admit at all.
 - **Not the `ankra:hold` label.** The label keeps one pull request out. An exclusion keeps a class out without anyone remembering to label it.
 - **Who may set it.** A person. A service account token may not change the exclusions.
-- **A pull request already in the train** when you set an exclusion stays in it.
+- **A pull request already in the train** when you set a path or size exclusion stays in it. One that carries a label you exclude leaves the train as `hold_label` on the train's next pass.
 - **Check:** `ankra pipeline train list` shows a pull request that was left out with `excluded_path`, `excluded_label` or `excluded_size`, and what matched.
 
 ### A green run older than 24 hours
@@ -469,6 +497,31 @@ With it on:
 The CI pool signal is the whole organisation's. Runs lost in one repository, for a reason of its own, can hold the train of another repository that has infrastructure recovery on. A hold lasts at most 15 minutes after the last lost run.
 </Note>
 
+## When main is red
+
+When the base branch's own push run fails, every car built on it fails the same way, and the train would take good pull requests out one by one for a failure none of them caused. With red main mode on, the train reads main's newest finished push run on every pass and stops blaming cars for it. It is off by default.
+
+```bash
+curl -X PUT https://platform.ankra.app/api/v1/org/pipeline-repositories/<repository-id>/merge-train/settings \
+  -H "Authorization: Bearer <your-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": true, "red_main_mode": true}'
+```
+
+This needs `pipelines.manage`. `"red_main_mode": false` switches it off, and every entry waiting for main goes back to its place.
+
+While main is red:
+
+- **A car that fails only where main fails waits.** When every step it failed is one main's run also failed (or every test, when both runs reported tests), the car, or the whole batch, goes back to `queued` with the reason `waiting_for_main`. It is not taken out, its batch is not split, and the attempt it spent is given back. It keeps its place but holds no car slot, so the pull requests behind it go on. A car that fails anything else leaves as before.
+- **Main's fix goes ahead.** A queued pull request labelled `fixes-main`, titled `fix(ci): red main ...`, or changing the file or package of a test main fails, is moved ahead of the other queued entries, behind the cars already being tested. No car is cancelled for it.
+- **You are told once.** The organisation gets one notification when main turns red, naming the first failing commit, the pull request that landed it, and the failing steps and tests, and one when main is green again. Route them like any other pipeline notification.
+
+When main's run passes, the waiting entries return to the train in order (`main_recovered`), with no one adding them back. While main's newest run is still going, the train goes by its last verdict. If main cannot be read at all, the train parks nothing new and releases nothing.
+
+A pull request waits for main at most 90 minutes, counted from when main turned red or from the last merge of main's fix, whichever is later. After that the organisation is told once, naming main's failing steps and the waiting pull requests, and each one is tested on its own: if it again fails only where main fails, it leaves the train with `main_wait_expired` for a person to decide. A car that fails where main fails is never merged. A car whose own run passes still merges, and one that looks like main's fix restarts the wait.
+
+`GET /api/v1/org/pipeline-repositories/{repository_id}/merge-train` returns the setting as `settings.red_main_mode` and the state of main as `main`. While main is red, `main.summary` reads, for example, "main is red since 2026-12-08T20:25:00Z on cluster-api-parity:shard=2 (TestApplicationRoutesAgainstPostgres), first failing at #7560; 3 entries waiting; fix candidate #7664".
+
 ## Tree-verified cars
 
 A pipeline can skip a stage on a car when the pull requests in it already passed that stage in their own runs. A car's run reads `ankra.merge_train.members_verified`, and a stage that may be skipped there says so in its `if:`. This stage runs on every run except a car whose pull requests are verified:
@@ -520,13 +573,14 @@ curl -X PUT https://platform.ankra.app/api/v1/org/pipeline-repositories/<reposit
 | `run_cancelled` | evicted | The car's run was cancelled |
 | `merge_conflict` | evicted | It does not merge cleanly onto the base and the pull requests ahead. Rebase or merge `main` in, push, then add it again. The same head is [not taken again](#a-head-that-already-left-the-train) |
 | `head_changed` | evicted | Pushed to after it entered the train. Add it again to test the new head |
+| `hold_label` | evicted | It got `ankra:hold`, `needs-human` or one of the repository's excluded labels while in the train. The detail names the label. Remove it, then add the pull request again. See [A held pull request](#a-held-pull-request) |
 | `base_branch_changed` | evicted | The pull request now targets a branch that is neither the base branch nor the branch of the pull request it is stacked on, or the repository's default branch changed |
 | `parent_left` | evicted | The pull request it is [stacked on](#stacked-pull-requests) left the train without merging. The detail names it and why, such as `#74: run_failed`. Add it again once that pull request is back in the train |
 | `stack_out_of_order` | evicted | The pull request it is stacked on stands behind it in the train. Add it again behind that pull request |
 | `merge_declined` | evicted | GitHub kept declining the merge (above) |
 | `pipeline_not_triggered` | evicted | The pipeline has no `on.pull_request` trigger matching the base branch |
 | `fork` | evicted | Pull requests from forks are never merged automatically |
-| `host_unavailable` | evicted | GitHub could not be reached for this pull request for over three hours |
+| `host_unavailable` | evicted | GitHub could not be reached for this pull request on 20 passes in a row spanning more than three hours; a pass that reaches GitHub starts the count again |
 | `pull_request_run_red` | evicted | [Auto-admit](#auto-admit-let-ankra-add-pull-requests) put it in before its own run had passed, and that run failed at the head the train holds. Fix it and push, or re-run the run |
 | `nothing_to_merge` | evicted | The base branch already contains the change |
 | `pull_request_closed` | cancelled | The pull request was closed |
@@ -590,10 +644,11 @@ In a batch, only the last pull request's merge is a tree the batch's run tested,
 | Command | What it does | Needs |
 |---|---|---|
 | `ankra pipeline train enable [--max-cars 1-8]` | Turn the train on, or change how many cars test at once | `pipelines.manage` |
+| `ankra pipeline train enable --parallel-cars <1-4\|auto> [--parallel-cars-ceiling 1-8]` | Test several batches at once, or let the train choose how many from free CI ([Several batches at once](#several-batches-at-once)) | `pipelines.manage` |
 | `ankra pipeline train disable` | Turn it off. The train empties on the next pass | `pipelines.manage` |
 | `ankra pipeline train add <pr> [--head-sha <sha>] [--readd-reason <why>]` | Put a pull request at the end of the train. A stacked one needs the pull request below it in the train. `--readd-reason` puts back a [head that already left](#a-head-that-already-left-the-train) | `pipelines.operate`, and author, writer or admin |
 | `ankra pipeline train list` | The train in order: pull request (a stacked one shows `(on #N)`, CLI 0.51.0+), status, attempt, car, run (`-` for a car tested by the run of the last car in its batch), entry id. Then what recently left, with why | Membership |
 | `ankra pipeline train remove <entry-id>` | Take one entry out | `pipelines.operate` |
 | `ankra pipeline train front <pr or entry-id>` (CLI 0.47.0+) | Move a pull request ahead of every car still queued, building or testing. Cars it passes are rebuilt. The bottom of a stack moves with the whole stack, in order; a pull request whose parent is still in the train is refused | Organisation administrator with `pipelines.operate` |
 
-Every command takes `--application <name>` or `--repository <id>`, or infers the repository from your checkout's `origin`. Add `-o json` for scripts. `merge-train` is an alias for `train`. Over the [MCP server](/pipelines/cli-and-mcp), a coding agent enters a pull request through merge when green (`scm_merge_pull_request`), which joins the train on a repository that has one, and follows the car's run with `watch_pipeline_run`. `get_merge_train` reads the train and its settings, and `update_merge_train_settings` switches the train on or off and changes `max_cars`, auto-admit's mode and infrastructure recovery, with `pipelines.manage`. Ask Ankra uses the same tools and asks you to confirm a settings change first.
+Every command takes `--application <name>` or `--repository <id>`, or infers the repository from your checkout's `origin`. Add `-o json` for scripts. `merge-train` is an alias for `train`. Over the [MCP server](/pipelines/cli-and-mcp), a coding agent enters a pull request through merge when green (`scm_merge_pull_request`), which joins the train on a repository that has one, and follows the car's run with `watch_pipeline_run`. `get_merge_train` reads the train and its settings, and `update_merge_train_settings` switches the train on or off and changes `max_cars`, `parallel_cars` (a number, or `parallel_cars_auto` with `parallel_cars_ceiling`), auto-admit's mode and infrastructure recovery, with `pipelines.manage`. Ask Ankra uses the same tools and asks you to confirm a settings change first.
