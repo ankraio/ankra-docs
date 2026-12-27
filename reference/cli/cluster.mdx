@@ -538,6 +538,11 @@ default) or on. In-place CPU resize decides whether a step's pod starts at a
 low CPU request and is raised to its full request when the step's own work
 starts: off (the default) or on.
 
+Warm pods are the most step pods the agent keeps running ahead of time for
+steps to claim, so a step skips creating its own pod: 0 (the default) keeps
+none. Automatic sizing decides whether each step is sized from what its stage
+measurably used: off (the default), shadow (recorded, nothing changes) or on.
+
 The Ankra Workspace class is the storage class the cluster's Ankra Workspaces
 cut their volume from, when they cannot share the one pipeline steps use. Left
 empty, they inherit it.
@@ -549,8 +554,10 @@ that has to honour them, whether that agent currently advertises it can run
 pipeline steps, and how the last write was applied. The placement block names
 the node group, node selector, tolerations and mode, and how many Ready nodes
 it admits right now. The run reservation, image pre-pull, step workspaces,
-node-local cache and in-place CPU resize modes are shown with whether the agent advertises each; a platform that
-predates a setting shows neither of its lines. The Ankra Workspace class is
+node-local cache and in-place CPU resize modes and the warm pods are shown with
+whether the agent advertises each, and the automatic sizing mode on its own,
+since Ankra does that when it dispatches a step; a platform that predates a
+setting shows none of its lines. The Ankra Workspace class is
 the storage class the cluster's Ankra Workspaces use, and says when they
 inherit it; a platform that predates it shows no such line. Run workspaces
 says where a new run's workspace is kept: the storage class set for
@@ -731,6 +738,25 @@ an agent that advertises in-place CPU resize and a Kubernetes that serves pod
 resize; without either, steps get their full request from the start. It
 applies to the next step dispatched, and off (the default) is the way back.
 
+`--warm-pods` &lt;0-128&gt; is the most step pods the agent keeps running ahead of
+time, claimed ones included, so a step that matches one claims it instead of
+creating, placing and pulling the image for a pod of its own. The idle pods
+hold their requests on the cluster's CI nodes. It needs an agent that
+advertises warm pods; until it does, every step creates its own pod. 0 (the
+default) turns them off, and the agent deletes the warm pods it kept. It
+applies to the next step dispatched, with no agent restart.
+
+`--automatic-sizing` off|shadow|on decides whether each step is sized from what
+its stage measurably used rather than from what it declares. off (every
+cluster's default) computes nothing. shadow records on each step the size it
+would get, beside what it declared, and changes no pod: use it to check the
+sizes first. on lowers each step's CPU request to that size, never below a
+minimum and never above what the step declares, keeps its CPU limit and any
+cpu_request the step declares itself, and raises a step's memory after its
+stage was killed for memory. Ankra does the sizing when it dispatches a step,
+so it needs nothing from the agent; it applies to the next step dispatched,
+and shadow or off is the way back.
+
 `--step-packing` off|on decides which CI node a step's pod prefers. on (the
 default) has each step prefer the node that already runs the most pipeline
 pods, so the others empty and the autoscaler can remove them. off leaves it to
@@ -785,6 +811,8 @@ ankra cluster agent ci set --image-prepull on --cluster ci-01
 ankra cluster agent ci set --step-workspaces shadow --cluster ci-01
 ankra cluster agent ci set --node-local-cache on --cluster ci-01
 ankra cluster agent ci set --in-place-cpu-resize on --cluster ci-01
+ankra cluster agent ci set --warm-pods 4 --cluster ci-01
+ankra cluster agent ci set --automatic-sizing shadow --cluster ci-01
 ankra cluster agent ci set --step-packing on --cluster ci-01
 ankra cluster agent ci set --build-apparmor-profile ankra-managed --cluster ci-01
 ankra cluster agent ci set --build-apparmor-profile ankra-rootless-buildkit --cluster ci-01
@@ -796,6 +824,7 @@ ankra cluster agent ci set --build-apparmor-profile '' --cluster ci-01
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--ankra-workspace-storage-class` |   | Storage class for the cluster's Ankra Workspaces, apart from pipeline steps; a different class replaces each workspace on next use; pass empty to inherit `--storage-class` (omit the flag to keep the stored value) |
+| `--automatic-sizing` |   | Automatic sizing: off (default) sizes each step as it declares, shadow records the size its stage's measured use would give it without changing the pod, on lowers each step's CPU request to it and raises memory after an out-of-memory kill |
 | `--build-apparmor-profile` |   | AppArmor profile the rootless image builder runs under: ankra-managed lets the agent ship and load Ankra's profile on the nodes (recommended), any other name is a Localhost profile installed on the nodes; pass empty to use the runtime's default (omit the flag to keep the stored value) |
 | `--clear-placement` | `false` | Remove the cluster's CI placement |
 | `--fallback-node-groups` | `[]` | Node groups, in order, pipeline pods may run on when `--node-group` cannot add a node (comma-separated, up to 4; needs `--node-group`) |
@@ -811,6 +840,7 @@ ankra cluster agent ci set --build-apparmor-profile '' --cluster ci-01
 | `--step-workspaces` |   | Step workspaces: off (default) runs every pipeline on one shared volume, shadow records the mode each per_step run would take without changing it, on gives each step of a per_step pipeline its own workspace |
 | `--storage-class` |   | Storage class for pipeline step workspaces: pipeline steps take it at the next agent re-render, and Ankra Workspaces on the cluster that have no workspace class of their own are replaced on next use; pass empty to use the cluster default (omit the flag to keep the stored value) |
 | `--toleration` | `[]` | Taint every pipeline pod tolerates, as key[=value]:Effect with Effect NoSchedule, PreferNoSchedule or NoExecute (repeatable) |
+| `--warm-pods` | `0` | Warm pods: the most step pods (0-128) the agent keeps running for steps to claim instead of creating their own; 0 (default) keeps none and deletes the ones kept (omit the flag to keep the stored value) |
 | `--workers` |   | CI slots: pipeline steps the agent watches at once, not nodes (nodes come from the node group autoscaler); up to 128 on agents that support live resize, 32 otherwise; 0 disables the scheduler; auto has Ankra keep them in step with the room the CI nodes have; shadow keeps the count and records what auto would choose; omitted with no other flag on a cluster with pipeline steps off, 50 |
 | `--workers-ceiling` | `0` | Most workers auto or shadow mode may choose, 1 to 128; 0 clears it (128) |
 
@@ -1686,10 +1716,11 @@ ankra cluster ankracloud nodes cloud-init-log <cluster_id|name> <node_id> [flags
 
 ## ankra cluster ankracloud os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run
@@ -2730,10 +2761,11 @@ ankra cluster aws nodes cloud-init-log <cluster_id|name> <node_id> [flags]
 
 ## ankra cluster aws os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run
@@ -4161,10 +4193,11 @@ ankra cluster digitalocean nodes cloud-init-log <cluster_id|name> <node_id> [fla
 
 ## ankra cluster digitalocean os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run
@@ -5970,6 +6003,49 @@ ankra cluster helm upgrade <release_name> [flags]
 | `--wait` | `true` | Wait for the upgraded resources to become ready |
 | `-y`, `--yes` | `false` | Skip the confirmation prompt |
 
+## ankra cluster helm upgrade-preview
+
+Try an upgrade of a running Helm release on the cluster as a dry run and show what
+it would change: each object it would create, update or delete and the fields it
+would set, which changes replace running pods, what someone changed on the cluster
+that the upgrade would undo, the hooks it would run, and the objects the cluster
+would refuse. Nothing is changed.
+
+The release keeps the values it was installed with. The chart comes from the
+connected Helm registry `--registry` names ('ankra helm registries list'); without
+`--version` it is the version the release runs, which shows what upgrading it as it
+is would already change. For a release you take over ('ankra cluster stacks
+take-over'), that is what Ankra's first upgrade of it would change.
+
+Values that may be secret are not shown: a number, true or false, a resource
+quantity and an image are, and every other value reads "value not shown". An
+object that could not be tried is listed under "Not known".
+
+The cluster's agent fetches the chart and asks the Kubernetes API about every
+object, so the answer can take a few minutes. It exits 8 when the cluster would
+refuse the upgrade. Needs kubernetes.write on the cluster, because it asks for the
+change it tries.
+
+```bash
+ankra cluster helm upgrade-preview <release_name> --namespace <namespace> --registry <registry> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster helm upgrade-preview cache --namespace shop --registry bitnami
+ankra cluster helm upgrade-preview cache --namespace shop --registry bitnami --version 20.2.0 -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-n`, `--namespace` |   | Namespace of the release (required) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--registry` |   | Connected Helm registry the chart comes from (required) |
+| `--version` |   | Chart version to try (default: the version the release runs) |
+
 ## ankra cluster hetzner
 
 Create Hetzner clusters, read the Hetzner catalog a create needs, stop and
@@ -6413,10 +6489,11 @@ ankra cluster hetzner nodes cloud-init-log <cluster_id|name> <node_id> [flags]
 
 ## ankra cluster hetzner os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run
@@ -8464,10 +8541,11 @@ included so the saved topology is visible before re-provisioning.
 
 ## ankra cluster morpheus os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run
@@ -10263,10 +10341,11 @@ ankra cluster ovh nodes cloud-init-log <cluster_id|name> <node_id> [flags]
 
 ## ankra cluster ovh os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run
@@ -11261,10 +11340,11 @@ included so the saved topology is visible before re-provisioning.
 
 ## ankra cluster proxmox os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run
@@ -12148,10 +12228,11 @@ ankra cluster scaleway nodes cloud-init-log <cluster_id|name> <node_id> [flags]
 
 ## ankra cluster scaleway os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run
@@ -12734,6 +12815,58 @@ ankra cluster stacks list [stack name] [flags]
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 
+## ankra cluster stacks plan
+
+Read what runs in the namespaces you name and show the Stacks it would become:
+the add-on each Helm release would be, with its chart, version and registry, and
+the manifest each other object would be. Nothing is written, on the cluster or
+in Ankra.
+
+Secret values are never shown: the plan names where each one is.
+
+What the plan cannot decide alone it asks. A question marked "must answer" holds
+the plan back until one of these flags answers it, and the plan says which:
+
+```text
+--chart-source shop/cache=bitnami   the connected registry a release's chart
+                                    comes from (add @<version> when the
+                                    registry spells the version differently)
+--carry shop/cache                  take a release that is not deployed along
+--leave-out shop/cache              leave a release out of the plan
+--leave-out-type <question id>      go on without a type that could not be read
+```
+
+For each release, 'ankra cluster helm upgrade-preview' shows what its next upgrade
+would change. 'ankra cluster stacks take-over' with the same flags makes the
+releases add-ons Ankra manages, as they run.
+
+Where the platform does not offer Namespaces to a Stack to your organisation, it
+answers not found (exit 3). Needs kubernetes.read on the cluster.
+
+```bash
+ankra cluster stacks plan --namespace <namespace> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster stacks plan --namespace shop
+ankra cluster stacks plan --namespace shop --chart-source shop/cache=bitnami
+ankra cluster stacks plan --namespace shop,billing --stack shop -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--carry` | `[]` | Take a release that is not deployed along, as &lt;namespace&gt;/&lt;release&gt; |
+| `--chart-source` | `[]` | The registry a release's chart comes from, as &lt;namespace&gt;/&lt;release&gt;=&lt;registry&gt;[@&lt;version&gt;] |
+| `--leave-out` | `[]` | Leave a release out, as &lt;namespace&gt;/&lt;release&gt; |
+| `--leave-out-type` | `[]` | Go on without a type that could not be read, by the id of its question |
+| `-n`, `--namespace` | `[]` | Namespace to read (repeat or comma-separate, 1 to 20) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--stack` | `[]` | Plan only this suggested Stack (repeat or comma-separate; default: every one) |
+
 ## ankra cluster stacks protect
 
 Turn on protection for a stack.
@@ -12988,6 +13121,61 @@ ankra cluster stacks show-draft shop --cluster staging -o json
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra cluster stacks take-over
+
+Take over the Helm releases of the plan 'ankra cluster stacks plan' shows for the
+same flags. Each release becomes an add-on of the Stack the plan puts it in, with
+the chart, version and values it runs now. Nothing on the cluster changes: no
+upgrade runs and nothing restarts.
+
+From then on Ankra manages each release, and the next change to its add-on is
+the first upgrade Ankra makes. 'ankra cluster helm upgrade-preview' shows what
+that would change, before or after.
+
+Secret values among a release's values are kept in the organisation's secrets, not in
+Git. The plan's other objects stay as they are, outside the Stacks. `--leave-out`
+keeps a release out.
+
+The command shows the releases and asks first. `--yes` skips the question, and
+then `--plan-digest` has to name the plan you reviewed ("Plan" in the plan's
+output, plan_digest in -o json): when something has changed since, nothing is
+taken over and the command exits 8.
+
+Exit 8 also means the plan has open questions, holds no Helm release, or that
+every Stack was refused; nothing was taken over then. Exit 1 after a take-over
+started means not every Stack was taken over, and the output says which. Where
+the platform does not offer this to your organisation, it answers not found
+(exit 3).
+
+Needs kubernetes.read and stacks.write on the cluster, and for a release that
+holds secret values kubernetes.secrets_reveal there and variables.write.
+
+```bash
+ankra cluster stacks take-over --namespace <namespace> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster stacks take-over --namespace shop
+ankra cluster stacks take-over --namespace shop --leave-out shop/old --chart-source shop/cache=bitnami
+ankra cluster stacks take-over --namespace shop --plan-digest sha256:4f0c... --yes -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--carry` | `[]` | Take a release that is not deployed along, as &lt;namespace&gt;/&lt;release&gt; |
+| `--chart-source` | `[]` | The registry a release's chart comes from, as &lt;namespace&gt;/&lt;release&gt;=&lt;registry&gt;[@&lt;version&gt;] |
+| `--leave-out` | `[]` | Leave a release out, as &lt;namespace&gt;/&lt;release&gt; |
+| `--leave-out-type` | `[]` | Go on without a type that could not be read, by the id of its question |
+| `-n`, `--namespace` | `[]` | Namespace to read (repeat or comma-separate, 1 to 20) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--plan-digest` |   | Take over only this plan, as 'ankra cluster stacks plan' printed it |
+| `--stack` | `[]` | Plan only this suggested Stack (repeat or comma-separate; default: every one) |
+| `-y`, `--yes` | `false` | Skip the question (needs `--plan-digest`) |
 
 ## ankra cluster stacks uninstall
 
@@ -14094,10 +14282,11 @@ ankra cluster upcloud nodes cloud-init-log <cluster_id|name> <node_id> [flags]
 
 ## ankra cluster upcloud os-patches
 
-On a host whose OS updates are automatic, unattended upgrades hold back the
-packages whose maintainer scripts restart networking in place; the rolling OS
-patch lane installs them instead, one host at a time, drained and returned to
-service before the next.
+On every host Ankra builds, unattended upgrades hold back the packages whose
+maintainer scripts restart networking in place, whatever the OS updates mode;
+the rolling OS patch lane installs them instead, one host at a time, drained
+and returned to service before the next. On an advisory cluster they wait
+until a person starts a run.
 
 ```text
 status       the policy, the newest run host by host, the last dry run

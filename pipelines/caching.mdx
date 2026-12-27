@@ -220,8 +220,21 @@ Every step records one result for all its caches, and one entry per cache. `ankr
 
 ```bash
 ankra pipeline get <run-id>                    # CACHE column per step
-ankra pipeline get <run-id> --step test        # one row per cache: outcome, bytes, time, saved
+ankra pipeline get <run-id> --step test        # one row per cache: outcome, bytes, time, saved; rate and save time from 0.105.0
 ```
+
+### What the caches cost each step
+
+<CliVersion since="0.105.0" />
+
+When the agent reported times, `ankra pipeline get <run-id>` also prints a **Cache time per step** section: per step, how many caches hit, were restored, missed or failed, the total restore time with the download rate, and the total save time.
+
+```text
+Cache time per step:
+  build (attempt 1): 2 hit, 1 miss; restore 14.2s (212.0 MiB, 14.9 MiB/s), save 6.8s
+```
+
+The same numbers are in the run API: every entry of a step's `caches` carries `duration_ms` (restore), `bytes` (downloaded) and `save_duration_ms` (packing and uploading the archive, whether or not the vault accepted it; `0` when no save ran or the agent predates reporting it). A restore that takes long for few bytes points at the path to the vault, not at the cache.
 
 | `cache_result` | Meaning |
 | --- | --- |
@@ -308,6 +321,10 @@ From then on no run restores it, and the next run fills it again and takes longe
 
 Clear needs `pipelines.operate`, the permission that re-runs and cancels a run. Without it the tab shows no **Clear**.
 
+## Caches on the node
+
+Where the vault is far from the CI cluster, the download is the slow part of a restore. A cluster whose agent sizes a node cache to each node can keep a copy of each archive on the node's own disk so the next restore there skips it: see [Cache archives on the node](/guides/ankra-pipelines#cache-archives-on-the-node). It is off by default, the cluster's CI settings say whether its agent can do it (`supports_node_local_cache`), and each cache's report says whether it was served from the node (`source: node_local`).
+
 ## Limits and retention
 
 | Limit | Value |
@@ -328,6 +345,25 @@ A `build` stage needs no `cache:` block. Every image build imports and exports a
 - `build.cache_to` in your pipeline is used only when no organisation cache could be resolved.
 
 To get the most from it, order your Dockerfile so what changes least comes first: copy the lock file and install dependencies before you copy the source.
+
+### See what the layer cache saved
+
+Every image build records three values on its step, next to `image_digest`:
+
+| Output | Meaning |
+|---|---|
+| `build_seconds` | How long the builder ran, source fetch excluded. |
+| `build_layers_total` | How many Dockerfile instructions the build resolved. |
+| `build_layers_cached` | How many of them the layer cache answered without running. |
+
+The step's log ends the build with one line, for example `[build] 11 of 14 instructions came from the layer cache; the builder ran 74 s.`, also when the build fails. A build whose Dockerfile has no instruction reports `build_seconds` only.
+
+```sh
+ankra pipeline get <run> --repository <repository-id> -o json \
+  | jq '.steps[] | select(.kind == "build") | .outputs | {build_seconds, build_layers_total, build_layers_cached}'
+```
+
+A cold build reports `build_layers_cached` of 0. If a repository's builds stay at 0 after the first run of its default branch, check that the run may push (a restricted fork run neither reads nor writes the cache) and that the Dockerfile copies the lock file before the source.
 
 ## Set a cache once for every stage
 
