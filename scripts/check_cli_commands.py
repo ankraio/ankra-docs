@@ -16,9 +16,8 @@ check needs no other repository, and it is exactly as current as
 reference/cli: a page that documents a command before the reference is
 regenerated for its release fails until then (allowlist it, see below).
 
-What is read: every hand-written .mdx page (reference/cli, changelog.mdx and
-integrations/ankra-cli-changelog.mdx are records, not instructions, and are
-skipped). In shell fences (bash, sh, shell, zsh, console, terminal, text,
+What is read: every hand-written .mdx page (reference/cli and changelog.mdx are
+records, not instructions, and are skipped). In shell fences (bash, sh, shell, zsh, console, terminal, text,
 powershell, or no language) each `ankra` in command position: at the start
 of a line or after a prompt, `;`, `&&`, `||`, `|`, `(`, `$(`, a backtick, an
 assignment such as ANKRA_ORG=x, or sudo, env, exec, time, nohup, if, then,
@@ -69,7 +68,7 @@ REFERENCE_DIRECTORY = os.path.join("reference", "cli")
 ALLOWLIST_PATH = os.path.join(ROOT, "scripts", "cli-commands-allowlist.json")
 BASELINE_PATH = os.path.join(ROOT, "scripts", "cli-commands-baseline.json")
 SKIPPED_DIRECTORIES = {"node_modules", ".git", ".claude", ".vale", ".mr-worktrees"}
-GENERATED_PAGES = {"changelog.mdx", os.path.join("integrations", "ankra-cli-changelog.mdx")}
+GENERATED_PAGES = {"changelog.mdx"}
 SHELL_LANGUAGES = {"", "bash", "sh", "shell", "zsh", "console", "terminal", "shellscript", "text", "powershell"}
 PREFIX_WORDS = {"sudo", "env", "exec", "time", "nohup", "command", "if", "then", "elif", "else", "do", "while", "until", "!"}
 ALWAYS_ALLOWED = {"--help", "-h"}
