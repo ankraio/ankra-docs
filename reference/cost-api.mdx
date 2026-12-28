@@ -242,33 +242,34 @@ The figure is the application's share of its cluster, as its cost shows it; the 
 
 | Field | Meaning |
 |-------|---------|
-| `monthly_cents` | The Stack's run rate: its parts with an amount, added up. `null` when `priced` is `false` |
-| `priced`, `unpriced_reason` | `false` when nothing of the Stack can be counted: it has nothing deployed, the cluster's latest cost snapshot attributed no namespace, or no part has an amount of its own and no namespace it runs in is counted. `unpriced_reason` says which. The cost is then unknown, not zero |
-| `coverage_incomplete` | `true` when the figure is a floor: `wholeness.state` is not `all`, `left_out` is not empty, or the cluster's own snapshot could not price a node or billed resource |
+| `monthly_cents` | The monthly run rate for the Stack. `null` when `priced` is `false` |
+| `priced`, `unpriced_reason` | When `priced` is `false`, the total and all part amounts are `null`. Check `unpriced_reason`. For example, the cluster reading may be missing or stale, or Ankra may have no way to price a running part. A known zero for one part alone cannot establish the total |
+| `coverage_incomplete` | `null` when `priced` is `false`. For a priced Stack, `true` means the amount is a lower bound. This happens when `wholeness.state` differs from `all`, `left_out` has entries, or the cluster reading lacks a price for a node or billed resource. Otherwise `false` |
 | `namespaces` | Only the namespaces whose remainder the figure counts, each at its whole figure. `parts` and `left_out` replace it for a Stack |
-| `parts` | The Stack's add-ons, manifests and applications ordered by kind, then name, then a `namespace_rest` part for each namespace whose remainder is counted. The parts with a `monthly_cents`, plus `truncated_monthly_cents`, add up to `monthly_cents` |
-| `parts_truncated`, `truncated_monthly_cents` | `parts` stops at 200; `truncated_monthly_cents` is what the parts left off the list add |
+| `parts` | The Stack's add-ons, manifests and applications ordered by kind, then name, then a `namespace_rest` part for each namespace whose remainder is counted. When the Stack has a price, the listed amounts plus any `truncated_monthly_cents` add up to the total |
+| `parts_truncated`, `truncated_monthly_cents` | When there are more than 200 parts, `parts_truncated` is `true`. For a priced Stack, `truncated_monthly_cents` gives the combined amount for the omitted parts. It is `null` for a complete list or an unpriced Stack |
 | `left_out` | Namespaces excluded from the total, with a `reason` and the other Stacks using each namespace (`stacks`). `members_outside_stacks` is `true` when an add-on, manifest or application on this cluster runs there without belonging to any Stack |
-| `wholeness` | How much of the Stack the figure covers: `parts` (`namespace_rest` not included), `priced` (an amount of its own, zero included), `in_namespace_rest` (no amount, but runs inside a counted remainder) and `not_counted`. `state` is `all` when nothing is `not_counted` and `left_out` is empty, `none` when there is no figure, and `some` otherwise |
-| `metered_since` | When cost was first recorded per Helm release on the Stack's cluster. `trend_30d` and the month so far start here. `null` when no cost was ever recorded per Helm release |
-| `month_to_date_from` | When the month so far starts, if `metered_since` falls inside this month; `null` otherwise |
-| `spend_coverage_incomplete` | `true` when the trend and spend this month are lower bounds. `false` when they cover the whole Stack. `null` when Ankra cannot determine coverage. See below for the two cases |
+| `wholeness` | `parts` counts members, excluding `namespace_rest`. The counters group them into `priced` (including known zeros), `in_namespace_rest` and `not_counted`. Without a total, `state` is `none` even if individual members have known zero cost. With a total, it is `all` if every member counts and `left_out` is empty, or `some` otherwise |
+| `metered_since` | Earliest time eligible for the trend and this month’s spend. Ankra uses the first Helm release cost reading on this cluster. If the cluster has none, Ankra uses the first release cost reading across Ankra. The field is `null` if release metering has no readings |
+| `month_to_date_from` | `metered_since` when it falls after the start of the current UTC month. Otherwise `null` |
+| `spend_coverage_incomplete` | For the hours counted, `true` means the amount is a lower bound and `false` means the whole Stack is covered. Check `hours_metered` for gaps. The two cases below return `null` |
 | `spend_floor_reason` | What `spend_coverage_incomplete` leaves out, in the same words as `get_stack_cost`'s `note`. `null` when it is not `true` |
 
 From `parts` on, these fields are `null`, or `false`, on the cost of any other kind of object.
 
 | Part field | Meaning |
 |------------|---------|
+| `cluster_id` | The cluster that runs the Stack |
 | `kind` | `addon`, `manifest`, `application` or `namespace_rest` |
 | `name` | The member's name, or the namespace for `namespace_rest` |
 | `detail` | One sentence on what the part is and where its amount comes from, or why it has none |
 | `namespace` | An add-on's release namespace, or the namespace a `namespace_rest` part is the rest of. `null` for a manifest, an application, and for an add-on whose namespace variable has no value |
 | `namespaces` | The namespaces the part runs in, with the Stack's variables filled in |
 | `release` | An add-on's Helm release name. `null` for every other kind |
-| `monthly_cents`, `compute_monthly_cents`, `storage_monthly_cents` | The part's run rate and its compute and storage halves. `null` for a part with no amount of its own, which is never a zero |
-| `state` | `priced` (above zero), `runs_nothing_now` (a measured zero) or `not_priced` (no amount: unknown, not zero) |
+| `monthly_cents`, `compute_monthly_cents`, `storage_monthly_cents` | The part’s monthly amount and its compute and storage breakdown. All three are `null` if the Stack is unpriced or the part has no separate amount. When a breakdown is unavailable, both components are `null` even if the total is zero |
+| `state` | `priced` means the cost was positive before rounding to cents. `runs_nothing_now` means the part contributes zero. `not_priced` means Ankra has no separate amount for it |
 | `reason` | Why a part has no amount or runs nothing. `null` for a priced part |
-| `counted_in_rate` | `true` when the part's cost is in `monthly_cents`: it has an amount, or it runs only in namespaces whose remainder is counted |
+| `counted_in_rate` | `true` when the part has its own cost or runs only in namespaces whose remainder counts. Check the Stack’s `priced` field to see whether a total is available |
 | `shared`, `shared_with` | The member also belongs to the Stacks in `shared_with` and is counted whole in each, so never add those Stacks' figures |
 | `application_id` | For an application, the application whose own cost read prices it |
 
@@ -294,11 +295,13 @@ From `parts` on, these fields are `null`, or `false`, on the cost of any other k
 | `newer_than_last_reading` | The Stack's member there arrived after the latest snapshot |
 | `unresolved_namespace` | A member's namespace is named by a variable that has no value |
 
-The Stack's add-ons in a left-out namespace are still priced by their own releases. Only the namespaces Ankra runs things in are left out by name: a namespace of yours such as `ankra-team` is counted like any other.
+An add-on in an excluded namespace can still count through its own Helm release. Ankra excludes certain Kubernetes and Ankra namespaces by name. A name such as `ankra-team` follows the usual sharing rules.
 
-The daily trend and spend this month use the same hourly readings. For an add-on outside the counted namespaces, Ankra looks for readings of its current Helm release from the time the add-on first deployed. If some readings are missing, the corresponding snapshots cannot count towards `hours_metered`. Moving or renaming an add-on can leave gaps because its new release has no earlier readings.
+The daily trend and spend this month use the same hourly readings. Ankra looks up the Stack’s current releases across both periods together. A reading can contribute even if the add-on joined the Stack later. A move or rename can leave gaps.
 
-If an add-on has no readings anywhere in the period, Ankra can still count hours for the rest of the Stack. The result is a lower bound if the add-on was first seen by the last snapshot counted in the trend. An add-on first seen later cannot make those earlier hours incomplete. A gap in the latest snapshot alone can affect `monthly_cents` while the trend stays complete.
+An hour requires a reading for an add-on when its namespace is resolved, only that add-on claims the release, the add-on is not down and the namespace remainder is excluded. This requirement begins at the first successful apply, or at creation if the add-on has never applied. If the time is unknown, it applies throughout the window.
+
+If a required release has some readings, hours missing a required reading do not count towards `hours_metered`. If it has no readings anywhere in the combined window, Ankra can still count hours for the rest of the Stack. That missing release makes the result a lower bound if the requirement had begun by the last counted reading. Other exclusions can also make the amount a lower bound.
 
 For a Stack, `spend_coverage_incomplete` is `null` in either case below.
 
