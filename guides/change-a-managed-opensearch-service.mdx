@@ -1,15 +1,13 @@
 ---
 title: Change a Managed OpenSearch Service
-description: Upgrade a running managed OpenSearch service, roll back an upgrade whose roll failed, back it up and restore it, and change its passwords.
+description: Resize a running managed OpenSearch service or grow its storage, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, and change its passwords.
 ---
 
-A managed OpenSearch service that Ankra runs in your cluster can be upgraded to a newer version of the `opensearch` package. From package 1.5.0 it is also backed up, its passwords can be changed, and your applications connect as a user of their own instead of as the administrator.
+A managed OpenSearch service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `opensearch` package. From package 1.5.0 it is also backed up, its passwords can be changed, and your applications connect as a user of their own instead of as the administrator.
 
-Its CPU, memory and storage cannot be changed on a running service yet. To give a service other settings, set up a new one with them and index your data into it again.
+A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its indices.
 
-An upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its indices.
-
-Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The web app has no page for them yet. A service's `capabilities` say what it can do: `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its passwords changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and a resize also through the [CLI](/reference/cli/services#ankra-services-reconfigure) from 0.109.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its passwords, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its passwords changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
 ---
 
@@ -20,6 +18,67 @@ Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask An
 - **You have the service's id and generation.** Read the service with [Get a managed service instance](/api-reference/services/get-a-managed-service-instance), or `get_service_instance` over MCP, for its `id` and `generation`. A review of any other generation is refused, so read the service again after it changed.
 
 Each person can hold at most 10 reviews of each kind waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
+
+---
+
+## Resize the service
+
+A resize changes any of these settings and keeps the others. The ranges are the package's, as under [Managed Service Settings](/reference/managed-services#opensearch):
+
+| Setting | What it can become |
+|---------|--------------------|
+| `storage_gib` | Larger than now, up to 1000. Storage never shrinks. The size it has now is accepted too when its volume or its StatefulSet has less: see [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service) |
+| `memory_mib` | 1024 to 32768. Half of it is the Java heap |
+| `cpu_millicores` | 500 to 8000. OpenSearch does not start on less, so 500 is the least for a service on an earlier package too |
+
+What happens to the running service:
+
+- **CPU or memory.** The single OpenSearch node restarts once with the new settings. Searches and writes fail until it has started again and recovered its indices, which can take several minutes. More CPU or memory needs that much free on one node of your cluster that can attach the volume, and from package 1.5.0 another 64 MiB and 50 millicores for the container that takes the backups. When no node has it, OpenSearch stays down until one does or the size is changed back.
+- **Less memory.** The Java heap shrinks with it. Searches and writes that need more than it has free are refused, and a service whose indices do not fit in it stops and starts over and over until the memory is raised again. Before package 1.5.0, running out of memory also leaves a file as large as the heap on the volume.
+- **More storage.** Ankra grows the service's volume to the new size, without a restart where the StorageClass expands volumes online; where it expands them only offline, OpenSearch keeps running on the old size and the volume grows the next time it restarts. It then removes the service's StatefulSet with its pod kept running, and the StatefulSet deployed again with the larger size takes the same pod over without restarting it. In the few seconds between, a pod that stops is not started again.
+
+A volume that is 95% full makes OpenSearch stop writing to its indices, and every write is refused while searches still answer. Growing the storage is the way out: OpenSearch writes to the stopped indices again within a few minutes when less than 90% of the new size is used. Above that they stay stopped until you delete indices or grow the storage further.
+
+Storage grows only when the volume's StorageClass allows volume expansion; the review checks it first. A review that grows storage is also refused while another deployment of the service is running; try again once it has finished. Storage never shrinks, because Kubernetes cannot shrink a volume: to run on less, set up a new OpenSearch service with the smaller size and index your data into it.
+
+<Tabs>
+  <Tab title="Web app">
+    In the service's **Settings**, choose the new size and review it. The review shows each setting from and to and what happens to the running service, and nothing changes until you confirm it.
+  </Tab>
+  <Tab title="API">
+    [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the settings to change, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes:
+
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "parameters": {"storage_gib": 50, "memory_mib": 4096}}'
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations/<reconfiguration-id>/confirm \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"digest": "<digest>"}'
+    ```
+
+    The review's `effects` say what happens to the running node. The confirmation writes the new settings to the service's stack and deploys them, and `operation_id` is that deployment. A storage grow does its work on the cluster before that write; if it stops part of the way, the confirmation answers `409` with a sentence that says what was done, and confirming the same review again finishes it; each step it already did is not done twice. If the review expired meanwhile, prepare the same change again and confirm that.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.109.0, [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) takes the service by name and reads its generation itself:
+
+    ```bash
+    ankra services reconfigure <service> --size storage_gib=50 --size memory_mib=4096
+    ```
+
+    It prepares the review, shows each setting from and to and the effects, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+### When the volume has less storage than the service
+
+An in-place restore of a restore point taken before the storage grew, or a deployment that overtook a storage grow, can leave a service with less storage on the cluster than it has in Ankra. Ask for the `storage_gib` the service already has: instead of answering that nothing changes, the review grows the volume back and, where the StatefulSet has the smaller size, replaces it around its running pod without restarting OpenSearch. It works as it does for VictoriaMetrics, whose guide says [how each of the two happens](/guides/change-a-managed-victoriametrics-service#when-the-volume-has-less-storage-than-the-service).
 
 ---
 
@@ -84,7 +143,7 @@ An OpenSearch service set up from package 1.5.0 or later, in an organisation wit
 Before each copy, OpenSearch takes a snapshot of every index, closed and hidden ones and data streams included, and of the cluster's settings. The restore point carries that snapshot. If OpenSearch does not answer, or does not finish the snapshot, the restore point fails and its log says why.
 
 <Warning>
-  The snapshot is a copy of the indices on the service's own volume while the backup runs, so the volume needs their size free, and a tenth of its own size besides. Set `storage_gib` to at least two and a half times the data you expect. When there is no room, nothing is written and the restore point fails, saying how much it needs. Delete indices to make room, or set up a new service with more storage.
+  The snapshot is a copy of the indices on the service's own volume while the backup runs, so the volume needs their size free, and a tenth of its own size besides. Set `storage_gib` to at least two and a half times the data you expect. When there is no room, nothing is written and the restore point fails, saying how much it needs. Delete indices to make room, or [grow the service's storage](#resize-the-service).
 </Warning>
 
 Take a restore point now with `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`, and restore one over the running service with `ankra cluster stacks restore-points restore <service> <restore-point-id> --cluster <cluster>`: Ankra first takes a safety restore point of the service as it is, then OpenSearch stops, its volume is replaced by the copy, and OpenSearch starts and restores the snapshot. The service answers nobody until every index is back, so no application sees a half-restored cluster. The safety restore point needs OpenSearch to answer and room for its snapshot, so the restore is refused when either is missing; ask [support](/platform/support) when it cannot be brought back. Every document written since the restore point is lost; you confirm the restore by typing the service's name, and `--yes` skips that in a script. `--force` is needed only when the service's volumes are no longer the ones the restore point carries.
