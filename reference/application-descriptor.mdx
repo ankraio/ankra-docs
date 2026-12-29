@@ -52,7 +52,7 @@ components:
     container_port: 3000
 ```
 
-A generated descriptor lists all fifteen default options (below); the example shows two to stay short.
+A generated descriptor lists all sixteen default options (below); the example shows two to stay short.
 
 ## Top-level keys
 
@@ -136,7 +136,7 @@ A generated descriptor declares these sixteen options. `target_port` defaults to
 
 | Option | Type | Default | Meaning |
 |--------|------|---------|---------|
-| `image_tag` | string | none | Container image tag to deploy. Use an immutable tag such as `sha-<commit>` or a semver release, never `latest`. |
+| `image_tag` | string | none | Container image tag to deploy. Use an immutable tag such as `sha-<commit>` or a semver release, never `latest`. The deploy also hands the same tag to every container Ankra generated as the environment variable `ANKRA_RELEASE`, see [The release in the container](/guides/cicd-pipeline#the-release-in-the-container). |
 | `replicas` | number | `1` | Number of pod replicas. |
 | `target_port` | number | detected | Container port the application listens on. |
 | `cpu_request` | string | by runtime | CPU request per pod. |
@@ -154,6 +154,8 @@ A generated descriptor declares these sixteen options. `target_port` defaults to
 | `ingress_https_redirect_custom_domains` | boolean | `false` | Also redirect plain HTTP to HTTPS on your own domains. Leave it off if something in front of the cluster, such as Cloudflare with Flexible SSL, ends TLS and forwards plain HTTP. It needs `ingress_https_redirect` on, and your own domains never get an HSTS header. See [HTTPS redirect](#https-redirect). |
 
 An application with a detected database carries that database's sizing options as well.
+
+A deploy with `ingress_enabled` off removes the application's Ingress, because the render no longer declares it. Each deploy, once its manifest is applied, looks for objects that carry the application's labels but are not in the manifest it rendered, and removes them, so what an earlier deploy left behind goes too. It looks in the application's namespace, and at its ClusterRoles and ClusterRoleBindings. It removes only the kinds Ankra lists, among them Ingress, HTTPRoute, Traefik IngressRoute and Middleware, cert-manager Certificate, KEDA ScaledObject and HTTPScaledObject, ServiceMonitor and PodMonitor, Deployment, Service, ConfigMap and Secret. It never removes a Namespace, a CustomResourceDefinition, a PersistentVolume, or a custom resource of a kind not on that list, such as a database operator's cluster. A StatefulSet, a PersistentVolumeClaim, an object annotated `helm.sh/resource-policy: keep`, and an object that Helm, Argo CD, `kubectl apply` or a stack manifest also applies stay on the cluster, and the deploy's output names each one for you to delete yourself.
 
 ### HTTPS redirect
 
@@ -183,6 +185,19 @@ A generated descriptor sizes the application for the runtime Ankra detected, wit
 | Node, Python, a static site, or a stack Ankra did not recognise | `100m` | `512Mi` |
 
 These defaults apply to applications set up from 20 November 2026. An application set up before keeps the sizes it has, and a value in a committed descriptor or set on a deploy always wins.
+
+### The wait before a pod stops
+
+On Kubernetes 1.30 and later, each deploy gives the serving container of a generated Deployment a `preStop` hook that sleeps for 5 seconds (`lifecycle.preStop.sleep.seconds: 5`). When a pod is told to stop, the container keeps serving while the ingress controller learns that the pod is leaving, and stops afterwards. A rollout, which is a deploy or a restart, then no longer fails the requests that arrive in that moment, when the Deployment starts its new pod before it stops the old one (`maxSurge: 1`, `maxUnavailable: 0`), as the rollout Ankra generates does. An application set up between 1 September and 3 October 2026 has a committed Deployment whose rollout stops the old pod first (`maxSurge: 0`, `maxUnavailable: 1`), and Ankra keeps a declared rollout as written: with one replica, its rollouts still fail requests until the new pod is ready, hook or not. Change the strategy in the committed Deployment, or run two or more replicas, to close that gap.
+
+- **Which container.** The one named after the Deployment, or the first one when none is. Other containers and init containers are left as written.
+- **A `lifecycle` you wrote is kept.** A container that declares `lifecycle` is left as written, whatever is under it. `lifecycle: {}` turns the wait off.
+- **The grace period is yours.** Ankra never writes `terminationGracePeriodSeconds`. A pod template that sets it to 5 or less gets no hook, because there is no room for the wait.
+- **Only on a known version.** The hook is written when Ankra knows the cluster's Kubernetes version and it is 1.30 or later. On an older cluster, or when the version is not known, the Deployment is deployed without it.
+
+The wait covers a node drain or a Kubernetes upgrade only when the application runs two or more replicas, because another replica serves while the drained one waits. With one replica, a drain removes the only pod before its replacement is ready, so requests fail until the replacement has started on another node, with or without the hook. Run two or more replicas to close that gap.
+
+This applies to a Deployment Ankra generated, which carries the `ankra.io/generated` annotation; applications set up before 1 September 2026 have a Deployment without it and get no hook, and neither does a Deployment annotated `ankra.io/deploy-overrides: none`. The first deploy that adds the hook restarts the application's pods once, as any deploy of a new version does.
 
 ### Workloads with more than one replica
 

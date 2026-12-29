@@ -95,6 +95,37 @@ If the agent stops while a rollback is running, the release can be left in
 by hand is not necessary: the next update of the add-on recovers the release
 before retrying, and so does the reconcile sweep below.
 
+### Removed fields that stay live
+
+Kubernetes removes a field you drop from a chart or its values only when nothing
+else has set the same field. If something else has, such as a manual
+`kubectl edit`, the field stays on the cluster although the update succeeds.
+
+When an update leaves such fields behind, the step **Check for removed fields
+that are still live** appears on it and names each field and what keeps it. It
+lists paths, never values, and Ankra removes nothing: a field on the list may be
+in use. If you no longer need it,
+remove it from the live object.
+
+Add-ons you moved from ArgoCD start with every field set twice, once by ArgoCD
+and once by Helm. Ankra releases ArgoCD's half when the add-on moves, or on its
+next update if it moved earlier, so a container or environment variable you
+remove afterwards leaves the cluster. ArgoCD's half stays on:
+
+- the replica count, so turning on autoscaling does not reset the workload to
+  one replica
+- fields your `ignoreDifferences` cover
+- objects another ArgoCD `Application` still manages
+
+<Note>
+Kubernetes refuses to remove some fields from a live object, such as a
+StatefulSet's `serviceName`. On an add-on you moved from ArgoCD, dropping one
+used to succeed and change nothing. The update now fails, as it does on any
+other add-on. Put the field back, or recreate the object.
+</Note>
+
+This needs cluster agent 2.1.1457 or later.
+
 ## Reconcile loop
 
 The native engine reconciles each add-on on its own schedule. Ankra asks the
@@ -128,6 +159,17 @@ Set `settings.sync_window.enabled=true` on the addon and provide a 5-field cron
 expression and duration. The agent will only run `create`/`update`/`self-heal`
 operations inside the configured window. Outside the window, jobs return
 immediately as `cancelled` with an "outside_sync_window" task message.
+
+## What Ankra never takes over
+
+An add-on's Helm release is named after the add-on, and on the ArgoCD engine its ArgoCD `Application` is named after the add-on in the ArgoCD namespace. Ankra labels every release and `Application` it writes with `ankra.io/managed-by=ankra` and `ankra.io/resource-id`, and reads the existing one before it installs, updates, removes or migrates an add-on:
+
+- **No release or `Application` by that name**: the add-on is installed.
+- **One Ankra labelled for this add-on**: the add-on proceeds.
+- **One Ankra wrote before it began labelling**: the add-on proceeds, and its next install or update adds the label. Ankra recognises such a release or `Application` by its own record of having applied the add-on, and on the ArgoCD engine also by an `Application` that reads the add-on's own values file from the cluster's GitOps repository.
+- **One Ankra did not create, or one labelled for another add-on**: the step fails and changes nothing. Ankra never upgrades it, deletes it or removes its finalizers. Give the add-on another name, or remove the release or `Application` yourself if you no longer want it and run the step again.
+
+On the ArgoCD engine this needs cluster agent 2.1.1413 or later. An older agent still updates or deletes a same-named `Application` it did not create.
 
 ## Moving an add-on between namespaces
 

@@ -5,7 +5,7 @@ description: "Connect a Kubernetes cluster you already run with one Helm command
 
 import { CliVersion } from "/snippets/cli-version.jsx";
 
-At the end of this guide a cluster you already run (EKS, GKE, AKS, k3s, kind, minikube or on-premises) is connected to Ankra through the Ankra agent. Connecting takes about a minute once the things below are in place. Ankra then reads the cluster and deploys nothing until you ask.
+At the end of this guide a cluster you already run (EKS, GKE, AKS, k3s, kind, minikube or on-premises) is connected to Ankra through the Ankra agent. Connecting takes about a minute once the things below are in place. Ankra then reads the cluster. It also gives the cluster a public domain and installs the small `external-dns` stack that serves it, and deploys nothing else until you ask: [What Ankra can now see and do](#what-ankra-can-now-see-and-do) lists what lands, and [Remove it again](#remove-it-again) takes all of it out.
 
 ## Before you start
 
@@ -67,15 +67,16 @@ At the end of this guide a cluster you already run (EKS, GKE, AKS, k3s, kind, mi
 
 ## What Ankra can now see and do
 
-The **What it installs, and how to remove it** fold on the page says the same, in full.
+The **What it installs, and how to remove it** fold on the page covers the agent.
 
-| | |
+| Topic | What it means for your cluster |
 |---|---|
 | **What is installed** | In the namespace `ankra`: one Deployment (`ankra-agent`), its Service, two service accounts and its Secret. Cluster-wide: one ClusterRole and one ClusterRoleBinding, both named `ankra-agent-ankra`. No DaemonSet, no CRDs, no webhooks. |
 | **Its rights** | Full admin rights on the cluster: a ClusterRole that allows every verb on every resource and URL, bound to the Ankra agent. Ankra operates the cluster through it, and the agent's chart offers no narrower role. |
 | **The network** | Outbound only. The agent calls out, and Ankra sends work back over that same connection. Nothing is opened inbound, and Ankra holds no kubeconfig. |
 | **Its token** | A lasting credential that does not expire. The agent keeps it on the cluster in the Secret `ankra-identity-secret`, in the namespace `ankra`. It stops working when you replace it (`ankra cluster agent token --generate`) or remove the cluster from Ankra. Because the command ran in your terminal, the token is also in your shell history and in Helm's release values, where `helm get values` shows it. |
-| **After it connects** | Ankra reads the cluster and its metrics, and keeps its own agent up to date. You can turn the agent updates off for this cluster. Ankra deploys nothing and changes nothing else until you ask. |
+| **After it connects** | Ankra reads the cluster and its metrics, and keeps its own agent up to date. You can turn the agent updates off for this cluster. Apart from the domain in the next row, Ankra deploys nothing and changes nothing else until you ask. |
+| **Its public domain** | Every cluster connected this way gets a generated public domain, a subdomain of `ankra.cc` or of your organisation's own Ankra domain when it has one, so that a hostname under it gets its DNS record when an Ingress on the cluster, or a Service annotated with a hostname, names it. Once the domain is active, a few minutes after the cluster is added, Ankra installs a stack named `external-dns` on the cluster to publish those records: in the namespace `external-dns`, a Deployment (`external-dns`, with Ankra's webhook proxy beside it), a ServiceAccount and the Secret `external-dns-avura` holding its publishing token; cluster-wide, a read-only ClusterRole and its ClusterRoleBinding, both named `external-dns` (get, list and watch on Services, Endpoints, EndpointSlices, Pods, Nodes, Ingresses and Namespaces). The stack is listed on the cluster's page like any other, and deleting it there brings it back on Ankra's next pass for as long as the domain stands. If you do not want the domain, give it back with `ankra cluster domain <cluster-name> --remove` and Ankra removes the stack with it: see [Cluster domains](/platform/organisation-settings#cluster-domains) and [Remove it again](#remove-it-again). |
 | **Production or not** | On a cluster marked **Production**, Ankra AI never changes anything unasked and findings are ranked at production severity. On one marked **Development or testing**, nothing changes by itself either, until you allow it. |
 
 To see everything the chart would create before you install it, without applying anything:
@@ -107,9 +108,22 @@ The list matches what `kubectl get storageclass` shows on the cluster.
 
 ## Remove it again
 
-Removing a cluster has two halves: in Ankra, and on the cluster.
+Removing a cluster has three parts, in this order: give its domain back while Ankra can still reach the cluster, remove the cluster in Ankra, then take the agent out.
 
 <Steps>
+  <Step title="Give the domain back">
+    ```bash
+    ankra cluster domain <cluster-name> --remove
+    ```
+
+    Ankra tears the domain down and, on its next pass, removes the `external-dns` stack from the cluster through the agent. The same removal is the cluster's switch under **Cluster names** on **Infrastructure → Domains**, confirmed with **Take the name away**. Do it before the next step, and go on only once the check below passes: once the cluster is out of Ankra, nothing can reach it to remove the stack, and removing it cancels work still under way.
+
+    **Check:** `ankra cluster domain <cluster-name>` reports `Opted out: yes`, and a minute or two later the stack's namespace answers `NotFound`:
+
+    ```bash
+    kubectl get namespace external-dns
+    ```
+  </Step>
   <Step title="Remove it from Ankra">
     On the connected page, open **Not the one you meant? Remove it** and press **Remove it from Ankra**. This opens the cluster's **Settings → Terminate or remove**.
 
@@ -121,10 +135,18 @@ Removing a cluster has two halves: in Ankra, and on the cluster.
     kubectl delete namespace ankra
     ```
 
-    **Check:** nothing cluster-wide is left. This answers `NotFound` for both once it is gone:
+    **Check:** nothing is left. Every line answers `NotFound` once it is gone:
 
     ```bash
     kubectl get clusterrole,clusterrolebinding ankra-agent-ankra
+    kubectl get namespace,clusterrole,clusterrolebinding external-dns
+    ```
+
+    If the second line still finds the stack, because the cluster left Ankra before Ankra had removed it, delete it yourself. These two commands take out everything Ankra put there: the namespace holds the Deployment, the ServiceAccount and the Secret, and the two cluster-wide objects are the rest.
+
+    ```bash
+    kubectl delete namespace external-dns
+    kubectl delete clusterrole,clusterrolebinding external-dns
     ```
   </Step>
 </Steps>

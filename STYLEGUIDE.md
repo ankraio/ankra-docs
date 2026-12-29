@@ -62,6 +62,7 @@ Rules:
 - **Exactly one link**, to the canonical docs page, as the last line.
 - **`{`, `}` and `<` go in backticks.** Outside inline code they are MDX syntax, and one stray brace fails the render of the whole page. `check_changelog.py` refuses them, because a pull request that changes only `changelog.mdx` does not export the site: its `Ankra pipeline` check reads skipped, which counts as passed, and the push to `master` builds it.
 - **One tag**, two at most, from: `Pipelines`, `Security`, `Cost`, `Clusters`, `AI`, `GitOps`, `CLI`, `API`, `Fixes`. Mintlify renders these as a filter panel beside the changelog. More tags per entry and the filter stops meaning anything.
+- **A change to the CLI that a person can see is an entry here, tagged `CLI`, and its body names the release that carries it** (`ankra` v0.110.0, for example). The CLI's own release notes are its [GitHub releases](https://github.com/ankraio/ankra-cli/releases); the docs carry no CLI changelog page, and `/integrations/ankra-cli-changelog` redirects there.
 - **The page sets no `mode`.** The tag filter lives in Mintlify's side panel, and `mode: wide` hides that panel - tags then render as inert labels and nothing on the page narrows 284 entries. Mintlify's own changelog sets no mode for the same reason. `check_changelog.py` fails the build if `mode: wide` returns.
 
 ### Three sizes
@@ -73,6 +74,8 @@ Most changes are the smallest. Without a cheap tier a one-line fix has to become
 | Line | Fixes, small improvements, an added API field | One bold-lead bullet in the week's `Also shipped` entry, about 20 words. No record of its own. |
 | Entry | Something a user can now do that they could not before | Its own `<Update>`: `##` headline, 80 words, one link. |
 | Launch | A subsystem arriving - Ankra Pipelines, the Cost center | Its own `<Update>`, same 80 words, pointing at a guide that carries the depth. |
+
+A launch shows itself. A Launch entry carries one `<Frame>` with a 1440x900 screenshot of the production web app in the light theme, under `images/` and captured as [Screenshots and media](#screenshots-and-media) says. RSS drops the component, so such an entry sets `description` to say what the picture shows. An Entry or a Line may carry one too, and most do not. This holds from the next Launch entry on; earlier entries are not back-filled.
 
 A week's small changes collect into one entry. A roll-up has no `##` headline - it is a bucket, not a change, and it is addressed by its label. Leave a blank line between its lines, or Mintlify runs them together into one paragraph:
 
@@ -109,7 +112,7 @@ A feature that is behind an organisation feature flag (enabled per organisation 
 
   A sub-feature page says which feature it belongs to instead: `**Closed beta.** Branch demos are part of [Applications](/concepts/applications), which is in closed beta …`. A page that describes what the product does while the flag is dark (an error message, a hidden menu entry) keeps that in the same block.
 - A gated *section* of an otherwise generally available page gets the same `<Warning>` at the top of the section, not a page tag.
-- Cards, tables and headings that name the feature append `(Closed Beta)` to the name, as the provider cards do for Scaleway and Ankra Cloud.
+- Cards, tables and headings that name the feature append `(Closed Beta)` to the name, as the provider cards do for Scaleway and TransIP.
 - Never use "beta", "preview", "experimental", "rolling out" or "coming soon" as a status label - the only statuses are closed beta and generally available. When a feature becomes generally available, remove the tag, the `<Warning>` and the suffixes in the same PR that announces it in the changelog.
 
 ## CLI version requirements
@@ -125,7 +128,7 @@ import { CliVersion } from "/snippets/cli-version.jsx";
 - `since` is the first **stable** release that shipped the newest command or flag the page relies on - "v0.12.0 or later" - taken from the ankra-cli tags, not guessed. `ankra-cli/tools/gendocs` regenerates `reference/cli/` from the same tree, so the narrative pages carry the requirement and the reference stays generated.
 - Place it once per page, immediately above the first `ankra` command *example* - the first code block, `<Tab title="CLI">` or command table. Inside a `<CodeGroup>` it goes above the group. The import goes directly after the frontmatter. A passing mention in prose (a `<Note>`, a "Related" bullet) needs no marker; if the mention is really an instruction, turn it into a code block and mark that.
 - When one section needs a newer release than the rest of the page, give that section its own `<CliVersion since="0.13.0" command="cluster debug create" />` - the `command` prop names what the newer requirement is for, so the page baseline is not inflated by one command.
-- `snippets/cli-version.jsx` holds `latestStableCli`. A `since` above it renders the pre-release hint (enable the beta channel before upgrading) automatically, so a page can document an rc-only command truthfully; bump `latestStableCli` in the same PR that bumps `integrations/ankra-cli.mdx` and `integrations/ankra-cli-changelog.mdx` for a stable release, and the hints disappear on their own. Docs CI enforces the bump: `scripts/check_cli_version.py` fails when `latestStableCli` is behind the newest stable ankra-cli release (GitHub's `releases/latest`, the release `ankra upgrade` installs with the beta channel off) and only warns when it is ahead, which is expected for the minutes of a coordinated release cut before its tag exists.
+- `snippets/cli-version.jsx` holds `latestStableCli`. A `since` above it renders the pre-release hint (enable the beta channel before upgrading) automatically, so a page can document an rc-only command truthfully; bump `latestStableCli` in the same PR that bumps `integrations/ankra-cli.mdx` for a stable release, and the hints disappear on their own. Docs CI enforces the bump: `scripts/check_cli_version.py` fails when `latestStableCli` is behind the newest stable ankra-cli release (GitHub's `releases/latest`, the release `ankra upgrade` installs with the beta channel off) and only warns when it is ahead, which is expected for the minutes of a coordinated release cut before its tag exists.
 - `note` is optional free text for a genuine caveat (a flag that needs a newer agent, a provider-specific command), one sentence.
 
 ## API paths
@@ -134,7 +137,7 @@ Every `/api/v1/...` and `/org/...` path stated by hand (curl examples, endpoint 
 
 ## Menu paths and commands are checked
 
-Two checks in Docs CI hold every hand-written page to the product as it is today (`reference/cli/`, `changelog.mdx` and `integrations/ankra-cli-changelog.mdx` are records and are not checked):
+Two checks in Docs CI hold every hand-written page to the product as it is today (`reference/cli/` and `changelog.mdx` are records and are not checked):
 
 - **Menu paths** (`pnpm run check:portal-labels`). Bold each label exactly as the portal shows it, same case and spelling, and join them with `→`: `**Settings** → **General** → **Danger zone**`, or one bold span, `**Settings → General**`. `->` and a spaced `>` are read too. Every label must be one the portal shows, and every `/next/...` address (bare in prose, or under `https://platform.ankra.app`) must be a route it serves. Write a placeholder as `<cluster-id>` in an address, where it fills only a dynamic part of a route, and as `[your cluster]` in a path, where it is not checked. Only bold joined by arrows is a path: a label in plain text is not checked, so do not unbold a stale label to get past the check.
 - **Commands** (`pnpm run check:cli-commands`). Every `ankra ...` in a shell fence or in inline code must be a command in `reference/cli/`, with flags from its table or the global flags. A placeholder where a subcommand goes (`ankra cluster <provider> stop`) passes when some subcommand fits; `discover|import` must be valid for each.
