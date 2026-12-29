@@ -1,0 +1,71 @@
+---
+title: Rehearse a Stack failover
+description: Seed a standby from a complete restore point, check its recovery point and move a disposable DNS record by hand where disaster recovery pairs are enabled.
+---
+
+Use this exercise with two test clusters, a disposable Stack and an organisation DNS record reserved for the drill. A pair connects one Stack on a primary cluster to a standby on a different cluster. It is available only in organisations with disaster recovery pairs enabled. Check [backup permissions](/guides/backups#permissions) on both clusters. Naming a DNS record requires an organisation administrator.
+
+<Warning>
+Sync makes a one-time copy. There is no continuous replication, automatic failover or automatic return to the primary in this workflow. You cannot refresh a copy in place by running sync again. If you need a fresher copy, stop and prepare a separate recovery target.
+</Warning>
+
+## Prepare the drill
+
+Use [Run a restore drill](/guides/restore-drill) to prepare known data and a **Complete** restore point. The target must have room for the workload and an unused Stack name. Check [what the copy includes](/guides/clone-stack), target storage and credentials. Review the cost of the second workload and retained storage. Isolate outbound jobs and other side effects before starting the copy.
+
+```mermaid
+flowchart LR
+  P[Primary Stack] --> V[Complete restore point]
+  V --> S[Seed standby once]
+  S --> R{Ready and recent?}
+  R -->|No| H[Hold traffic]
+  R -->|Yes| M[Approve DNS change]
+```
+
+Record the original DNS value, its time to live, the standby address and the acceptable age of the data. Use a name that points at the primary test endpoint. Confirm that the standby target differs from the current value. Replace the sample names and angle-bracketed identifiers throughout.
+
+```bash
+ankra org current
+ankra cluster info
+ankra backup dr list
+ankra backup dr create drill --primary my-primary --standby my-standby --dns-record-id <record-id> --standby-target <standby-address>
+```
+
+Save the pair ID. Creating the pair leaves traffic and data where they are. If the command is unavailable, check your [CLI version](/reference/cli/backup), organisation and entitlements. A [manual clone](/guides/backups#clone-a-stack-with-its-data) can test data recovery separately.
+
+## Seed once and check readiness
+
+An [MCP client](/platform/mcp-tools) with `backups.read` can use `list_disaster_recovery_pairs` and pass `pair_id` for the history of one pair. This read cannot sync a standby or move traffic.
+
+```bash
+ankra backup dr sync <pair-id>
+ankra runs get <run-id>
+ankra backup dr get <pair-id> -o json
+```
+
+Use the run ID returned by sync. It uses the latest complete restore point already in the vault, without capturing a fresh one. The standby deploys after the restore. A successful sync alone does not establish that the copy meets your recovery objective.
+
+| Observation | Decision |
+| --- | --- |
+| Never synced, still running or failed | Keep traffic on the current side. Inspect the run and its first failed step. |
+| Source restore point unreadable | Stop. Ankra cannot measure the age of the standby data. Investigate vault access and retention. |
+| A newer backup exists on the primary | Compare the time the standby actually holds with the accepted limit. The newer backup did not update the standby. |
+| Ready and recent enough | Verify a known record, the endpoint, the expected certificate and dependencies in isolation. Record approval to proceed. |
+
+## Move the test traffic
+
+Have the application owner stop writes to the original instance and confirm no background worker can write there. Do not proceed if this cannot be established. Check again for missing writes and agree the data loss with the owner. The next command changes a DNS record. Recheck the pair and retype the Stack name only for the intended test.
+
+```bash
+ankra backup dr failover <pair-id> --reason "Scheduled recovery drill"
+ankra backup dr get <pair-id>
+ankra backup dr failovers <pair-id>
+```
+
+Confirm the active side. Compare the recorded recovery point and recovery time with [the client-visible interruption](/guides/choose-recovery). Check DNS from a client after caches expire, verify HTTPS, then run one approved transaction against the standby. A DNS change cannot end existing connections.
+
+## Return to normal service
+
+A failed-over pair refuses another failover. Keep the standby authoritative while you reconcile any new writes. Returning to the original cluster requires a separate reviewed migration, including copying the current data, verifying the destination and switching traffic with one writer. Never send traffic back to an older copy simply because the cluster is reachable.
+
+For a disposable drill, retire the test record and the test workloads through their owners once the results are saved. [Deleting the pair](/reference/cli/backup#ankra-backup-dr-delete) leaves the standby Stack, its data and the DNS record intact. Check the inventory and any continuing charges separately.
