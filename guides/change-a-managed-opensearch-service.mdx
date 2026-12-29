@@ -3,11 +3,11 @@ title: Change a Managed OpenSearch Service
 description: Resize a running managed OpenSearch service or grow its storage, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, and change its passwords.
 ---
 
-A managed OpenSearch service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `opensearch` package. From package 1.5.0 it is also backed up, its passwords can be changed, and your applications connect as a user of their own instead of as the administrator.
+A managed OpenSearch service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `opensearch` package. From package 1.5.0 it is also backed up, its passwords can be changed, and your applications connect as `app`, a user they share, instead of as the administrator.
 
 A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its indices.
 
-Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and a resize also through the [CLI](/reference/cli/services#ankra-services-reconfigure) from 0.109.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its passwords, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its passwords changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and also through the CLI for a [resize](/reference/cli/services#ankra-services-reconfigure), from 0.109.0, and a [password change](/reference/cli/services#ankra-services-rotate-credential), from 0.108.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its passwords, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its passwords changed. For OpenSearch `rollback` reads false, because no move to another OpenSearch release can be rolled back; the [rollback below](#roll-back-an-upgrade-whose-roll-failed), from 1.5.0 to 1.4.0, which run the same release, is reviewed all the same. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
 ---
 
@@ -33,7 +33,7 @@ A resize changes any of these settings and keeps the others. The ranges are the 
 
 What happens to the running service:
 
-- **CPU or memory.** The single OpenSearch node restarts once with the new settings. Searches and writes fail until it has started again and recovered its indices, which can take several minutes. More CPU or memory needs that much free on one node of your cluster that can attach the volume, and from package 1.5.0 another 64 MiB and 50 millicores for the container that takes the backups. When no node has it, OpenSearch stays down until one does or the size is changed back.
+- **CPU or memory.** The single OpenSearch node restarts once with the new settings. Searches and writes fail until it has started again and recovered its indices, which can take several minutes. More CPU or memory needs that much free on one node of your cluster that can attach the volume, and from package 1.5.0 another 64 MiB and 50 millicores for the container that takes the backups. When no node has it, OpenSearch is down while Ankra waits for the new pod, about 10 minutes, and the resize's deployment fails. With the [deployment behaviour](/concepts/addon-settings#deployment-behaviour) of the service's add-on left at its defaults, OpenSearch then starts again on its earlier size. Ankra does not hold the change for OpenSearch: it tries the deployment again by itself, with longer and longer pauses, and OpenSearch is down during each try until you change the size back or a node with room joins.
 - **Less memory.** The Java heap shrinks with it. Searches and writes that need more than it has free are refused, and a service whose indices do not fit in it stops and starts over and over until the memory is raised again. Before package 1.5.0, running out of memory also leaves a file as large as the heap on the volume.
 - **More storage.** Ankra grows the service's volume to the new size, without a restart where the StorageClass expands volumes online; where it expands them only offline, OpenSearch keeps running on the old size and the volume grows the next time it restarts. It then removes the service's StatefulSet with its pod kept running, and the StatefulSet deployed again with the larger size takes the same pod over without restarting it. In the few seconds between, a pod that stops is not started again.
 
@@ -88,7 +88,7 @@ An upgrade moves the service to a newer version of the `opensearch` package. Pac
 
 How far an upgrade may move OpenSearch:
 
-- **The same release**, such as 3.9.0 to 3.9.0 pinned by digest, is upgraded in place. [Rolling it back](#roll-back-an-upgrade-whose-roll-failed) to package 1.4.0 or earlier is possible only while the new version has not deployed.
+- **The same release**, such as 3.9.0 to 3.9.0 pinned by digest, is upgraded in place. [Rolling it back](#roll-back-an-upgrade-whose-roll-failed) to package 1.4.0 or earlier is possible only when its roll failed, and not in every case.
 - **A newer release**, a patch release included, is forward-only, because OpenSearch refuses to start on data a newer release wrote. It is prepared and confirmed only while the service has a complete restore point younger than 24 hours, and once OpenSearch ran the new version it is not rolled back. The restore point brings the indices back as they were before the upgrade; the service stays on the new version.
 - **Another major version** is refused in place.
 - **A service set up while another OpenSearch service ran on the same cluster** cannot be upgraded in place yet, and its review is refused with a sentence that says so.
@@ -178,12 +178,21 @@ Every connected application is affected, and the review names each one. Once Ope
 
     The review's `consumers` names every connected application environment and whether its connection breaks. The confirmation's `effect` says whether the rotation took effect: `taken` once Ankra saw the Secret carry the new generation, `awaiting` until then, and `lapsed` if it never did.
   </Tab>
+  <Tab title="CLI">
+    From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name:
+
+    ```bash
+    ankra services rotate-credential <service> --wait
+    ```
+
+    It prepares the review, shows it, and changes the passwords once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and changes nothing.
+  </Tab>
   <Tab title="MCP">
     `prepare_service_owner_credential_rotation` with the service's `instance_id` and the `expected_generation` you read returns the review. `confirm_service_owner_credential_rotation` with the `instance_id`, its `rotation_id` and `digest` changes the passwords.
   </Tab>
 </Tabs>
 
-A rotation is refused while the service's last deployment has not finished, and right after a setup or an upgrade until the cluster has deployed the version's credentials once: try again when the service reads ready.
+A rotation is refused while the service's last deployment has not finished or has failed, and right after a setup or an upgrade until the cluster has deployed the version's credentials once: try again when the service reads ready.
 
 ---
 
