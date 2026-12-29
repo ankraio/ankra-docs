@@ -36,6 +36,8 @@ Prose style is linted with [Vale](https://vale.sh) (`vale .`) using the rules in
 |------|----------|
 | `docs.json` | Navigation, theme, redirects, integrations |
 | `index.mdx` | Landing page |
+| `user-manual.mdx` | Task finder and numbered chapter index for the illustrated manual |
+| `reference/cli-guides.mdx` | CLI command families and their guides, checked against `scripts/cli-guide-map.json` |
 | `get-started/` | Quickstart / getting-started tutorial |
 | `concepts/` | How Ankra works (stacks, add-ons, GitOps, agent, deployment engines) |
 | `guides/` | End-to-end task guides (provision, operate, deliver) |

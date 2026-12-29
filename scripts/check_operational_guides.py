@@ -21,6 +21,31 @@ def check():
         if not (ROOT / f"{target}.mdx").is_file():
             errors.append(f"No guide for ankra {name} at {target}")
 
+    rows = re.findall(
+        r"^\| \[`ankra ([\w-]+)`\]\(/reference/cli/([\w-]+)\) \| \[[^]]+\]\(/([^)]+)\) \|$",
+        read("reference/cli-guides.mdx"), re.M,
+    )
+    if sorted(rows) != sorted((name, name, path) for name, path in guides.items()):
+        errors.append("Match each command and guide in reference/cli-guides.mdx to cli-guide-map.json")
+
+    # The numbers are printed cross-references for revision 2. A missing row
+    # should never silently shift a reader to the next chapter or topic.
+    manual = read("user-manual.mdx")
+    chapters = re.findall(r'<Accordion title="(\d+) · [^"]+">(.*?)</Accordion>', manual, re.S)
+    if [number for number, _ in chapters] != [f"{i:02}" for i in range(1, 31)]:
+        errors.append("Expected chapters 01 to 30 in user-manual.mdx")
+    topics = []
+    for number, body in chapters:
+        links = re.findall(r"^    - \[(\d+\.\d+) [^]]+\]\(/([^)]+)\)", body, re.M)
+        if not links or [label for label, _ in links] != [f"{number}.{i:02}" for i in range(1, len(links) + 1)]:
+            errors.append(f"Check the topic numbering in user-manual.mdx chapter {number}")
+        topics.extend(path for _, path in links)
+    if len(topics) != 301 or len(set(topics)) != 301:
+        errors.append("Expected 301 distinct topics in the revision 2 manual")
+    for path in topics:
+        if not (ROOT / f"{path}.mdx").is_file():
+            errors.append(f"Missing manual topic at {path}")
+
     scopes = dict(re.findall(r"^\| `(\w+)` \| `mcp:(read|write)`", read("platform/mcp-tools.mdx"), re.M))
     # These are procedures where a scope error can surprise a reader.
     procedures = {
@@ -58,7 +83,7 @@ def check():
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Checked {len(families)} CLI families, {sum(map(len, procedures.values()))} MCP tool references, preview guidance and portal images.")
+    print(f"Checked {len(chapters)} chapters, {len(topics)} topics, {len(families)} CLI families, {sum(map(len, procedures.values()))} MCP tool references, preview guidance and portal images.")
     return 0
 
 
