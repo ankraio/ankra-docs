@@ -1,0 +1,87 @@
+---
+title: Plan and rehearse a Kubernetes upgrade
+description: Choose a version, compare preflight with rehearsal, set a UTC patch window and control a multi-step plan on an Ankra managed cluster.
+---
+
+For a cluster built by Ankra, decide whether you need a recommendation, a test on a separate copy or an actual change. For [provider-managed Kubernetes](/guides/managed-kubernetes#kubernetes-upgrades), follow the provider's upgrade path.
+
+Channels, upgrade plans, patch policy and rehearsals depend on organisation settings. Check the [CLI reference](/reference/cli/cluster) and `ankra --version`. If a plan returns `404`, check the selected organisation, cluster and whether plans are offered there. The standard [upgrade guide](/guides/kubernetes-upgrades) explains individual upgrades.
+
+```mermaid
+flowchart TD
+  A[Read the recommendation] --> B[Preview the plan]
+  B --> C{First step allowed?}
+  C -->|No| D[Resolve the blocker]
+  C -->|Yes| E[Review backups and change window]
+  E --> F[Optional isolated rehearsal]
+  E --> G[Approve the live plan]
+  F --> G
+  G --> H[Verify each minor version]
+```
+
+## Inspect without changing the cluster
+
+With an [MCP client](/platform/mcp-tools), use `get_cluster_upgrade_recommendation` and `get_cluster_upgrade_policy` to read current settings. Use `preview_cluster_upgrade_plan` with the target version to see the proposed steps. These reads require the corresponding feature to be enabled.
+
+```bash
+ankra org current
+ankra cluster info
+ankra cluster upgrade recommend my-cluster
+ankra cluster upgrade policy get my-cluster
+ankra cluster upgrade plan preview my-cluster <target-version>
+```
+
+Use a supported target from the recommendation. The **stable** channel favours established releases up to the default minor. **Fast** considers newer supported minors sooner. **Candidate** considers the newest catalogue release immediately. Changing the recommendation channel starts no upgrade.
+
+Read the reason for the recommendation and the proposed sequence of minor versions. Preview checks the first step against current conditions. Later steps have their own checks when they start. Exit 8 from preview means the plan would be refused now. Resolve the specific [preflight finding](/guides/kubernetes-upgrades#run-the-upgrade-preflight) before retrying.
+
+## Decide whether to rehearse
+
+Ask for an estimate before authorising a copy.
+
+```bash
+ankra cluster upgrade rehearse my-cluster <target-version> --estimate-only
+```
+
+Review the source capture, target, time estimate and teardown deadline. The isolated twin uses the last captured cluster state in Ankra's rehearsal account. Ankra covers the twin's cost. There is no egress, live load balancer, GitOps reconciliation or sync back. A successful report cannot prove external integrations, recovered application data or real traffic.
+
+<Warning>
+Starting the rehearsal authorises copying cluster state into Ankra's rehearsal account. Confirm that your organisation permits this. A member with `clusters.operate` must supply a reason and confirm. A service account cannot consent.
+</Warning>
+
+```bash
+ankra cluster upgrade rehearse my-cluster <target-version> --reason "Review before the planned maintenance window"
+ankra cluster upgrade rehearsals get my-cluster <rehearsal-id>
+ankra cluster upgrade rehearsals report my-cluster <rehearsal-id>
+```
+
+Read each step and resolve any failed checks before a live change. Check teardown separately. If the run is still active, the [rehearsal commands](/reference/cli/cluster#ankra-cluster-upgrade-rehearsals) show status and cancellation options. Exit 3 can mean the cluster is missing or rehearsals are unavailable. Exit 7 means insufficient permission.
+
+## Schedule and control the live plan
+
+Verify a recent [cluster state copy and separate application backups](/guides/kubernetes-upgrades#backups-and-restore-points). Confirm spare node capacity, disruption budgets and who can check the application after each step. The example schedules the work in the configured window and stops between minor versions. Omitting both `--in-window` and `--at` allows the first step to start immediately after confirmation.
+
+```bash
+ankra cluster upgrade plan create my-cluster <target-version> --in-window --pause-between-steps
+ankra cluster upgrade plan get my-cluster <plan-id>
+```
+
+| Control | Effect |
+| --- | --- |
+| `plan pause` | The current step finishes. No next step starts. |
+| `plan resume` | Allows the remaining steps to proceed. Recheck capacity, failures and the agreed window first. |
+| `plan cancel` | Ends the plan after any running step. The cluster keeps the version reached. Cancellation cannot downgrade Kubernetes. |
+
+Use the same cluster and plan ID with each [plan command](/reference/cli/cluster#ankra-cluster-upgrade-plan). Check node versions and readiness, then the application's endpoint and a known transaction. Record the operation ID. If checks fail, [inspect the stopped step](/guides/kubernetes-upgrades#when-a-hop-stops) and hold further work.
+
+## Configure automatic patching separately
+
+Read the policy first. Changing a window replaces the whole window, so agree the days and UTC hours with other operators. This example allows work on Saturday and Sunday starting at 01:00 UTC for four hours. The first command changes only the window. Run the second only if you intend to allow future patches without individual approval.
+
+```bash
+ankra cluster upgrade policy set my-cluster --window-days sat,sun --window-start 1 --window-hours 4
+ankra cluster upgrade policy set my-cluster --automatic-patches on
+ankra cluster upgrade policy get my-cluster
+```
+
+Check the effective days, duration and patch state. Automatic patching stays within the current minor and can drain nodes during the window. To stop future automatic patching use `ankra cluster upgrade policy set my-cluster --automatic-patches off` and read the policy again. Check any active operation separately.
