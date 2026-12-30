@@ -14,6 +14,8 @@ Watch an app and its PostgreSQL database move from Ankra Cloud to a Proxmox clus
 
 <YouTube id="MmAZRZuWKaY" title="Move an app and its data to Proxmox with Ankra" />
 
+[Choose a recovery method](/guides/choose-recovery) before replacing data. For a second cluster, compare a one-time clone with a [standby recovery drill](/guides/standby-recovery).
+
 ## Why a vault first
 
 Ankra's answer to "copy this database to another cluster" is the industry one: take a backup, then restore it on the target. That keeps data off the platform entirely - the source cluster writes to the bucket, the target reads from it over HTTPS - and it means a disaster-recovery copy exists as a side effect of every clone.
@@ -307,6 +309,8 @@ Only data the stack owns is listed as the stack's, and each asset says why: the 
   </Tab>
 </Tabs>
 
+In Ask Ankra, or with the `protect_stack` tool from an MCP client, a change touches only the parts you name: a vault, schedule, retention or selection you leave out stays as it is. A retention or a selection you do name replaces the stored one whole, so give every retention value and every volume you want to keep. The portal's form opens on the stored policy, and the CLI replaces the whole policy with the flags you pass.
+
 What `protect` takes:
 
 | Flag | Meaning |
@@ -423,6 +427,14 @@ To carry it, mount the volume in a pod that keeps running. Read-only is enough, 
 
 ## Restore a stack in place
 
+```mermaid
+flowchart TD
+  A[Complete restore point] --> B{Recovery purpose}
+  B -->|Inspect a copy| C[Clone to another target if supported]
+  B -->|Replace current data| D[Confirm included volumes and target]
+  D --> E[Restore only supported data in place]
+```
+
 <Warning>
 **This destroys before it replaces.** The restore removes the stack's current volumes before it writes the restore point's, so anything written since the restore point was taken is gone from the cluster. Before it removes anything, Ankra takes a safety copy of the stack's current data as a new restore point, and refuses the restore if that copy cannot be taken; a stack that holds nothing a restore point can carry gets no safety copy. Confirmation is typing the stack's own name, not `y/N`.
 </Warning>
@@ -538,6 +550,7 @@ An organisation with no vault at all gets a call to action rather than a report 
 | `This stack's data has changed since the restore point was taken` | Drift between the restore point and the live inventory, **or** databases of the stack that could not be read, which the message then says | Take a fresh restore point, or restore with `--force` if the drift is expected. When the databases could not be read, check that the cluster is online and try again first |
 | `This restore point carries volumes this stack does not own, so restoring it in place would replace another stack's data; it cannot be restored in place.` | The in-place sequence would remove and replace a claim the stack's live inventory lists as not owned by this stack, or one in a namespace none of the stack's members use - another stack's data, or an orphan claim, in a namespace other stacks also use; typically a restore point taken before the inventory became stack-scoped. The message names the claims. `--force` does not override this refusal; drift and ownership are separate checks | This restore point cannot be restored in place at all. Restore this stack from a newer restore point - one taken since the inventory became stack-scoped carries only what the stack owns - and the other data from the restore point of the stack that owns it. When the message says the stack no longer exists on the cluster, neither an in-place restore nor a [clone](/guides/clone-stack) can carry this restore point today, because a clone reads the stack from the source cluster. A claim that really is this stack's but sits in a shared namespace needs a member that declares it or the workload that mounts it; once the live inventory lists it as the stack's, this refusal stops naming it and the next restore point captures it |
 | `Restoring this restore point in place is not supported yet` | The restore point carries something other than volumes captured by Velero, such as a CloudNativePG or Percona database | Ankra cannot restore these in place. The capture is still good and the databases are still in the vault. A managed PostgreSQL service can be [restored into a new service](/guides/restore-a-managed-postgresql-service) |
+| `this cluster's Velero cannot limit a restore to the volumes it replaces; that needs Velero 1.18.3 or later` | The cluster's backup stack runs an older Velero. The restore stops before it scales anything down or removes a volume | Upgrade Velero in the cluster's backup stack, then restore again |
 | `Only a complete restore point can be restored.` | The restore point has any status but **Complete**: **Being taken**, **Failed**, **Being removed** or **Removed**. The portal offers **Restore in place** only on a complete one, so this comes from the CLI or the API | For **Being taken** or **Failed**, `ankra runs get <run-id>` on the run that was sealing it. **Being removed** and **Removed** have nothing left to restore: use a complete restore point |
 | `Ankra did not confirm this, so it may or may not have gone through.` in the portal | Ankra did not confirm your request, so the page cannot tell whether it ran | Do what the next sentence says before you try again: reload the page and check, for example for a new restore point at the top of **Restore points**. After **Take restore point**, the page reads its restore points again at once and holds the button while it does, for 30 seconds at most, with "Reading its restore points again to see whether that one started." |
 | A button in a review cannot be pressed | The review still needs something from you, or Ankra has not answered yet | Point at the button, or press it: it says what to do next, such as choose a backup vault or type the Stack's name to confirm |
@@ -557,9 +570,11 @@ Diagnose all of this with the Ankra CLI, not `kubectl`. The backup data plane is
 |-----------|--------|
 | `backups.read` | Seeing vaults, policies, restore points, runs and posture |
 | `backups.operate` | Verifying a vault; taking restore points and running restores |
-| `backups.manage` | Creating and deleting vaults; protecting and unprotecting stacks; deleting restore points |
+| `backups.manage` | Creating and deleting vaults; protecting and unprotecting stacks, also through the `backup` block of a stack or a cluster file; deleting restore points |
 
 Protecting or unprotecting a stack, and deleting a stack's restore point, check `backups.manage` at the stack's cluster, so a role given in a project or on a cluster manages the stacks and restore points of the clusters it covers and no others. Everything else here is checked at organisation scope, including deleting a vault and protecting an application's environment.
+
+The `backup` block of a stack asks for the same permission. Without `backups.manage` you can still deploy a stack, apply a cluster file or save a draft that repeats the settings the stack already has, or that leaves the block out. One that would switch backups on or off, or change the vault, the schedule, the retention or what is backed up, is refused, and nothing in that write is saved: one refused stack in a cluster file stops the whole file. Deploying a draft onto a stack that is already running is held to the same rule, whoever saved the draft. Ask Ankra and the MCP tool `apply_stack_changes` cannot deploy a draft that changes a running stack's backup settings, whoever asks: deploy it from the portal, or protect or unprotect the stack. If the running stack's backup settings changed after a draft that also changes them was started, the deploy is refused for everybody. Put the running stack's settings into the draft, or discard the draft, and protect or unprotect the stack to change its backups. Two kinds of new stack do not ask the person deploying: one whose draft got its backup settings from somebody with the permission, and one launched from a stack profile that turns backups on. A change that reaches Ankra as a commit in the cluster's Git repository is held to who may push there.
 
 A stack can be backed up into a vault of its cluster's project or into an organisation-wide one. Adding another project's vault to a stack definition, or changing to it, is refused, whether it comes from the portal, the CLI, the API or Git. A stack that was already protected keeps its vault when its cluster moves to another project. A new vault in a project cannot take a name that a stack in another project already has in its backup settings; choose another name. Creating an organisation-wide vault needs `backups.manage` across the organisation.
 

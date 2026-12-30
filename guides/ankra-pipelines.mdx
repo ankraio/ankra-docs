@@ -785,8 +785,9 @@ A queued run says which limit it is behind: on the run page under its status, on
 | `waiting_for_room_on_cluster` | With the run reservation on, the cluster is at the number of runs it admits while their reservations are placed | It is admitted as earlier reservations are placed |
 | `waiting_on_run_node` | The node the run's workspace lives on has no room for its next step. The step's own row says what fills the node | It starts when the run's other steps on that node finish, or when other work there leaves room. See [A step that waits for the node of its run](#a-step-that-waits-for-the-node-of-its-run) |
 | `waiting_on_capacity` | The run's steps are queued behind other work on the cluster | They start as slots free up |
+| `waiting_for_room_within_time_limit` | With step placement on, a step waits for room on a cluster where it finishes within its time limit: the clusters with room are passed over, because by the step's runs there over the last 14 days it is not expected to finish in time. The message names the step and the clusters | It starts when the cluster it waits for has room. Raise the stage's `timeout`, or see [Move a waiting step to another cluster](/pipelines/where-pipelines-run#move-a-waiting-step-to-another-cluster) |
 
-Once a run's first step has started, the one wait it still shows this way is `waiting_on_run_node`. A run that is waiting for a node with room for its reservation is already admitted, so it carries `reservation_wait` instead, and the run page shows **Waiting for a node with room for this run** with the room it needs and what the autoscaler is doing. If no node has room within 10 minutes, the first step goes back to the queue (`returned_to_queue`). The step carries the diagnosis `run_reservation_pending` (see [Diagnosis codes](#diagnosis-codes)).
+Once a run's first step has started, the waits it still shows this way are `waiting_on_run_node` and `waiting_for_room_within_time_limit`. A run that is waiting for a node with room for its reservation is already admitted, so it carries `reservation_wait` instead, and the run page shows **Waiting for a node with room for this run** with the room it needs and what the autoscaler is doing. If no node has room within 10 minutes, the first step goes back to the queue (`returned_to_queue`). The step carries the diagnosis `run_reservation_pending` (see [Diagnosis codes](#diagnosis-codes)).
 
 #### A step that waits for the node of its run
 
@@ -940,7 +941,9 @@ curl -X PUT https://platform.ankra.app/api/v1/org/clusters/<cluster-id>/agent/ci
 
 It is off by default and needs Kubernetes with the `pods/resize` subresource (1.33 or later) and an agent that is allowed to patch it. The agent checks both before it starts a pod low: when either is missing the pod starts at its full request, as without the setting, and the step's log says why. An agent with a restricted role needs the rule `pods/resize` with verb `patch` in the pipeline namespaces; the default agent role has it.
 
-A step never runs below its request without anyone knowing. If the node cannot give the step its full request within 30 seconds of the step starting (other pods took the room while it started small), the step ends as an infrastructure failure that says the resize did not land and names this setting. Turn the setting off to start steps at their full request again.
+Steps that start together can ask for more CPU than their node has left. A step whose node is full keeps running on the CPU the node has to spare, and gets its full request once enough other pods there have ended. Its log says when that wait starts and when it ends. The node takes no new pods for that CPU meanwhile. If the step waits for at least half its `timeout` and then reaches it, it ends as an infrastructure failure, which Ankra [retries](#when-something-fails), instead of as a timeout, which it doesn't.
+
+A step still ends as an infrastructure failure when the node can never give it the request, when Kubernetes refuses the change, or when the node does not answer within 2 minutes. The message names this setting. Turn it off to start steps at their full request again.
 
 ### Ankra platform builders
 
@@ -1095,6 +1098,7 @@ Every failed step carries an error class, and the class decides whose failure it
 A push run of the default branch can end without saying anything about the code: Ankra failed a step, a step never got a CI node, or a step timed out because the CI pool had no room. Until someone presses **Re-run**, that commit has no verdict, and anything waiting on its `Ankra pipeline` check waits with it. With **automatic infrastructure re-run** on, Ankra re-runs the failed steps of such a run by itself, as a failed-only re-run.
 
 - **Only a run with no verdict on the code.** Every unsuccessful step failed for Ankra's reasons or never ran, and no step failed on its own work. A run with a step that failed on its own work is left for you.
+- **Not for a step no node can hold.** When a step and its services ask for more than the largest node offers, and the cluster cannot add nodes, a re-run would end the same way, so Ankra starts none. Lower the stage's `resources`, or use a larger node.
 - **At most twice per commit**, and only for the newest push of the branch in the last 24 hours. A commit with a newer push, a cancelled or superseded run, and the runs of forks and dispatches are never re-run. A pull request's run has [its own rules](#re-run-a-pull-request-run-automatically).
 - **The check says a re-run follows.** The run's check reads "Ankra is re-running the failed steps automatically: run #&lt;n&gt; (automatic re-run &lt;k&gt; of 2)." The re-run is planned as that push, from the original run's own definition.
 
@@ -1113,7 +1117,7 @@ ankra pipeline repositories set-automatic-rerun <repository-id> off
 
 The same setting covers open pull requests. An outage on the CI cluster - its storage, its registry, its nodes - fails every run in flight, and each pull request then stays red until someone notices and presses **Re-run**. With automatic infrastructure re-run on, Ankra re-runs the failed steps of a pull request's newest run by itself when that run ended with no verdict on the code.
 
-- **Only the newest run of an open pull request.** Once the pull request has a run for a newer commit, the older commit is never re-run. A pull request from a fork, a merged or closed pull request, a cancelled or superseded run and a run you dispatched yourself are never re-run, and neither is a run with a step that failed on its own work.
+- **Only the newest run of an open pull request.** Once the pull request has a run for a newer commit, the older commit is never re-run. A pull request from a fork, a merged or closed pull request, a cancelled or superseded run and a run you dispatched yourself are never re-run, and neither is a run with a step that failed on its own work or that no node can hold.
 - **Never beside another run.** While any run of that commit is queued or running, a re-run you started included, Ankra waits.
 - **After a delay, at most twice per commit.** The first re-run is queued 5 minutes after the run ended. If that re-run ends with no verdict too, a second is queued 30 minutes after it ended, so Ankra does not keep re-running into an outage that is still going on. Your own re-runs do not count against the two, and a new commit starts again at zero.
 - **A few at a time.** When an outage failed many pull requests at once, Ankra queues at most five re-runs a minute per repository, the run that ended longest ago first.
