@@ -1,15 +1,13 @@
 ---
 title: Change a Managed VictoriaLogs Service
-description: Upgrade a running managed VictoriaLogs service, roll back an upgrade whose roll failed, back it up and restore it, and change its password.
+description: Change a running managed VictoriaLogs service's retention, storage, CPU and memory, upgrade it, back it up and restore it, and change its password.
 ---
 
-A managed VictoriaLogs service that Ankra runs in your cluster can be upgraded to a newer version of the `victoria-logs` package. From package 1.3.0 it is also backed up, its password can be changed, and its admin endpoints answer to no application.
+The retention, CPU and memory of a managed VictoriaLogs service that Ankra runs in your cluster can be changed, and its storage can grow. It can also be upgraded to a newer version of the `victoria-logs` package. From package 1.3.0 it is backed up, its password can be changed, and its admin endpoints answer to no application.
 
-Its retention, CPU, memory and storage cannot be changed on a running service yet. To give a service other settings, set up a new one with them and send the logs to it.
+A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its logs, except those a shorter retention deletes. A resize and an upgrade keep its password too; a password change replaces the password of the `logs` user, as [Change the password](#change-the-password) describes.
 
-An upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its logs. An upgrade keeps its password too; a password change replaces the password of the `logs` user, as [Change the password](#change-the-password) describes.
-
-Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it upgrades the service and rotates its password, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its password changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and through the CLI also a [password change](/reference/cli/services#ankra-services-rotate-credential) from 0.108.0 and a [resize](/reference/cli/services#ankra-services-reconfigure) from 0.109.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and rotates its password, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings that can change, `storage_grow` says whether its storage can grow, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its password changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
 ---
 
@@ -18,8 +16,68 @@ Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask An
 - **The service is a VictoriaLogs service Ankra runs in one of your clusters**, and its installation has finished.
 - **Your role allows it:** `applications.deploy` in the project of the service's cluster, and `clusters.read` and `clusters.operate` on the service's cluster. The built-in `owner`, `admin` and `operator` roles hold all of them. See [Roles and access](/guides/roles-and-access).
 - **You have the service's id and generation.** Read the service with [Get a managed service instance](/api-reference/services/get-a-managed-service-instance), or `get_service_instance` over MCP, for its `id` and `generation`. A review of any other generation is refused, so read the service again after it changed.
+- **To grow storage, the cluster's Ankra agent is recent enough** to remove a StatefulSet while keeping its pods running. A review that grows storage on an older agent is refused with nothing changed, and says to upgrade the agent; every other change works on any agent.
 
 Each person can hold at most 10 reviews of each kind waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
+
+---
+
+## Resize the service
+
+A resize changes any of these settings and keeps the others. The ranges are the package's, as under [Managed Service Settings](/reference/managed-services#victorialogs):
+
+| Setting | What it can become |
+|---------|--------------------|
+| `retention_days` | 1 to 365. A shorter retention deletes the older logs |
+| `storage_gib` | Larger than now, up to 1000. Storage never shrinks. The size it has now is accepted too when its volume or its StatefulSet has less: see [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service) |
+| `memory_mib` | 256 to 16384 |
+| `cpu_millicores` | 100 to 8000 |
+
+What happens to the running service:
+
+- **Retention, CPU or memory.** The VictoriaLogs server restarts once with the new settings. Queries and writes fail while it restarts, and a log shipper has to keep retrying to lose nothing, as for [an upgrade](#upgrade-the-service). More CPU or memory needs that much free on one node that can attach the volume. When no node has it, the server is down while Ankra waits for the new pod, about 10 minutes, and the resize's deployment fails. From agent version 2.1.1458, a server that was ready before the change then comes back on its earlier size, and Ankra holds the change: pick a size a node can take. That needs the [deployment behaviour](/concepts/addon-settings#deployment-behaviour) of the service's add-on left at its defaults and a resize that does not also grow the storage. [When a StatefulSet pod cannot start](/concepts/addon-settings#when-a-statefulset-pod-cannot-start) says when a change is held, how it is tried again and what an older agent does.
+- **Less memory.** VictoriaLogs sizes its caches, and the memory one query may use, from 60% of the memory, so a query over many streams or values can be slower, or be refused because it needs more. Its memory also grows with the logs written and the queries running: if they need more than the new limit, the server is killed and restarts over and over until they need less.
+- **A shorter retention deletes data.** VictoriaLogs deletes the older logs a whole day at a time, as soon as the restarted server is up, and their disk space is free again. Only a restore point taken before the change can bring them back: raise the retention again first and then restore it, because a restore alone keeps the shorter retention and the server deletes them again. A service without backups has none, and they are gone for good. The review says so before you confirm.
+- **A longer retention** keeps logs longer from then on, as far as the volume holds them: once the logs fill 80% of the volume, VictoriaLogs deletes the oldest days first, whatever the retention says, and keeps the newest two. A volume those two days fill stops accepting logs. Grow the storage with it where the logs need the room. It does not bring back days already deleted.
+- **More storage.** Ankra grows the service's volume to the new size, without a restart where the StorageClass expands volumes online; where it expands them only offline, the server keeps running on the old size and the volume grows the next time the server restarts. If the storage grows a volume only while nothing uses it, the change stops with the claims at the new size and tells you to contact Ankra support. It then removes the service's StatefulSet with its pod kept running, and the StatefulSet deployed again with the larger size takes the same pod over without restarting it. In the few seconds between, a pod that stops is not started again. The 80% the logs may fill follows the new size on its own.
+
+Storage grows only when the volume's StorageClass allows volume expansion; the review checks it first. A review that grows storage is also refused while another deployment of the service is queued or running; try again once it has finished. Storage never shrinks, because Kubernetes cannot shrink a volume: to keep less, shorten the retention, or set up a new VictoriaLogs service with the smaller size and send the logs to it.
+
+<Tabs>
+  <Tab title="API">
+    [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the settings to change, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes:
+
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "parameters": {"retention_days": 30, "storage_gib": 50}}'
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations/<reconfiguration-id>/confirm \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"digest": "<digest>"}'
+    ```
+
+    The review's `effects` say what happens to the running server. The confirmation writes the new settings to the service's stack and deploys them, and `operation_id` is that deployment. A storage grow does its work on the cluster before that write; if it stops part of the way, the confirmation answers `409` with a sentence that says what was done, and confirming the same review again finishes it; each step it already did is not done twice. If the review expired meanwhile, prepare the same change again and confirm that.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.109.0, [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) takes the service by name and reads its generation itself:
+
+    ```bash
+    ankra services reconfigure <service> --size retention_days=30 --size storage_gib=50
+    ```
+
+    It prepares the review, shows each setting from and to and the effects, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+### When the volume has less storage than the service
+
+An in-place restore of a restore point taken before the storage grew, or a deployment that overtook a storage grow, can leave a service with less storage on the cluster than it has in Ankra. Ask for the `storage_gib` the service already has: instead of answering that nothing changes, the review grows the volume back and, where the StatefulSet has the smaller size, replaces it around its running pod without restarting the server. It works as it does for VictoriaMetrics, whose guide says [how each of the two happens](/guides/change-a-managed-victoriametrics-service#when-the-volume-has-less-storage-than-the-service).
 
 ---
 
@@ -104,6 +162,15 @@ Every connected application is affected, and the review names each one. Once the
     ```
 
     The review's `consumers` names every connected application environment and whether its connection breaks. The confirmation's `effect` says whether the rotation took effect: `taken` once Ankra saw the Secret carry the new generation, `awaiting` until then, and `lapsed` if it never did.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name and reads its generation itself:
+
+    ```bash
+    ankra services rotate-credential <service> --wait
+    ```
+
+    It shows the review with every connected application environment and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing. `--wait` follows the change until it has settled, and fails unless the new password took effect.
   </Tab>
   <Tab title="MCP">
     `prepare_service_owner_credential_rotation` with the service's `instance_id` and the `expected_generation` you read returns the review. `confirm_service_owner_credential_rotation` with the `instance_id`, its `rotation_id` and `digest` changes the password.
