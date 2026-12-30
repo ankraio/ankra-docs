@@ -35,7 +35,7 @@ A resize changes any of these settings and keeps the others. The ranges are the 
 |---------|--------------------|
 | `replicas` | 0 to 2 read replicas beside the primary |
 | `storage_gib` | Larger than now, up to 100. Storage never shrinks. The size it has now is accepted too when its volumes or its StatefulSet have less: see [When the volumes have less storage than the service](#when-the-volumes-have-less-storage-than-the-service) |
-| `memory_mib` | Larger than now, up to 16384. Memory never shrinks |
+| `memory_mib` | Larger than now, up to 16384. Memory never shrinks, except to take back a larger size that never reached the pods: see [When a resize was not deployed](#when-a-resize-was-not-deployed) |
 | `cpu_millicores` | 50 to 4000 |
 
 Storage grows only when the volumes' StorageClass allows volume expansion; the review checks it first. A review that grows storage is also refused while another deployment of the service is running; try again once it has finished. Neither storage nor memory shrinks: Kubernetes cannot shrink a volume, and Valkey loads its whole snapshot into memory when it starts, so a limit below the data it holds would stop it from starting. To run with less memory or less storage, set up a new Valkey service with that size and move the applications to it.
@@ -95,16 +95,27 @@ On a playground, the review is refused when the resized service would not fit th
   </Tab>
 </Tabs>
 
+### When a resize was not deployed
+
+When no node has room for the new CPU or memory, the resize's deployment fails and the pods run on with the size they had. The service in Ankra already has the new size, and every later deployment of the service gives the pods that one, whatever it was for.
+
+So a review compares with what the pods run with. When that is not the size the service has in Ankra, `plan.runs_with` says what it is, and `effects` says whether the change restarts them. To take the resize back, ask for the size they run with: Ankra records it without restarting them. To get a larger size after all, ask for one a node has room for.
+
+A smaller `memory_mib` is accepted this way only after the deployment of the larger one has failed. While that deployment is still to come or running, the review is refused; try again once it has ended.
+
 ### When the volumes have less storage than the service
 
-Two things can leave a service with less storage on the cluster than it has in Ankra:
+Three things can leave a service with less storage on the cluster than it has in Ankra:
 
 - **An in-place restore of a restore point taken before the storage grew**, when the cluster's Ankra agent could not grow the restored volumes back. A current agent grows them back to their size during the restore, and the restore's operation says which volumes it grew and which it left smaller; an older agent leaves them at the size they had when the restore point was taken. The restore's answer warns about this once you have confirmed it and before any of its steps run.
 - **A deployment that overtook a storage grow.** The service's StatefulSet keeps its old, smaller size, and Kubernetes refuses every later deployment of the service. The failed deployment says so, starting with `The StatefulSet of the managed service <name> asks for less storage than its <N> GiB, which Kubernetes cannot change in place.`
+- **A storage grow whose deployment failed**, for example because the same resize asked for more CPU or memory than any node has. The pods come back on the size they had and the volumes keep the new one, but the StatefulSet has its old, smaller size again, so later deployments are refused in the same way.
 
-In both cases, ask for the `storage_gib` the service already has. Instead of answering that nothing changes, the review grows the volumes that have less, without a restart where the StorageClass expands volumes online. Where the StatefulSet has the smaller size, Ankra also removes it with its pods kept running and runs the service's deployment that is still waiting, the one Kubernetes refused. That deployment creates the StatefulSet again with the service's size, and it takes the same pods over without restarting them. `plan.claims_grow` lists what the review grows, and `effects` says the same in words. Replacing the StatefulSet needs the same recent agent as a storage grow.
+In all three cases, ask for the `storage_gib` the service already has. Instead of answering that nothing changes, the review grows the volumes that have less, without a restart where the StorageClass expands volumes online. Where the StatefulSet has the smaller size, Ankra also removes it with its pods kept running and runs the service's deployment that is still waiting, the one Kubernetes refused. That deployment creates the StatefulSet again with the service's size, and it takes the same pods over without restarting them. `plan.claims_grow` lists what the review grows, and `effects` says the same in words. Replacing the StatefulSet needs the same recent agent as a storage grow.
 
 The same review also creates the StatefulSet again when it is gone while the service's volumes are there.
+
+A review of any other change puts a smaller StatefulSet back as well, because Kubernetes would refuse that change's deployment otherwise. So after a resize that no node had room for, a review that asks for less CPU or memory is enough.
 
 Both need a deployment of the service that is still waiting to run, and a refused deployment leaves one. When none is waiting, a review that only asks for the same size is refused, because nothing would create the StatefulSet again. Ask for the same `storage_gib` and change another setting in the same review, such as `cpu_millicores`: that review deploys the service itself. Or ask for a larger size, as the refusal says. At 100 GiB, the largest size, change another setting.
 
