@@ -1,0 +1,231 @@
+---
+title: Change a Managed OpenSearch Service
+description: Resize a running managed OpenSearch service or grow its storage, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, and change its passwords.
+---
+
+A managed OpenSearch service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `opensearch` package. From package 1.5.0 its passwords can be changed and your applications connect as `app`, a user they share, instead of as the administrator. With a configured backup vault, a 1.5.0 service can also be backed up.
+
+A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its indices.
+
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and also through the CLI for a [resize](/reference/cli/services#ankra-services-reconfigure), from 0.109.0, and a [password change](/reference/cli/services#ankra-services-rotate-credential), from 0.108.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its passwords, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its passwords changed. For OpenSearch `rollback` reads false, because no move to another OpenSearch release can be rolled back; the [rollback below](#roll-back-an-upgrade-whose-roll-failed), from 1.5.0 to 1.4.0, which run the same release, is reviewed all the same. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+
+---
+
+## Before you start
+
+A new service is set up on package 1.5.0 or later: see the [package catalogue](/reference/managed-services). The new login and snapshot behaviour require 1.5.0. A service that still runs 1.4.0 or earlier connects its applications as the administrator: [upgrade it](#upgrade-the-service), then deploy each application again, to change that. Maintain an independent backup until protection is configured and verified.
+
+- **The service is an OpenSearch service Ankra runs in one of your clusters**, and its installation has finished.
+- **Your role allows it:** `applications.deploy` in the project of the service's cluster, and `clusters.read` and `clusters.operate` on the service's cluster. The built-in `owner`, `admin` and `operator` roles hold all of them. See [Roles and access](/guides/roles-and-access).
+- **You have the service's id and generation.** Read the service with [Get a managed service instance](/api-reference/services/get-a-managed-service-instance), or `get_service_instance` over MCP, for its `id` and `generation`. A review of any other generation is refused, so read the service again after it changed.
+
+Each person can hold at most 10 reviews of each kind waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
+
+---
+
+## Resize the service
+
+A resize changes any of these settings and keeps the others. The ranges are the package's, as under [Managed Service Settings](/reference/managed-services#opensearch):
+
+| Setting | What it can become |
+|---------|--------------------|
+| `storage_gib` | Larger than now, up to 1000. Storage never shrinks. The size it has now is accepted too when its volume or its StatefulSet has less: see [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service) |
+| `memory_mib` | 1024 to 32768. Half of it is the Java heap |
+| `cpu_millicores` | 500 to 8000. OpenSearch does not start on less, so 500 is the least for a service on an earlier package too |
+
+What happens to the running service:
+
+- **CPU or memory.** The single OpenSearch node restarts once with the new settings. Searches and writes fail until it has started again and recovered its indices, which can take several minutes. More CPU or memory needs that much free on one node of your cluster that can attach the volume, and from package 1.5.0 another 64 MiB and 50 millicores for the container that takes the backups. When no node has it, OpenSearch is down while Ankra waits for the new pod, about 10 minutes, and the resize's deployment fails. With the [deployment behaviour](/concepts/addon-settings#deployment-behaviour) of the service's add-on left at its defaults, OpenSearch then starts again on its earlier size. Ankra does not hold the change for OpenSearch: it tries the deployment again by itself, with longer and longer pauses, and OpenSearch is down during each try until you change the size back or a node with room joins. After a resize that also grew the storage, OpenSearch starts again on its earlier size too and its volume keeps the new one, but Kubernetes refuses every later deployment of the service: nothing goes down, and nothing is deployed. Change the size again to one a node has room for, and ask in the same review for the `storage_gib` the service has now.
+- **Less memory.** The Java heap shrinks with it. Searches and writes that need more than it has free are refused, and a service whose indices do not fit in it stops and starts over and over until the memory is raised again. Before package 1.5.0, running out of memory also leaves a file as large as the heap on the volume.
+- **More storage.** Ankra grows the service's volume to the new size, without a restart where the StorageClass expands volumes online; where it expands them only offline, OpenSearch keeps running on the old size and the volume grows the next time it restarts. It then removes the service's StatefulSet with its pod kept running, and the StatefulSet deployed again with the larger size takes the same pod over without restarting it. In the few seconds between, a pod that stops is not started again.
+
+A volume that is 95% full makes OpenSearch stop writing to its indices, and every write is refused while searches still answer. Growing the storage is the way out: OpenSearch writes to the stopped indices again within a few minutes when less than 90% of the new size is used. Above that they stay stopped until you delete indices or grow the storage further.
+
+Storage grows only when the volume's StorageClass allows volume expansion; the review checks it first. A review that grows storage is also refused while another deployment of the service is running; try again once it has finished. Storage never shrinks, because Kubernetes cannot shrink a volume: to run on less, set up a new OpenSearch service with the smaller size and index your data into it.
+
+<Tabs>
+  <Tab title="Web app">
+    In the service's **Settings**, choose the new size and review it. The review shows each setting from and to and what happens to the running service, and nothing changes until you confirm it.
+  </Tab>
+  <Tab title="API">
+    [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the settings to change, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes:
+
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "parameters": {"storage_gib": 50, "memory_mib": 4096}}'
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations/<reconfiguration-id>/confirm \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"digest": "<digest>"}'
+    ```
+
+    The review's `effects` say what happens to the running node. The confirmation writes the new settings to the service's stack and deploys them, and `operation_id` is that deployment. A storage grow does its work on the cluster before that write; if it stops part of the way, the confirmation answers `409` with a sentence that says what was done, and confirming the same review again finishes it; each step it already did is not done twice. If the review expired meanwhile, prepare the same change again and confirm that.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.109.0, [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) takes the service by name and reads its generation itself:
+
+    ```bash
+    ankra services reconfigure <service> --size storage_gib=50 --size memory_mib=4096
+    ```
+
+    It prepares the review, shows each setting from and to and the effects, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+### When the volume has less storage than the service
+
+An in-place restore of a restore point taken before the storage grew, or a deployment that overtook a storage grow, can leave a service with less storage on the cluster than it has in Ankra. Ask for the `storage_gib` the service already has: instead of answering that nothing changes, the review grows the volume back and, where the StatefulSet has the smaller size, replaces it around its running pod without restarting OpenSearch. It works as it does for VictoriaMetrics, whose guide says [how each of the two happens](/guides/change-a-managed-victoriametrics-service#when-the-volume-has-less-storage-than-the-service).
+
+---
+
+## Upgrade the service
+
+An upgrade moves the service to a newer version of the `opensearch` package. Package 1.5.0 runs OpenSearch 3.9.0, the release version 1.4.0 ran, from an image pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+
+How far an upgrade may move OpenSearch:
+
+- **The same release**, such as 3.9.0 to 3.9.0 pinned by digest, is upgraded in place. [Rolling it back](#roll-back-an-upgrade-whose-roll-failed) to package 1.4.0 or earlier is possible only when its roll failed, and not in every case.
+- **A newer release**, a patch release included, is forward-only, because OpenSearch refuses to start on data a newer release wrote. It is prepared and confirmed only while the service has a complete restore point younger than 24 hours, and once OpenSearch ran the new version it is not rolled back. The restore point brings the indices back as they were before the upgrade; the service stays on the new version.
+- **Another major version** is refused in place.
+- **A service set up while another OpenSearch service ran on the same cluster** cannot be upgraded in place yet, and its review is refused with a sentence that says so.
+
+The review shows the package version, profile version and OpenSearch image the service moves from and to, the changelog between them, what happens to the running node, the applications connected, and the stack's backup policy. The node restarts once: the REST API is down until the new one has started and recovered its indices, which can take several minutes. No backup is taken first.
+
+### What changes from 1.4.0 to 1.5.0
+
+- **Applications connect as `app` instead of `admin`.** An application that is already connected keeps working as `admin`, with the password it has. Its next deploy moves it to `app`. Once every application has been deployed, [change the passwords](#change-the-passwords): until then the password they used to have still opens the administrator's account.
+- **`app` cannot do everything `admin` could.** See [What applications may do](#what-applications-may-do). An application that changes cluster settings, takes snapshots or manages users stops being able to once it is deployed again.
+- **The service is backed up**, decided as setting up a new service would decide it. The upgrade review's `plan.protection` says which: backed up into the organisation's verified backup vault, or the reason it is not. Backups need [room on the volume](#backups).
+- **The service asks for 50 millicores and 64 MiB more** than its size, for the small container that takes the backups and sets the passwords.
+
+<Tabs>
+  <Tab title="API">
+    [Prepare a managed-service upgrade review](/api-reference/services/prepare-a-managed-service-upgrade-review), then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-upgrade-by-its-digest) within the 10 minutes:
+
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/upgrades \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>}'
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/upgrades/<upgrade-id>/confirm \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"digest": "<digest>"}'
+    ```
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_upgrade` with the service's `instance_id` and the `expected_generation` you read, and `target_version_id` for a version other than the newest, returns the review. `confirm_service_upgrade` with the `instance_id`, its `upgrade_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+### Roll back an upgrade whose roll failed
+
+The roll of an upgrade failed when its deployment failed or was cancelled, or when the deployment succeeded and OpenSearch was still not ready on the new image within its start window. While the roll stands as failed, prepare an upgrade again back to the version the service ran before, naming it as `target_version_id` (`plan.from.package_version_id` in the review of the upgrade that failed). The review then carries `plan.rollback: true`. A rollback does not restore data: the service keeps its indices as they are.
+
+A rollback from 1.5.0 to 1.4.0 or earlier is refused in two cases, and the refusal says which:
+
+- **The cluster holds the new login.** Version 1.4.0 knows only `admin`, so every application would be left with a login OpenSearch refuses. When the failed deployment was undone in the cluster, the old login is back and the rollback is allowed.
+- **A restore point of the service has been taken since the upgrade**, or is being taken. It carries the indices as a snapshot that only 1.5.0 and later restore. A restore point that failed does not count.
+
+When it is refused, the service stays on its version until a newer version of the package fixes the roll.
+
+---
+
+## Backups
+
+An OpenSearch service set up from package 1.5.0 or later, in an organisation with backups enabled, is backed up daily into the organisation's verified [backup vault](/guides/backups), and the last 7 daily restore points are kept. With more than one verified vault, name the one to use at setup: choose it in the web app, or give `--backup-vault <vault>` on `ankra services setup`, or `backup_vault` in the API and MCP. On a playground cluster, when the organisation has no verified vault, or when it has several and the setup names none, the service is set up without backups, and the setup review's `plan.backups` says why; `ankra cluster stacks protect <service> --vault <vault>` protects it later, with the volume the package names.
+
+Before each copy, OpenSearch takes a snapshot of every index, closed and hidden ones and data streams included, and of the cluster's settings. The restore point carries that snapshot. If OpenSearch does not answer, or does not finish the snapshot, the restore point fails and its log says why.
+
+<Warning>
+  The snapshot is a copy of the indices on the service's own volume while the backup runs, so the volume needs their size free, and a tenth of its own size besides. Set `storage_gib` to at least two and a half times the data you expect. When there is no room, nothing is written and the restore point fails, saying how much it needs. Delete indices to make room, or [grow the service's storage](#resize-the-service).
+</Warning>
+
+Take a restore point now with `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`, and restore one over the running service with `ankra cluster stacks restore-points restore <service> <restore-point-id> --cluster <cluster>`: Ankra first takes a safety restore point of the service as it is, then OpenSearch stops, its volume is replaced by the copy, and OpenSearch starts and restores the snapshot. The service answers nobody until every index is back, so no application sees a half-restored cluster. The safety restore point needs OpenSearch to answer and room for its snapshot, so the restore is refused when either is missing; ask [support](/platform/support) when it cannot be brought back. Every document written since the restore point is lost; you confirm the restore by typing the service's name, and `--yes` skips that in a script. `--force` is needed only when the service's volumes are no longer the ones the restore point carries.
+
+A restore keeps the passwords the service has now. Users, roles and role mappings that you added yourself, as `admin`, are not in a restore point: add them again after a restore.
+
+---
+
+## Change the passwords
+
+Changing the passwords replaces the password of `app`, the user every connected application authenticates as, and the password of `admin`. Ankra raises the service's credential generation by one, and the next deploy generates both in the cluster and writes them into the Secrets `opensearch-credentials` and `opensearch-admin`. OpenSearch does not restart: it takes the new passwords within about a minute of the change, and refuses the old ones from then on. Ankra never sees, stores or logs them. A service that runs package 1.4.0 or earlier is refused, with a sentence that says so: [upgrade it](#upgrade-the-service) to 1.5.0 first.
+
+A password change also needs `applications.deploy` and `clusters.operate` on the cluster of every connected application environment, not only on the service's cluster.
+
+Every connected application is affected, and the review names each one. Once OpenSearch has the new password, every request an application sends with the old one is refused. Its next deploy copies the new password into its connection and rolls the pods that read it, so deploy each one once the confirmation's `effect` reads `taken` and about a minute has passed: a deploy before `taken` copies the old password, and one within that minute carries a password OpenSearch does not accept yet. A copy of the password made by hand stops working too, such as the one in a [log source](/integrations/log-sources) or a log shipper, until it is given the new one.
+
+<Tabs>
+  <Tab title="API">
+    [Prepare a managed-service owner credential rotation review](/api-reference/services/prepare-a-managed-service-owner-credential-rotation-review), then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-owner-credential-rotation-by-its-digest) within the 10 minutes:
+
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>}'
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/credential-rotations/<rotation-id>/confirm \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"digest": "<digest>"}'
+    ```
+
+    The review's `consumers` names every connected application environment and whether its connection breaks. The confirmation's `effect` says whether the rotation took effect: `taken` once Ankra saw the Secret carry the new generation, `awaiting` until then, and `lapsed` if it never did.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name:
+
+    ```bash
+    ankra services rotate-credential <service> --wait
+    ```
+
+    It prepares the review, shows it, and changes the passwords once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and changes nothing.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_owner_credential_rotation` with the service's `instance_id` and the `expected_generation` you read returns the review. `confirm_service_owner_credential_rotation` with the `instance_id`, its `rotation_id` and `digest` changes the passwords.
+  </Tab>
+</Tabs>
+
+A rotation is refused while the service's last deployment has not finished or has failed, and right after a setup or an upgrade until the cluster has deployed the version's credentials once: try again when the service reads ready.
+
+---
+
+## What applications may do
+
+From package 1.5.0 every connected application authenticates as `app`:
+
+| `app` can | `app` cannot |
+|-----------|--------------|
+| Create, change, search and delete any index, alias and data stream | Create or change users, roles and role mappings |
+| Manage index templates, ingest and search pipelines | Change cluster settings |
+| Manage index state policies (ISM) | Take or restore snapshots |
+| Run SQL and PPL queries, asynchronous searches and k-NN models | Read the index that holds the users' password hashes |
+
+The applications connected to one service share this user, so each can read and delete the others' indices. Give an application a service of its own to keep it apart.
+
+The administrator's login is in the Secret `opensearch-admin` in the service's namespace, which Ankra connects to no application. Read it when you need to do one of the things in the right-hand column yourself:
+
+```bash
+ankra cluster get secrets opensearch-admin -n <service> --reveal -o json | jq -r '.data.password' | base64 -d
+```
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Managed Services" icon="database" href="/concepts/managed-services">
+    What a managed service is, and what it can and cannot do after setup.
+  </Card>
+  <Card title="Managed Service Settings" icon="sliders" href="/reference/managed-services#opensearch">
+    OpenSearch's settings and their ranges.
+  </Card>
+</CardGroup>
