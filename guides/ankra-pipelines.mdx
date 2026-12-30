@@ -820,6 +820,22 @@ To raise capacity, change the limit that is full:
 
 When a cluster's steps in flight stay at or above its CI slots for fifteen minutes, Ankra raises a saturation alert for that cluster.
 
+### Disk on the CI nodes
+
+A scan's vulnerability database, an image build's layers and the files Ankra's own helpers pack are written to the node's own disk, also when the run's workspace is on a network storage class. From agent 2.1.1469, each of those pods requests that disk (`ephemeral-storage`), so Kubernetes places it only on a node with room for it, and an autoscaled node group adds a node when none has:
+
+| Pod | Requests |
+|-----|----------|
+| A `scan` step | 4 GiB |
+| An image `build` | 4 GiB |
+| A helper (cache, artifacts, step files) | Up to 1 GiB, or as much as its step when the helper is what picks the node |
+
+When the run's workspace is on the node's disk too, a step requests that on top: the size of its own workspace, or 4 GiB when the run's steps share one.
+
+These are requests, not limits: a build that needs more than 4 GiB still runs. When a node does run short, Kubernetes first stops the pod that is furthest over its request.
+
+A CI node with a small disk therefore takes fewer scans and builds at a time. If steps wait with `Insufficient ephemeral-storage`, give the node group a larger disk or let it add nodes.
+
 ### Step placement
 
 By default a pipeline pod runs on any node of the CI cluster that will take it. To keep CI on nodes of its own, such as a tainted node group, give the cluster a **step placement**. The portal has no field for it; use the CLI:
@@ -841,7 +857,7 @@ ankra cluster agent ci set --cluster my-cluster --node-selector pool=ci --tolera
 | `required` (default) | Run only on nodes carrying the selector. When none has room they wait, and the group's autoscaler adds a node if it can. |
 | `preferred` | Favour those nodes, and run elsewhere when they have no room. |
 
-Set the mode with `--placement required|preferred`, and remove the placement with `--clear-placement`. A placement flag replaces the whole placement and leaves the worker count and storage class alone. The change applies to the next step, with no agent restart. `ankra cluster agent ci get` prints the placement and how many Ready nodes it admits. Under a `required` placement, a node that fails to upload three or more per-step workspaces within 30 minutes is labelled `ankra.io/ci-degraded=layer-upload`, and new steps that pick their node go to the placement's other nodes with room until the mark is an hour old and the node has lost no files for 30 minutes.
+Set the mode with `--placement required|preferred`, and remove the placement with `--clear-placement`. A placement flag replaces the whole placement and leaves the worker count and storage class alone. The change applies to the next step, with no agent restart. From agent 2.1.1469, a run that already has its workspace on a node the new placement does not select finishes on that node, and its log says so; runs that start later follow the placement. `ankra cluster agent ci get` prints the placement and how many Ready nodes it admits. Under a `required` placement, a node that fails to upload three or more per-step workspaces within 30 minutes is labelled `ankra.io/ci-degraded=layer-upload`, and new steps that pick their node go to the placement's other nodes with room until the mark is an hour old and the node has lost no files for 30 minutes.
 
 The placement is set by whoever may manage the cluster's agent, outside any pipeline definition, so it needs no [authority approval](#logic-is-open-authority-is-closed). A stage's `runs_on` applies on top of it: its node selector is merged with a `required` placement's, and a stage asking for a different value of a key the placement sets is refused before it runs. To create such a group, `ankra cluster node-group add <cluster> --name pipelines --instance-type <type> --taints dedicated=ci:NoSchedule` taints it from its first node. An agent older than the placement ignores it, so upgrade it (`ankra cluster agent upgrade`) before relying on it.
 
