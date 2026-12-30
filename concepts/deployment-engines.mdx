@@ -68,8 +68,8 @@ automatic rollback then starts a fresh wait with the same budget, so a failing
 update can occupy twice the configured timeout before the step reports.
 
 The agent waits second, watching the rendered resources after Helm returns. If
-that wait expires, the agent rolls the release back to its previous revision -
-or uninstalls it, when the update was the add-on's first install.
+that wait expires, the agent rolls the release back to the last revision that
+deployed - or uninstalls it, when the update was the add-on's first install.
 
 Two add-on settings switch both behaviours off: `rollback_on_failure: false`
 and `keep_failed_resources_for_debug: true`. With either set, Helm applies the
@@ -90,10 +90,22 @@ update and deleting the Pods afterwards. In the second case the step still
 reports a rollout timeout, but the new revision stays applied.
 </Warning>
 
-If the agent stops while a rollback is running, the release can be left in
-`pending-rollback`, which blocks every later Helm operation on it. Clearing that
-by hand is not necessary: the next update of the add-on recovers the release
-before retrying, and so does the reconcile sweep below.
+### When the agent stops during an update
+
+If the agent stops while an update or a rollback is running, the release can be
+left in `pending-upgrade` or `pending-rollback`, which blocks every later Helm
+operation on it. Clearing that by hand is not necessary: the next deployment of
+the add-on recovers the release, and the reconcile sweep below asks for one when
+it finds a release in that state.
+
+From agent AGENTVERSION, the add-on then goes straight on to the version it was
+asked for. The interrupted revision is marked `failed` in the release's history,
+and the previous version is not deployed in between. An earlier agent first
+rolls the release back to its previous revision, so the previous version runs
+for a short time before the update is tried again.
+
+If the update that follows does not become healthy, the release goes back to the
+last revision that deployed, not to the interrupted one.
 
 ### Removed fields that stay live
 
@@ -143,9 +155,11 @@ paused for six hours rather than fighting whatever keeps changing the resource.
 
 Each sweep:
 
-1. Recovers any release stuck in `pending-*` for more than 10 minutes:
-   first attempts a fresh `helm upgrade --install --atomic`; if that fails,
-   rolls back to the last `deployed` revision.
+1. Finds a release stuck in `pending-*` for more than 10 minutes and asks Ankra
+   to deploy the add-on again, which
+   [recovers it](#when-the-agent-stops-during-an-update). When Ankra cannot take
+   the request, the next sweep asks again. An agent before AGENTVERSION rolls
+   the release back to its last `deployed` revision instead.
 2. Detects drift against `helm get manifest` (live resources fetched in
    parallel; Helm-injected metadata stripped from both sides before diff).
 3. If drift is detected and `sync_policy.self_heal=true`, marks the addon for
