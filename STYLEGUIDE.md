@@ -160,6 +160,20 @@ A command documented before its release passes once `reference/cli/` is regenera
 - Mermaid arrows are `-->` (CI rejects single `->`).
 - Placeholders use angle brackets: `<cluster-id>`, `<your-token>`.
 
+## Feature coverage
+
+Before publishing a feature, read its guide as the person who will operate it. Keep detailed setup in one place. Link to it from the related concept, reference and recovery pages.
+
+1. State the task and when to choose another supported route.
+2. Name the organisation, project and cluster context, required permissions, minimum versions and availability. Explain how to recognise an unavailable feature.
+3. Draw the data path or decision when several components or outcomes are involved. Explain it in text as well.
+4. Give one complete procedure. Link the equivalent portal, CLI, API and MCP instructions where supported. Identify steps that require a person.
+5. Explain the price basis or where the reader sees the cost, including resources that can keep incurring charges.
+6. Put interruption, data loss and confirmation details before the action. Explain what cancellation, rollback and deletion leave behind.
+7. End with a visible result, an independent check, likely failure states and the next safe action. Include evidence for an escalation where appropriate.
+
+Maintain `scripts/cli-guide-map.json` with the CLI reference. Each first-level family points to the task or reference a reader can start with. Run `python3 scripts/check_operational_guides.py` after changing the command index, illustrated procedures, MCP scopes or availability notes.
+
 ## Screenshots and media
 
 - Screenshots live in `images/` and are captured at 1440x900, light and dark variants where the UI differs.

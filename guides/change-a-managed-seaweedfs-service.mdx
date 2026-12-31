@@ -7,7 +7,7 @@ A managed SeaweedFS service that Ankra runs in your cluster can be given other C
 
 A resize, an upgrade and a key change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its objects.
 
-Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and a resize also through the [CLI](/reference/cli/services#ankra-services-reconfigure) from 0.109.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its access keys, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its keys changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and also through the CLI for a [resize](/reference/cli/services#ankra-services-reconfigure) and a [key change](/reference/cli/services#ankra-services-rotate-credential). In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its access keys, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its keys changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
 SeaweedFS runs as one server on one volume, so each of these changes stops it and starts it once. Connecting and disconnecting an application does not. Every application using the object storage loses it, reads and writes, usually for under a minute.
 
@@ -36,7 +36,7 @@ A resize changes any of these settings and keeps the others. The ranges are the 
 What happens to the running service:
 
 - **More storage.** The volume grows to the new size in place, and SeaweedFS uses the new space as soon as the volume has it. The server restarts once, because SeaweedFS divides the disk into volumes whose size follows `storage_gib`. A service whose volume is nearly full refuses new objects with an error and still serves reads and deletes; it takes new objects again within a few minutes of being grown.
-- **More CPU or memory.** The restarted server needs that much free on one node of your cluster that can attach the volume. When no node has it, the object storage stays down until one does or the size is changed back.
+- **More CPU or memory.** The restarted server needs that much free on one node of your cluster that can attach the volume. When no node has it, the object storage is down while Ankra waits for the new pod, about 10 minutes, and the resize's deployment fails. With the [deployment behaviour](/concepts/addon-settings#deployment-behaviour) of the service's add-on left at its defaults, the server then starts again on its earlier size, and storage you grew in the same change stays grown. Ankra tries the change again by itself, with longer and longer pauses, and the object storage is down during each try until you change the CPU or memory back or a node with room joins. A change you make during a try takes effect when that try ends.
 - **Less memory.** SeaweedFS keeps the place of every object it stores in memory, on top of what the running requests need. If that does not fit, the server is killed and starts over and over, and the object storage stays down until the memory is raised again.
 - **How much runs at once.** From package 1.6.0, one upload runs for every 32 MiB of `memory_mib`, which is 16 at the default of 512, and the memory all downloads use together is bounded too. The others wait for their turn, so raise the memory when your applications move many large objects at the same time. Copies inside the store, small writes and deletes take the same turns, so uploads that arrive slowly can hold them up. Reads do not wait for them.
 
@@ -88,7 +88,6 @@ How far an upgrade may move SeaweedFS:
 - **The same release**, such as from package 1.5.0 to 1.6.0, is upgraded in place. [Rolling it back](#roll-back-an-upgrade-whose-roll-failed) is possible until a restore point of the service has been taken on the new version.
 - **A newer release**, such as from package 1.6.0 to 1.7.0, is forward-only, because SeaweedFS does not promise that an older release reads what a newer one wrote. It is prepared and confirmed only while the service has a complete restore point younger than 24 hours, and once SeaweedFS ran the new version it is not rolled back. The restore point brings the objects back as they were before the upgrade; the service stays on the new version.
 - **Another major version** is refused in place.
-- **A service set up while another SeaweedFS service ran on the same cluster** cannot be upgraded in place yet, and its review is refused with a sentence that says so.
 
 The review shows the package version, profile version and SeaweedFS image the service moves from and to, the changelog between them, what happens to the running server, the applications connected, and the stack's backup policy. No backup is taken first.
 
@@ -190,6 +189,15 @@ Every application on the admin pair is affected, and the review names each one. 
     ```
 
     The review's `consumers` names every connected application environment and whether its connection breaks. One with a key of its own only loses the store for the restart. The confirmation's `effect` says whether the rotation took effect: `taken` once Ankra saw the Secret carry the new generation, `awaiting` until then, and `lapsed` if it never did.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name:
+
+    ```bash
+    ankra services rotate-credential <service> --wait
+    ```
+
+    It prepares the review, shows it, and changes the keys once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and changes nothing.
   </Tab>
   <Tab title="MCP">
     `prepare_service_owner_credential_rotation` with the service's `instance_id` and the `expected_generation` you read returns the review. `confirm_service_owner_credential_rotation` with the `instance_id`, its `rotation_id` and `digest` changes the keys.
