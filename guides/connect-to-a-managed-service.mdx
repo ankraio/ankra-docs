@@ -18,6 +18,8 @@ Every application environment a service was set up for, on the service's cluster
 1. A Secret named `<service>-connection` in the application's namespace, with `<service>` standing for the service name. Ankra copies its values inside the cluster from the service's own credentials Secret, or, for an application with a PostgreSQL role, a NATS user or an S3 key of its own, from the Secret of that role, user or key: see [Which credential your application connects with](#which-credential-your-application-connects-with).
 2. A reference to that Secret, which a deploy of the application adds to every container and init container of its Deployments, StatefulSets and DaemonSets through `envFrom`, so each of the Secret's keys becomes an environment variable. The names are listed under [Variable names](#variable-names). A deploy adds the reference while the service is still being set up too. The reference is optional, so the application starts while the Secret does not exist yet.
 
+Ankra writes the Secret through an add-on it adds to the application's Stack, named `<application>-services`. When that Stack already has an add-on of your own by that name, a deploy of the application is refused and your add-on stays as it is. Rename or remove it, then deploy the application again. When the application also runs in another namespace of the same cluster, that deployment has an add-on of its own, named `<application>-<namespace>-services`, and is connected on its own.
+
 Once the service has generated its credentials, Ankra writes the Secret by itself, without redeploying or restarting anything, but only while no running pod of the application references the Secret: pods restarting one by one would otherwise read different values. What the application needs then depends on its state:
 
 - **The workloads reference the Secret but none of their pods runs**, for example because they are scaled to zero: Ankra writes the Secret, and each pod reads the variables when it starts.
@@ -31,9 +33,9 @@ The service's page shows each environment's state under **Use it in &lt;applicat
 | In the portal | In the API | Meaning |
 |---------------|------------|---------|
 | **Connects when the service is ready** | `pickup` `waiting_for_service` | Ankra delivers the connection once the service has generated its credentials. Nothing to do. |
-| **Ankra is connecting it now** | `pickup` `delivering` | Ankra is writing the Secret into the application's namespace, without a redeploy or a restart. Nothing to do. |
+| **Ankra is connecting it now** | `pickup` `delivering` | Ankra is writing the Secret into the application's namespace, without a redeploy or a restart, or does so once a running deploy has finished or the cluster is connected again. Nothing to do. |
 | **Waiting for someone to choose a service** | `pickup` `holder_gone`, or a `holder_gone` entry on the delivery | The service that gave the environment names such as `DATABASE_URL` no longer serves it. **Choose the service** opens the application, where you choose which service provides them, or none, as under [Variable names](#variable-names). |
-| **Waits for its next deploy** | `pickup` `redeploy_needed`, not delivered yet | Ankra leaves the connection to a deploy. **Deploy &lt;environment&gt;** opens the application to deploy it. |
+| **Waits for its next deploy** | `pickup` `redeploy_needed`, not delivered yet | Ankra leaves the connection to a deploy, for example because the application has not been deployed there yet. **Deploy &lt;environment&gt;** opens the application to deploy it. |
 | **Delivered, its workloads do not read it yet** | `pickup` `redeploy_needed`, `state` `delivered` | The Secret is in the application's namespace, but the running workloads do not read it yet. **Deploy &lt;environment&gt;** opens the application to deploy it. |
 | **Waiting for a variable defined twice to be resolved** | `pickup` `redeploy_needed` with `name_collisions`, not delivered yet | A deploy would not deliver it either, so none is offered. Remove the other definition, or choose another service, or none, to provide those names, as under [Variable names](#variable-names). |
 | **Connected, its workloads need a restart** | `pickup` `restart_needed` | Running pods read the Secret but started before it existed. Restart them: Ankra never restarts them by itself. |
@@ -50,13 +52,13 @@ The same state is in the API, on each of `consumers` in [Get a managed service i
 | `pickup` | Meaning |
 |----------|---------|
 | `waiting_for_service` | The service is still being set up or has not generated its credentials. Ankra delivers the connection once it has. |
-| `delivering` | The credentials exist and no running pod references the connection, so Ankra is writing it into the application's namespace, without a redeploy or a restart. |
+| `delivering` | The credentials exist and no running pod references the connection, so Ankra is writing it into the application's namespace, without a redeploy or a restart. While a deploy of the application is running, an earlier change to its connections is being applied, or the cluster is not connected, Ankra writes it once that has ended, and `reason` says which it is. |
 | `holder_gone` | Delivery waits for you to choose which service provides the names without a prefix, as under [Variable names](#variable-names). |
-| `redeploy_needed` | Deploy the application. If `name_collisions` lists variables, first remove their other definition or choose another service, or none, to provide them: until then a deploy does not deliver the connection either. Otherwise the cause is one of these, and a deploy resolves each: the Secret is there but no running workload references it yet; running pods already reference it, so Ankra does not write it on its own; or another connection written with it is left to a deploy. |
+| `redeploy_needed` | Deploy the application. If `name_collisions` lists variables, first remove their other definition or choose another service, or none, to provide them: until then a deploy does not deliver the connection either. Otherwise the cause is one of these, and a deploy resolves each: the Secret is there but no running workload references it yet; running pods already reference it, so Ankra does not write it on its own; another connection written with it is left to a deploy; the application is not deployed into the namespace yet; its earlier connections were removed from the cluster or changed in a way only a deploy applies; or another service it is connected to is being deleted. |
 | `restart_needed` | Running pods read the Secret but started before it existed, so they lack its variables until they restart. Ankra never restarts them by itself. |
 | `in_use` | Every running pod that reads the Secret started after it existed. |
 
-`pickup` is absent when Ankra could not read it, and for a consumer it does not connect, such as one on another cluster.
+`pickup` is absent when Ankra could not read it, for a consumer it does not connect, such as one on another cluster, and when nothing brings the connection as things stand, for example because the service is being deleted or the application is being removed. `reason` says why.
 
 A workload annotated `ankra.io/deploy-overrides: "none"` keeps the manifest you committed, so it gets no `envFrom` reference. The `<service>-connection` Secret is still written to its namespace: reference it from the workload yourself. Jobs and CronJobs are not given the reference either.
 
