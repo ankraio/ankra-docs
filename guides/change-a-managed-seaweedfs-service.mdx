@@ -1,15 +1,15 @@
 ---
 title: Change a Managed SeaweedFS Service
-description: Resize a running managed SeaweedFS service or grow its storage, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, and change its access keys.
+description: Resize a running managed SeaweedFS service or grow its storage, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, change its access keys, and see what each application's own key may do.
 ---
 
-A managed SeaweedFS service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `seaweedfs` package. From package 1.6.0 it is also backed up, and its access keys can be changed.
+A managed SeaweedFS service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `seaweedfs` package. From package 1.6.0 it is also backed up, and its access keys can be changed. From package 1.7.0 every application you connect gets [a key and a bucket of its own](#a-key-and-a-bucket-of-their-own).
 
 A resize, an upgrade and a key change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its objects.
 
 Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and also through the CLI for a [resize](/reference/cli/services#ankra-services-reconfigure) and a [key change](/reference/cli/services#ankra-services-rotate-credential). In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its access keys, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its keys changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
-SeaweedFS runs as one server on one volume, so each of these changes stops it and starts it once. Every application using the object storage loses it, reads and writes, usually for under a minute.
+SeaweedFS runs as one server on one volume, so each of these changes stops it and starts it once. Connecting and disconnecting an application does not. Every application using the object storage loses it, reads and writes, usually for under a minute.
 
 ---
 
@@ -81,12 +81,12 @@ Storage grows only when the volume's StorageClass allows volume expansion; the r
 
 ## Upgrade the service
 
-An upgrade moves the service to a newer version of the `seaweedfs` package. Package 1.6.0 runs SeaweedFS 4.48, the release version 1.5.0 ran, from an image pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+An upgrade moves the service to a newer version of the `seaweedfs` package. Package 1.7.0 runs SeaweedFS 4.59; 1.6.0 and earlier run 4.48. From 1.6.0 the image is pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
 
 How far an upgrade may move SeaweedFS:
 
-- **The same release**, such as 4.48 to 4.48 pinned by digest, is upgraded in place. [Rolling it back](#roll-back-an-upgrade-whose-roll-failed) is possible until a restore point of the service has been taken on the new version.
-- **A newer release** is forward-only, because SeaweedFS does not promise that an older release reads what a newer one wrote. It is prepared and confirmed only while the service has a complete restore point younger than 24 hours, and once SeaweedFS ran the new version it is not rolled back. The restore point brings the objects back as they were before the upgrade; the service stays on the new version.
+- **The same release**, such as from package 1.5.0 to 1.6.0, is upgraded in place. [Rolling it back](#roll-back-an-upgrade-whose-roll-failed) is possible until a restore point of the service has been taken on the new version.
+- **A newer release**, such as from package 1.6.0 to 1.7.0, is forward-only, because SeaweedFS does not promise that an older release reads what a newer one wrote. It is prepared and confirmed only while the service has a complete restore point younger than 24 hours, and once SeaweedFS ran the new version it is not rolled back. The restore point brings the objects back as they were before the upgrade; the service stays on the new version.
 - **Another major version** is refused in place.
 
 The review shows the package version, profile version and SeaweedFS image the service moves from and to, the changelog between them, what happens to the running server, the applications connected, and the stack's backup policy. No backup is taken first.
@@ -97,6 +97,27 @@ The review shows the package version, profile version and SeaweedFS image the se
 - **Its access keys can be changed.** The upgrade itself changes no key, so every connected application keeps working.
 - **Many transfers at once no longer stop it.** On 1.5.0 or earlier, an application that sends or reads many large objects at the same time can use more memory than the server has, which restarts it. From 1.6.0 they [wait for their turn](#resize-the-service). With less than 512 MiB of memory, several copies at once of large objects you stored before 1.6.0 can still do so.
 - **The extra restart is gone.** A service on package 1.5.0 or earlier restarts once, for about 40 seconds, the first time Ankra reconciles it after installation. From 1.6.0, a deploy that changes nothing leaves the server running.
+
+### What changes from 1.6.0 to 1.7.0
+
+Upgrade to get the fix for CVE-2026-111497, a vulnerability in a compression library that is known to be exploited. The SeaweedFS 4.48 image contains it for its `curl` command; the server itself does not use it.
+
+The upgrade is forward-only, so take a restore point first:
+
+```bash
+ankra cluster stacks restore-points create <service> --cluster <cluster> --wait
+```
+
+A service on package 1.5.0 or earlier is not backed up yet, and the upgrade from it to 1.7.0 is refused even when its stack has a restore point: that copy was made while SeaweedFS wrote its files, and a service restored from it may not start. Upgrade it to 1.6.0 first, naming that version as `target_version_id`, then take the restore point and upgrade to 1.7.0. One taken before the upgrade to 1.6.0 does not count.
+
+The restore point needs a verified [backup vault](/guides/backups) in your organisation. Without one, connect a vault first: until there is a restore point, the service stays on SeaweedFS 4.48.
+
+- **SeaweedFS moves from 4.48 to 4.59.** The server restarts once, for under a minute, and keeps its objects and its keys.
+- **Uploads it has no memory for are refused with a 503** when they cannot start in time, and S3 clients send them again. On 4.48 they waited until the client gave up.
+- **Downloads are faster**: about three times as fast in our test with 256 MiB of memory.
+- **Every application you connect from then on gets a key and a bucket of its own**: see [A key and a bucket of their own](#a-key-and-a-bucket-of-their-own).
+- **Nothing changes for the applications connected now.** They keep the admin keys and the buckets they use. The admin keys reach every bucket, the ones of the applications connected later too, so [move them to keys of their own](#move-an-application-off-the-admin-keys) when you can.
+- **SeaweedFS's user and token calls (IAM and STS) are switched off**, so no application can create a second key for itself.
 
 <Tabs>
   <Tab title="API">
@@ -135,17 +156,17 @@ A restore point carries every bucket and object as they were at one moment. Just
 
 Take a restore point now with `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`, and restore one over the running service with `ankra cluster stacks restore-points restore <service> <restore-point-id> --cluster <cluster>`. Ankra first takes a safety restore point of the service as it is. SeaweedFS then stops, its volume is replaced by the copy, and it starts on the snapshot. The object storage is down until then, which takes minutes and longer the more it holds. Every object written since the restore point is lost, one that was deleted or overwritten since comes back as it was, and you confirm the restore by typing the service's name; `--yes` skips that in a script. `--force` is needed only when the service's volumes are no longer the ones the restore point carries.
 
-A restore keeps the access keys the service has now, so connected applications keep working. When the storage has grown since the restore point was taken, Ankra grows the restored volume back to the size it had.
+A restore keeps the access keys the service has now, so connected applications keep working. An application connected after the restore point was taken had no bucket yet: Ankra creates its bucket again, empty, within a few minutes of the restore. When the storage has grown since the restore point was taken, Ankra grows the restored volume back to the size it had.
 
 ---
 
 ## Change the access keys
 
-Changing the keys replaces both of the service's key pairs: the admin pair, which every connected application uses, and the read-only pair, which Ankra gives to no application. Ankra raises the service's credential generation by one, and the next deploy generates both pairs in the cluster and writes them into the Secret `seaweedfs-s3-secret`. SeaweedFS reads its keys when it starts, so it restarts once onto the new ones and refuses the old ones from then on. Ankra never sees, stores or logs them. A service that runs package 1.5.0 or earlier is refused, with a sentence that says so: [upgrade it](#upgrade-the-service) to 1.6.0 first.
+Changing the keys replaces the service's two shared key pairs: the admin pair and the read-only pair, which Ankra gives to no application. Before package 1.7.0 every connected application uses the admin pair. From 1.7.0 only some do: the ones connected before the upgrade, and the ones on a cluster that cannot carry keys of their own. It does not change an application's own key; to replace that one, [disconnect the application](/guides/disconnect-an-application-from-a-managed-service) and connect it again, which keeps its bucket. Ankra raises the service's credential generation by one, and the next deploy generates both pairs in the cluster and writes them into the Secret `seaweedfs-s3-secret`. SeaweedFS reads its keys when it starts, so it restarts once onto the new ones and refuses the old ones from then on. Ankra never sees, stores or logs them. A service that runs package 1.5.0 or earlier is refused, with a sentence that says so: [upgrade it](#upgrade-the-service) to 1.6.0 first.
 
 A key change also needs `applications.deploy` and `clusters.operate` on the cluster of every connected application environment, not only on the service's cluster.
 
-Every connected application is affected, and the review names each one. From the change until its next deploy, every request an application signs with the old key is refused. The deploy copies the new pair into its connection and rolls the pods that read it, so deploy each one once the confirmation's `effect` reads `taken`: a deploy before that copies the old pair. A copy of the keys made by hand stops working too, until it is given the new ones.
+Every application on the admin pair is affected, and the review names each one. From the change until its next deploy, every request it signs with the old key is refused. The deploy copies the new pair into its connection and rolls the pods that read it, so deploy each one once the confirmation's `effect` reads `taken`: a deploy before that copies the old pair. A copy of the keys made by hand stops working too, until it is given the new ones.
 
 <Warning>
   Links an application signed with the old key (presigned URLs) stop working with it, however long they were made to last.
@@ -167,7 +188,7 @@ Every connected application is affected, and the review names each one. From the
       -d '{"digest": "<digest>"}'
     ```
 
-    The review's `consumers` names every connected application environment and whether its connection breaks. The confirmation's `effect` says whether the rotation took effect: `taken` once Ankra saw the Secret carry the new generation, `awaiting` until then, and `lapsed` if it never did.
+    The review's `consumers` names every connected application environment and whether its connection breaks. One with a key of its own only loses the store for the restart. The confirmation's `effect` says whether the rotation took effect: `taken` once Ankra saw the Secret carry the new generation, `awaiting` until then, and `lapsed` if it never did.
   </Tab>
   <Tab title="CLI">
     From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name:
@@ -187,9 +208,36 @@ A rotation is refused while the service's last deployment has not finished, and 
 
 ---
 
-## What applications may do
+## A key and a bucket of their own
 
-Every connected application uses the admin pair, which reads, writes and deletes the objects of every bucket and creates and removes buckets. The applications connected to one service therefore reach each other's buckets. Give an application a service of its own to keep it apart.
+From package 1.7.0, every application you connect to the service gets an S3 key pair of its own, for a bucket of its own. `S3_BUCKET` in its connection names the bucket.
+
+| An application's own key | |
+| --- | --- |
+| Read, write, copy, tag, list and delete objects in its bucket, multipart uploads and presigned URLs | Yes |
+| Set its bucket's CORS rules, lifecycle rules, versioning and tags | Yes |
+| Set its bucket's policy | No |
+| Create or delete a bucket | No |
+| Reach another bucket, also as the source of a copy | No |
+
+Point the application at `S3_BUCKET` rather than at a name of your own, and leave out any step that creates the bucket when it starts: Ankra has created it, and the key may not.
+
+- **Connecting.** The key pair is generated in the cluster, in a Secret in the service's namespace (`seaweedfs-consumer-<suffix>`); Ankra never sees it. The store loads it without a restart, usually within two minutes, and the application's deploys deliver it from then on. A store too full for one more bucket makes the application wait until you [grow its storage](#resize-the-service).
+- **Disconnecting.** Ankra switches the key off on the store, which then refuses it and every presigned URL made with it, and removes the key and its Secret: see [Disconnect an application from a managed service](/guides/disconnect-an-application-from-a-managed-service). The bucket and its objects stay. Connected again in the same namespace, the application gets a new key for the same bucket.
+- **The cluster.** A key of its own needs the [native deployment engine](/concepts/deployment-engines) and a cluster agent that runs a command in a pod (2.1.1166 or later). On a cluster without them the application gets the admin pair, as before 1.7.0, and stays on it.
+- **Who can read the keys.** SeaweedFS reads every key from the Secret `seaweedfs-s3-identities` in the service's namespace, mounted only in its pod. Anyone who can read Secrets in that namespace can read them there.
+
+### Move an application off the admin keys
+
+An application connected before the service ran 1.7.0 uses the admin pair, which reads, writes and deletes the objects of every bucket and creates and removes buckets. Ankra does not know which buckets it uses, so it never moves the application by itself:
+
+1. [Disconnect the application](/guides/disconnect-an-application-from-a-managed-service) and connect it again. It gets a key and an empty bucket of its own, which `S3_BUCKET` names after its next deploy.
+2. Copy its objects from the bucket it used into the new one, with the admin pair. The new key does not reach the old bucket.
+3. Once no application uses the admin pair any more, [change it](#change-the-access-keys): the ones that had it could still use it until then.
+
+### The admin and read-only pairs
+
+Before 1.7.0 every connected application uses the admin pair, so the applications connected to one service reach each other's buckets. [Upgrade the service](#upgrade-the-service), or give an application a service of its own, to keep it apart.
 
 The read-only pair can list and read every bucket and change nothing. Give it to something that only reads, such as a report you run yourself. It is in the same Secret in the service's namespace:
 
