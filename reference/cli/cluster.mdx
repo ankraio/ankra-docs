@@ -845,12 +845,14 @@ way back.
 request and the agent raises it to the step's full request, in place, when the
 step's own work starts, so the checkout and cache restore before it do not hold
 a node's CPU and a step is scheduled as soon as the low request fits. The pod
-is scheduled at the low request, so a node that later cannot grant the full
-request ends the step as an infrastructure failure that is retried, where the
-pod would otherwise have waited Pending until the full request fit. It needs
-an agent that advertises in-place CPU resize and a Kubernetes that serves pod
-resize; without either, steps get their full request from the start. It
-applies to the next step dispatched, and off (the default) is the way back.
+is scheduled at the low request, so its node can be full when the step starts:
+the step then runs on the CPU the node has to spare and is raised once other
+pods there have ended, where it would otherwise have waited Pending. A step
+that waits for at least half its time and then runs out of it ends as an
+infrastructure failure that is retried. It needs an agent that advertises
+in-place CPU resize and a Kubernetes that serves pod resize; without either,
+steps get their full request from the start. It applies to the next step
+dispatched, and off (the default) is the way back.
 
 `--warm-pods` &lt;0-128&gt; is the most step pods the agent keeps running ahead of
 time, claimed ones included, so a step that matches one claims it instead of
@@ -880,6 +882,19 @@ goes to another node when that one has no room and never waits for it. Steps
 that run in parallel on one shared workspace keep choosing the emptiest node,
 because they must all fit beside each other. It needs an agent that advertises
 step packing; it applies to the next step dispatched with no agent restart.
+
+`--step-scratch` node|storage-class decides where a step's scratch lives: an
+image build's layers, a scanner's vulnerability database, a service's data and
+the temporary files of Ankra's own helpers. node (the default) keeps it on the
+disk of the node the step runs on. storage-class puts it on a volume of the
+cluster's CI storage class instead, for CI nodes with small disks: each step
+pod that writes such files gets one volume, deleted with the pod, so a pod
+starts once its volume is attached. An image build's volume is at least 50 GiB.
+The CI storage class must create network volumes and delete them with their
+claim; one on the node's own disk, or with reclaimPolicy Retain, is refused. It
+needs an agent that advertises step scratch; until it does, scratch stays on
+the node. It applies to the next step dispatched with no agent restart, and
+node is the way back.
 
 `--build-apparmor-profile` &lt;name&gt; runs the rootless image builder under a
 Localhost AppArmor profile installed on the cluster's nodes under that name.
@@ -928,6 +943,7 @@ ankra cluster agent ci set --in-place-cpu-resize on --cluster ci-01
 ankra cluster agent ci set --warm-pods 4 --cluster ci-01
 ankra cluster agent ci set --automatic-sizing shadow --cluster ci-01
 ankra cluster agent ci set --step-packing on --cluster ci-01
+ankra cluster agent ci set --step-scratch storage-class --cluster ci-01
 ankra cluster agent ci set --build-apparmor-profile ankra-managed --cluster ci-01
 ankra cluster agent ci set --build-apparmor-profile ankra-rootless-buildkit --cluster ci-01
 ankra cluster agent ci set --build-apparmor-profile '' --cluster ci-01
@@ -951,6 +967,7 @@ ankra cluster agent ci set --build-apparmor-profile '' --cluster ci-01
 | `--placement` |   | Placement mode: required (default) keeps pipeline pods on the selected nodes, preferred favours them |
 | `--run-reservation` |   | Run reservation: off (default) reserves nothing, shadow sizes and records each run's reservation without holding it, on holds a run's room on its node between its steps |
 | `--step-packing` |   | Step packing: on (default) has each step prefer the CI node that already runs the most pipeline pods, so an autoscaler can remove the emptied nodes; off leaves each step's node to the Kubernetes scheduler |
+| `--step-scratch` |   | Step scratch: node (default) keeps build layers, scanner databases and temporary files on the step's node, storage-class puts them on a volume of the CI storage class, for CI nodes with small disks |
 | `--step-workspaces` |   | Step workspaces: off (default) runs every pipeline on one shared volume, shadow records the mode each per_step run would take without changing it, on gives each step of a per_step pipeline its own workspace |
 | `--storage-class` |   | Storage class for pipeline step workspaces: pipeline steps take it at the next agent re-render, and Ankra Workspaces on the cluster that have no workspace class of their own are replaced on next use; pass empty to use the cluster default (omit the flag to keep the stored value) |
 | `--toleration` | `[]` | Taint every pipeline pod tolerates, as key[=value]:Effect with Effect NoSchedule, PreferNoSchedule or NoExecute (repeatable) |
@@ -1836,7 +1853,7 @@ ankra cluster ankracloud deprovision <cluster_id|name> [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--accept-volume-data-loss` | `false` | Accept that deprovisioning deletes the cluster's persistent volumes (the cloud volumes its CSI driver provisioned) and the data on them, forced or not. Required when the cluster has such volumes, or Ankra cannot list them, and you are not answering the prompt on a terminal; `--yes` does not imply it. A cluster whose retention_policy is retain (AWS, Scaleway, Ankra Cloud) keeps its volumes and needs no acknowledgement |
+| `--accept-volume-data-loss` | `false` | Accept that deprovisioning deletes the cluster's persistent volumes (the cloud volumes its CSI driver provisioned) and the data on them, and on Ankra Cloud every snapshot of them, forced or not. Required when the cluster has such volumes, or Ankra cannot list them, and you are not answering the prompt on a terminal; `--yes` does not imply it. A cluster whose retention_policy is retain (AWS, Scaleway, Ankra Cloud) keeps its volumes and needs no acknowledgement |
 | `--force` | `false` | Force teardown: skip the in-cluster agent's uninstall of the stack resources and tolerate infrastructure that can no longer be reached. It never decides the persistent volumes: a cluster whose retention_policy is retain keeps them, and a delete cluster's are deleted only with `--accept-volume-data-loss` or a yes at the prompt |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--yes` | `false` | Skip the confirmation prompt |
@@ -3130,7 +3147,7 @@ ankra cluster aws deprovision <cluster_id|name> [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--accept-volume-data-loss` | `false` | Accept that deprovisioning deletes the cluster's persistent volumes (the cloud volumes its CSI driver provisioned) and the data on them, forced or not. Required when the cluster has such volumes, or Ankra cannot list them, and you are not answering the prompt on a terminal; `--yes` does not imply it. A cluster whose retention_policy is retain (AWS, Scaleway, Ankra Cloud) keeps its volumes and needs no acknowledgement |
+| `--accept-volume-data-loss` | `false` | Accept that deprovisioning deletes the cluster's persistent volumes (the cloud volumes its CSI driver provisioned) and the data on them, and on Ankra Cloud every snapshot of them, forced or not. Required when the cluster has such volumes, or Ankra cannot list them, and you are not answering the prompt on a terminal; `--yes` does not imply it. A cluster whose retention_policy is retain (AWS, Scaleway, Ankra Cloud) keeps its volumes and needs no acknowledgement |
 | `--force` | `false` | Force teardown: also delete the cluster's load balancers even when retention_policy is retain, and tolerate unreachable infrastructure - the agent's dependency chain is skipped so the EC2 teardown runs even when the cluster can no longer be reached. It never deletes the persistent volumes of a retain cluster; a delete cluster's volumes need `--accept-volume-data-loss`, forced or not |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--yes` | `false` | Skip the confirmation prompt |
@@ -4345,7 +4362,7 @@ ankra cluster deprovision <cluster_name> [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--accept-volume-data-loss` | `false` | Accept that deprovisioning deletes the cluster's persistent volumes (the cloud volumes its CSI driver provisioned) and the data on them, forced or not. Required when the cluster has such volumes, or Ankra cannot list them, and you are not answering the prompt on a terminal; `--yes` does not imply it. A cluster whose retention_policy is retain (AWS, Scaleway, Ankra Cloud) keeps its volumes and needs no acknowledgement |
+| `--accept-volume-data-loss` | `false` | Accept that deprovisioning deletes the cluster's persistent volumes (the cloud volumes its CSI driver provisioned) and the data on them, and on Ankra Cloud every snapshot of them, forced or not. Required when the cluster has such volumes, or Ankra cannot list them, and you are not answering the prompt on a terminal; `--yes` does not imply it. A cluster whose retention_policy is retain (AWS, Scaleway, Ankra Cloud) keeps its volumes and needs no acknowledgement |
 | `--force` | `false` | Force the teardown of a cloud cluster of any kind: skip the in-cluster agent's uninstall of the stack resources and tolerate infrastructure that can no longer be reached. On UpCloud, Hetzner, OVH, DigitalOcean and AWS it also deletes leftover load balancers; on Proxmox it finishes the teardown when the host or jumphost is unreachable, leaving the VMs behind ('ankra cluster proxmox left-behind-vms &lt;cluster_id&gt;' lists them). It never decides the persistent volumes: they are deleted only with `--accept-volume-data-loss` or a yes at the prompt, and a cluster whose retention_policy is retain keeps them. No effect on an imported cluster |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--yes` | `false` | Skip the confirmation prompt (not the persistent volume acknowledgement) |
@@ -8932,12 +8949,13 @@ ankra cluster manifests create <manifest_name> [flags]
 
 ## ankra cluster manifests delete
 
-Disconnect a manifest from its stack. The manifest's resources are
-removed from the cluster and dependent resources are reconnected to the
-manifest's own parents.
+Disconnect a manifest from its stack. Ankra reconnects dependent resources
+to the manifest's own parents. Use `--dry-run` to check the owning stack.
 
-The owning stack is discovered automatically (manifest names are unique per
-cluster). Use `--dry-run` to preview the target without making changes.
+Kubernetes objects stay in place. Public endpoints can remain reachable and charges can continue.
+After disconnecting, verify ownership before using ankra cluster delete &lt;kind&gt; &lt;name&gt; on individual objects.
+For stack cleanup, skip the disconnect. Omit the manifest from the current stack YAML and run
+ankra cluster apply -f &lt;file&gt; `--confirm-removal` manifest/&lt;name&gt;.
 
 ```bash
 ankra cluster manifests delete <manifest_name> [flags]
@@ -10293,6 +10311,59 @@ ankra cluster node-group autoscaling set <cluster_id|name> <group_name> [flags]
 | `--remove-nodes` | `[]` | Comma-separated nodes the scale-down to a lowered `--max` removes, instead of the least busy ones: each node's server name, Kubernetes node name, providerID or server id, exactly as many as the scale-down removes (the group's node count minus `--max`). Lowering `--min` and `--max` and removing chosen nodes is then one write. The platform refuses the request, and changes nothing, when a name is not a node of the group or the number does not match |
 | `--timeout` | `1h0m0s` | Maximum time to wait when `--wait` is set |
 | `--wait` | `false` | Wait for the operation to finish and report success or failure (default: submit and return immediately) |
+
+## ankra cluster node-group autoscaling why
+
+Show, for each node of the cluster's autoscaled node groups (or managed node
+pools), whether a Cluster Autoscaler scale-down rule keeps it and which: the
+pod, PodDisruptionBudget or volume that holds it, a pod it waits for to
+finish, the group at its minimum, a node busier than the utilization
+threshold, or a recent scale-up.
+
+The answer comes from Ankra's copy of the cluster, judged with the upstream
+autoscaler's rules and the flags its Deployment runs with, so it needs no
+access to the cluster and no autoscaler log. Each node is:
+
+```text
+kept           a rule keeps it. Each pod that keeps it is listed with the
+               first rule it meets, so clearing one can show another. Up to
+               25 reasons are listed, and the rest are counted
+none found     no rule Ankra can check keeps it. The autoscaler still waits
+               for the node to stay unneeded for --scale-down-unneeded-time
+               and checks its pods fit on other nodes, neither of which
+               Ankra can see, so this is not a promise it goes
+being removed  the autoscaler has started removing it
+unknown        Ankra could not judge it, and says why: its copy of the
+               cluster is out of date, the node's pods are not in it, the
+               cluster runs no autoscaler, or the answer depends on a flag
+               or a release of the autoscaler it could not read
+```
+
+`--group` narrows the answer to one group and `--node` to one node. Exits 3 when
+the group or node is not one of the cluster's autoscaled ones. When Ankra
+cannot tell, because its copy is out of date or it does not autoscale the
+cluster, the answer is unknown instead.
+
+```bash
+ankra cluster node-group autoscaling why <cluster_id|name> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster node-group autoscaling why prod
+ankra cluster node-group autoscaling why prod --group workers
+ankra cluster node-group autoscaling why prod --node prod-workers-3
+ankra cluster node-group autoscaling why prod -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--group` |   | Explain only the nodes of this node group or managed node pool |
+| `--node` |   | Explain only this node |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 
 ## ankra cluster node-group delete
 
@@ -13350,7 +13421,7 @@ ankra cluster scaleway deprovision <cluster_id|name> [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--accept-volume-data-loss` | `false` | Accept that deprovisioning deletes the cluster's persistent volumes (the cloud volumes its CSI driver provisioned) and the data on them, forced or not. Required when the cluster has such volumes, or Ankra cannot list them, and you are not answering the prompt on a terminal; `--yes` does not imply it. A cluster whose retention_policy is retain (AWS, Scaleway, Ankra Cloud) keeps its volumes and needs no acknowledgement |
+| `--accept-volume-data-loss` | `false` | Accept that deprovisioning deletes the cluster's persistent volumes (the cloud volumes its CSI driver provisioned) and the data on them, and on Ankra Cloud every snapshot of them, forced or not. Required when the cluster has such volumes, or Ankra cannot list them, and you are not answering the prompt on a terminal; `--yes` does not imply it. A cluster whose retention_policy is retain (AWS, Scaleway, Ankra Cloud) keeps its volumes and needs no acknowledgement |
 | `--force` | `false` | Force teardown: skip the in-cluster agent's uninstall of the stack resources and tolerate infrastructure that can no longer be reached. It never decides the persistent volumes: a cluster whose retention_policy is retain keeps them, and a delete cluster's are deleted only with `--accept-volume-data-loss` or a yes at the prompt |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `--yes` | `false` | Skip the confirmation prompt |
@@ -14102,6 +14173,50 @@ ankra cluster stacks discard-draft shop --cluster staging --force
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 | `-y`, `--yes` | `false` | Discard without asking for confirmation |
 
+## ankra cluster stacks get
+
+Read a stack from the cluster's stack listing. The last deploy is the
+newest deploy that touched the stack itself or any of its parts, even a
+change to the description alone. Each part's job comes from its own latest
+deploy. A superseded failure no longer counts against that part.
+"Last reported" means the CLI cannot confirm that work is still in
+progress. A failed removal can leave other parts waiting.
+
+An open draft shows its own wave and can hide deployed state. The last
+recorded job still belongs to the deployed part.
+
+The CLI fetches the listing each time. Health comes from stored reports.
+Use `--cluster` for a fresh cluster state lookup. The CLI ignores the state
+cached in a saved selection.
+
+For a named stack, the CLI can make up to two extra requests for missing
+manifest details. It reads the draft once for new or edited manifests
+and the stack once for unchanged ones. The requests share a ten-second
+timeout. An edit between reads can make the kind or declared namespace
+newer than the listed status. Namespace variables appear as written.
+A dash means the value is unavailable. It implies neither a default
+namespace nor cluster-wide scope.
+
+Use -o json or -o yaml for last_deploy, job, health, health_read_at and
+health_unknown_reason as the platform reported them.
+
+```bash
+ankra cluster stacks get <name> [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster stacks get checkout
+ankra cluster stacks get checkout --cluster staging -o yaml
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
 ## ankra cluster stacks history
 
 Show the stored versions of each member of a stack, newest first.
@@ -14155,10 +14270,42 @@ ankra cluster stacks install web --cluster prod -o json
 
 ## ankra cluster stacks list
 
-List stacks for the active cluster; or show details for a single stack
+Show when each stack's last deploy started (UTC) and how it ended.
+The last deploy is the newest deploy that touched the stack itself or any
+of its parts. A description-only change counts. An open draft shows its
+own wave and can hide deployed state.
+
+Attention counts each affected part once. Check for jobs that failed or
+timed out and for parts marked Unhealthy or Missing. An active job takes
+precedence over health. On a locked or uninstalled stack, check for failed
+removals. "At least" means some parts could not be assessed. "Not reported"
+means the platform gave too little information. "Last reported" means
+the CLI cannot confirm that work is still in progress.
+
+Pass a name for the same detail as 'ankra cluster stacks get &lt;name&gt;'.
+
+The CLI fetches the listing each time. Health comes from stored reports.
+Use `--cluster` for a fresh cluster state lookup. The CLI ignores the state
+cached in a saved selection.
+
+For a named stack, the CLI can make up to two extra requests for missing
+manifest details. It reads the draft once for new or edited manifests
+and the stack once for unchanged ones. The requests share a ten-second
+timeout. An edit between reads can make the kind or declared namespace
+newer than the listed status. Namespace variables appear as written.
+A dash means the value is unavailable. It implies neither a default
+namespace nor cluster-wide scope.
 
 ```bash
 ankra cluster stacks list [stack name] [flags]
+```
+
+**Examples**
+
+```bash
+ankra cluster stacks list
+ankra cluster stacks list --cluster staging -o json
+ankra cluster stacks list checkout
 ```
 
 **Flags**
