@@ -1,13 +1,13 @@
 ---
 title: Change a Managed VictoriaMetrics Service
-description: Upgrade a running managed VictoriaMetrics service, roll back an upgrade whose roll failed, change its password, and back it up.
+description: Resize a running managed VictoriaMetrics service or grow its storage, change its retention, upgrade it, roll back an upgrade whose roll failed, change its password, and back it up.
 ---
 
-A managed VictoriaMetrics service that Ankra runs in your cluster can change after setup: it can be upgraded to a newer version of the `victoria-metrics` package, and its password can be changed. From package 1.3.0 it is also backed up, and its admin endpoints answer to no application. Its CPU, memory, retention and storage cannot change yet.
+A managed VictoriaMetrics service that Ankra runs in your cluster can change after setup: its retention, CPU and memory can be changed and its storage grown, it can be upgraded to a newer version of the `victoria-metrics` package, and its password can be changed. From package 1.3.0 it is also backed up, and its admin endpoints answer to no application. From package 1.4.0 [VictoriaMetrics's own settings](#change-its-settings) can be changed.
 
-An upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its samples and its connections. An upgrade keeps its credentials too; a password change replaces the password of the `metrics` user, as [Change the password](#change-the-password) describes.
+A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name and its connections, and its samples, except those a shorter retention deletes. A resize and an upgrade keep its credentials too; a password change replaces the password of the `metrics` user, as [Change the password](#change-the-password) describes.
 
-Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The web app has no page for them yet. A service's `capabilities` say what it can do: `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its password changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI changes its password from version 0.108.0, resizes it from version 0.109.0 and changes its settings from version 0.135.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, changes its settings, upgrades it and rotates its password, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its password changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
 ---
 
@@ -16,14 +16,138 @@ Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask An
 - **The service is a VictoriaMetrics service Ankra runs in one of your clusters**, and its installation has finished.
 - **Your role allows it:** `applications.deploy` in the project of the service's cluster, and `clusters.read` and `clusters.operate` on the service's cluster. The built-in `owner`, `admin` and `operator` roles hold all of them. See [Roles and access](/guides/roles-and-access).
 - **You have the service's id and generation.** Read the service with [Get a managed service instance](/api-reference/services/get-a-managed-service-instance), or `get_service_instance` over MCP, for its `id` and `generation`. A review of any other generation is refused, so read the service again after it changed.
+- **To grow storage, the cluster's Ankra agent is recent enough** to remove a StatefulSet while keeping its pods running. A review that grows storage on an older agent is refused with nothing changed, and says to upgrade the agent; every other change works on any agent.
 
 Each person can hold at most 10 reviews of each kind waiting for confirmation, and each organisation 50. A review you do not confirm expires on its own and changes nothing.
 
 ---
 
+## Resize the service
+
+A resize changes any of these settings and keeps the others. The ranges are the package's, as under [Managed Service Settings](/reference/managed-services#victoriametrics):
+
+| Setting | What it can become |
+|---------|--------------------|
+| `retention_days` | 1 to 3650. A shorter retention deletes the older samples |
+| `storage_gib` | Larger than now, up to 1000. Storage never shrinks. The size it has now is accepted too when its volume or its StatefulSet has less: see [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service) |
+| `memory_mib` | 256 to 16384 |
+| `cpu_millicores` | 100 to 8000 |
+
+What happens to the running service:
+
+- **Retention, CPU or memory.** The VictoriaMetrics server restarts once with the new settings. Queries fail while it restarts, and writers that buffer, such as vmagent, send their samples once it is back. More CPU or memory needs that much free on one node that can attach the volume. When no node has it, the server is down while Ankra waits for the new pod, about 10 minutes, and the resize's deployment fails. From agent version 2.1.1458, a server that was ready before the change then comes back on its earlier size, and Ankra holds the change: pick a size a node can take. That needs the [deployment behaviour](/concepts/addon-settings#deployment-behaviour) of the service's add-on left at its defaults. When the resize also grew the storage, the server comes back the same way and its volume keeps the new size, but Kubernetes refuses every later deployment of the service until you change the size again: see [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service). [When a StatefulSet pod cannot start](/concepts/addon-settings#when-a-statefulset-pod-cannot-start) says when a change is held, how it is tried again and what an older agent does.
+- **Less memory.** VictoriaMetrics sizes its caches to 60% of the memory, so queries over many series can be slower. Its memory also grows with the series written and the queries running: if they need more than the new limit, the server is killed and restarts over and over until they need less. VictoriaMetrics asks for half its memory to stay free.
+- **A shorter retention deletes data.** VictoriaMetrics deletes the older samples a part of its store at a time, once every sample in the part is older, so their disk space comes back gradually, up to about a month later. Only a restore point taken before the change can bring them back: raise the retention again first and then restore it, because a restore alone keeps the shorter retention and the server deletes them again. A service without backups has none, and they are gone for good. The review says so before you confirm.
+- **A longer retention** keeps samples longer from then on, so with steady writes the store grows in proportion; grow the storage with it where it needs the room, because a full volume stops writes. It does not bring back samples already deleted.
+- **More storage.** Ankra grows the service's volume to the new size, without a restart where the StorageClass expands volumes online; where it expands them only offline, the server keeps running on the old size and the volume grows the next time the server restarts. If the storage grows a volume only while nothing uses it, the change stops with the claims at the new size and tells you to contact Ankra support. It then removes the service's StatefulSet with its pod kept running, and the StatefulSet deployed again with the larger size takes the same pod over without restarting it. In the few seconds between, a pod that stops is not started again.
+
+Storage grows only when the volume's StorageClass allows volume expansion; the review checks it first. A review that grows storage is also refused while another deployment of the service is queued or running; try again once it has finished. Storage never shrinks, because Kubernetes cannot shrink a volume: to keep less, shorten the retention, which frees the space gradually, or set up a new VictoriaMetrics service with the smaller size and send the metrics to it.
+
+<Tabs>
+  <Tab title="API">
+    [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the settings to change, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) within the 10 minutes:
+
+    ```bash
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "parameters": {"retention_days": 90, "storage_gib": 50}}'
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations/<reconfiguration-id>/confirm \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"digest": "<digest>"}'
+    ```
+
+    The review's `effects` say what happens to the running server. The confirmation writes the new settings to the service's stack and deploys them, and `operation_id` is that deployment. A storage grow does its work on the cluster before that write; if it stops part of the way, the confirmation answers `409` with a sentence that says what was done, and confirming the same review again finishes it; each step it already did is not done twice. If the review expired meanwhile, prepare the same change again and confirm that.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.109.0, [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) takes the service by name and reads its generation itself:
+
+    ```bash
+    ankra services reconfigure <service> --size retention_days=90 --size storage_gib=50
+    ```
+
+    It prepares the review, shows each setting from and to and the effects, and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing.
+  </Tab>
+  <Tab title="MCP">
+    `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `parameters` to change returns the review. `confirm_service_reconfiguration` with the `instance_id`, its `reconfiguration_id` and `digest` applies it.
+  </Tab>
+</Tabs>
+
+
+### When the volume has less storage than the service
+
+Three things can leave a service with less storage on the cluster than it has in Ankra: an in-place restore of a restore point taken before the storage grew, when the cluster's Ankra agent could not grow the restored volume back; a deployment that overtook a storage grow; and a storage grow whose deployment failed. After the last two, Kubernetes refuses every later deployment of the service. A current agent grows a restored volume back to its size during the restore, and the restore's operation says which volumes it grew and which it left smaller; an older agent leaves the volume at the size it had when the restore point was taken. The restore's answer warns about this before any of its steps run. The failed deployment starts with `The StatefulSet of the managed service <name> asks for less storage than its <N> GiB, which Kubernetes cannot change in place.`
+
+In all three cases, ask for the `storage_gib` the service already has. Instead of answering that nothing changes, the review grows the volume back and, where the StatefulSet has the smaller size, replaces it around its running pod without restarting the server. If no node had room for the resize, ask for less CPU or memory in the same review. `plan.runs_with` says [what the server runs with now](/guides/change-a-managed-valkey-service#when-a-resize-was-not-deployed), and a review that asks for that size does not restart it. It works as it does for Valkey, whose guide says [when such a review is refused and what to do then](/guides/change-a-managed-valkey-service#when-the-volumes-have-less-storage-than-the-service).
+
+---
+
+## Change its settings
+
+From package `victoria-metrics` 1.4.0, seven settings of VictoriaMetrics itself can be changed on a running service. A service on an older version has none to change until you [upgrade it](#upgrade-the-service), and the upgrade leaves each at the value it ran with.
+
+| Setting | Values | Default | What it changes |
+|---------|--------|---------|-----------------|
+| `flush_interval` | `1s`, `5s`, `30s` | `5s` | How often the newest samples are written to the disk. See [What a crash can lose](#what-a-crash-can-lose). |
+| `max_query_seconds` | 1 to 3600 seconds | 30 | How long a query may run before VictoriaMetrics stops it and answers with an error. |
+| `deduplication_seconds` | 0 to 3600 seconds | 0 | Keeps one sample of each series for every this many seconds. 0 keeps every sample. |
+| `latency_offset_seconds` | 0 to 300 seconds | 30 | How much of the newest data a query leaves out, because some of it may still be on its way. |
+| `max_labels_per_series` | 10 to 250 | 40 | How many labels a series may have. Samples of a series with more are dropped. |
+| `max_hourly_series` | 0 to 10000000 | 0 | How many different series may be written in an hour. 0 sets no limit. |
+| `max_daily_series` | 0 to 10000000 | 0 | How many different series may be written in a day. 0 sets no limit. |
+
+Every change restarts the server once, as a resize does. The review says what each change does before you confirm it.
+
+**Set `deduplication_seconds` to your scrape interval when two scrapers send the same metrics.** It applies to the samples already stored too: the ones left out are deleted for good over time, and setting it back to 0 does not bring them back.
+
+`max_hourly_series` and `max_daily_series` protect the service when a label suddenly takes a new value with every request. Samples of the series past the limit are dropped until the next hour or day, and VictoriaMetrics still answers the sender that all is well.
+
+<Tabs>
+  <Tab title="Web app">
+    Open **Managed services**, choose the service under **My services** and open **Settings** in its menu. **VictoriaMetrics settings** lists each setting with the value it has, its default and what it does. Choose the new values and select **Review the change**. A new size you have chosen goes into the same review, and the service restarts once for both.
+  </Tab>
+  <Tab title="API">
+    `GET /org/service-admission/instances/<instance-id>/settings` lists the settings with the values each takes. [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the ones to change in `settings`, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) as for a resize:
+
+    ```bash
+    curl https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/settings \
+      -H "Authorization: Bearer <your-token>"
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "settings": {"deduplication_seconds": "30"}}'
+    ```
+
+    `null` returns a setting to its default, and one you leave out keeps its value. Add `parameters` to resize in the same review. The plan's `settings` lists each one that moves with its old and new value.
+  </Tab>
+  <Tab title="MCP">
+    `get_service_settings` lists the settings. `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `settings` to change returns the review, and `confirm_service_reconfiguration` applies it.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.135.0, [`ankra services settings`](/reference/cli/services#ankra-services-settings) lists each setting with its value, its default and what it takes, and [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) changes them:
+
+    ```bash
+    ankra services settings <service>
+
+    ankra services reconfigure <service> --setting deduplication_seconds=30
+    ```
+
+    It shows the review and asks before it changes anything. `--reset-setting deduplication_seconds` returns the setting to its default, and `--size` resizes in the same review.
+  </Tab>
+</Tabs>
+
+### What a crash can lose
+
+VictoriaMetrics holds the newest samples in memory and writes them to the disk every `flush_interval`, after holding each back for a few seconds. A planned restart, an upgrade and a resize write them first. When the server is killed or its machine stops without warning, the samples it had not written are lost. In our tests that was up to 8 seconds of them at `1s`, 12 seconds at `5s` and 38 seconds at `30s`. Writing more often uses more of the disk's write capacity.
+
+---
+
 ## Upgrade the service
 
-An upgrade moves the service to a newer version of the `victoria-metrics` package. Package 1.3.0 runs VictoriaMetrics 1.153.0, the release earlier versions ran, from an image pinned by its digest, and is the first version that backs the service up. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+An upgrade moves the service to a newer version of the `victoria-metrics` package. Packages 1.3.0 and 1.4.0 run VictoriaMetrics 1.153.0, the release earlier versions ran, from an image pinned by its digest, and 1.3.0 is the first version that backs the service up. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
 
 How far an upgrade may move VictoriaMetrics:
 
@@ -66,11 +190,11 @@ From package 1.3.0 a service's restore points carry its store as a snapshot that
 
 ## Backups
 
-A VictoriaMetrics service set up from package 1.3.0 or later, in an organisation with backups enabled, is backed up daily into the organisation's verified [backup vault](/guides/backups), and the last 7 daily restore points are kept. A restore point carries a snapshot of the store on the server's data volume. With more than one verified vault, name the one to use at setup: `--backup-vault <vault>` on `ankra services setup`, or `backup_vault` in the API and MCP. On a playground cluster, when the organisation has no verified vault, or when it has several and the setup names none, the service is set up without backups, and the setup review's `plan.backups` says why; `ankra cluster stacks protect <service> --vault <vault>` protects it later, with the volume the package names. The web app's setup does not ask which vault to use for a VictoriaMetrics service yet: with several, set it up with the CLI, the API or MCP naming one, or protect it afterwards.
+A VictoriaMetrics service set up from package 1.3.0 or later, in an organisation with backups enabled, is backed up daily into the organisation's verified [backup vault](/guides/backups), and the last 7 daily restore points are kept. A restore point carries a snapshot of the store on the server's data volume. With more than one verified vault, name the one to use at setup: choose it in the web app, or give `--backup-vault <vault>` on `ankra services setup`, or `backup_vault` in the API and MCP. On a playground cluster, when the organisation has no verified vault, or when it has several and the setup names none, the service is set up without backups, and the setup review's `plan.backups` says why; `ankra cluster stacks protect <service> --vault <vault>` protects it later, with the volume the package names.
 
 Before each copy, VictoriaMetrics writes the samples it holds in memory to disk and takes an instant snapshot of its store, and the restore point carries that snapshot: every sample the service had accepted when the copy began. If the server does not answer, or refuses the flush or the snapshot, the restore point fails and its log says why. Restored, the server starts on the snapshot.
 
-Take a restore point now with `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`, and restore one over the running service with `ankra cluster stacks restore-points restore <service> <restore-point-id> --cluster <cluster>`: Ankra first takes a safety restore point of the service as it is, then the server stops, its volume is replaced by the copy, and the server starts on it. The safety restore point needs the server to answer, as any restore point does, so the restore is refused while the server is down or not answering: get it serving again first, for example by rolling back a failed upgrade, or ask [support](/platform/support) when it cannot be. Every sample written since the restore point is lost; you confirm the restore by typing the service's name, and `--yes` skips that in a script. `--force` is needed only when the service's volumes are no longer the ones the restore point carries.
+Take a restore point now with `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`, and restore one over the running service with `ankra cluster stacks restore-points restore <service> <restore-point-id> --cluster <cluster>`: Ankra first takes a safety restore point of the service as it is, then the server stops, its volume is replaced by the copy, and the server starts on it. The safety restore point needs the server to answer, as any restore point does, so the restore is refused while the server is down or not answering: get it serving again first, for example by rolling back a failed upgrade, or ask [support](/platform/support) when it cannot be. Every sample written since the restore point is lost; you confirm the restore by typing the service's name, and `--yes` skips that in a script. `--force` is needed only when the service's volumes are no longer the ones the restore point carries. A restore point taken before a storage grow, restored by an older Ankra agent, brings the volume back at its old size, which the restore's answer warns about: put the size back straight away, as [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service) describes.
 
 ---
 
@@ -99,6 +223,15 @@ Every connected application is affected, and the review names each one. Once the
     ```
 
     The review's `consumers` names every connected application environment and whether its connection breaks. The confirmation's `effect` says whether the rotation took effect: `taken` once Ankra saw the Secret carry the new generation, `awaiting` until then, and `lapsed` if it never did.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.108.0, [`ankra services rotate-credential`](/reference/cli/services#ankra-services-rotate-credential) takes the service by name and reads its generation itself:
+
+    ```bash
+    ankra services rotate-credential <service> --wait
+    ```
+
+    It shows the review with every connected application environment and confirms it once you answer yes at the prompt, or with `--yes`; without a terminal, `--yes` is required. `--review-only` shows the review and confirms nothing. `--wait` follows the change until it has settled, and fails unless the new password took effect.
   </Tab>
   <Tab title="MCP">
     `prepare_service_owner_credential_rotation` with the service's `instance_id` and the `expected_generation` you read returns the review. `confirm_service_owner_credential_rotation` with the `instance_id`, its `rotation_id` and `digest` changes the password.
