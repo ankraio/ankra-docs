@@ -5,7 +5,7 @@ description: How an application on the service's cluster receives its connection
 
 import { CliVersion } from "/snippets/cli-version.jsx";
 
-A managed service answers only inside its own cluster, at fixed addresses in its namespace. It keeps the credentials it generated in a Secret in that namespace, and a workload can read a Secret only in its own namespace.
+A managed service has fixed addresses inside its cluster. On approved installations, you can [allow public access](#allow-public-access) from selected IP addresses through a mutual TLS tunnel. It keeps the credentials it generated in a Secret in that namespace, and a workload can read a Secret only in its own namespace.
 
 Ankra connects your application for you when it runs on the same cluster as the service: once the service is ready, Ankra copies the connection into the application's namespace, and the application's containers read it as environment variables such as `DATABASE_URL`. The copy happens inside the cluster, and the values are not sent to Ankra. An application on another cluster is not connected for you: give it the values yourself, as in [Connect from another cluster](#connect-from-another-cluster).
 
@@ -15,8 +15,10 @@ Ankra connects your application for you when it runs on the same cluster as the 
 
 Every application environment a service was set up for, on the service's cluster, receives the service's connection in two parts:
 
-1. A Secret named `<service>-connection` in the application's namespace, with `<service>` standing for the service name. Ankra copies its values inside the cluster from the service's own credentials Secret, or, for an application with a PostgreSQL role of its own, from that role's Secret: see [Which credential your application connects with](#which-credential-your-application-connects-with).
+1. A Secret named `<service>-connection` in the application's namespace, with `<service>` standing for the service name. Ankra copies its values inside the cluster from the service's own credentials Secret, or, for an application with a PostgreSQL role, a NATS user or an S3 key of its own, from the Secret of that role, user or key: see [Which credential your application connects with](#which-credential-your-application-connects-with).
 2. A reference to that Secret, which a deploy of the application adds to every container and init container of its Deployments, StatefulSets and DaemonSets through `envFrom`, so each of the Secret's keys becomes an environment variable. The names are listed under [Variable names](#variable-names). A deploy adds the reference while the service is still being set up too. The reference is optional, so the application starts while the Secret does not exist yet.
+
+Ankra writes the Secret through an add-on it adds to the application's Stack, named `<application>-services`. When that Stack already has an add-on of your own by that name, a deploy of the application is refused and your add-on stays as it is. Rename or remove it, then deploy the application again. When the application also runs in another namespace of the same cluster, that deployment has an add-on of its own, named `<application>-<namespace>-services`, and is connected on its own.
 
 Once the service has generated its credentials, Ankra writes the Secret by itself, without redeploying or restarting anything, but only while no running pod of the application references the Secret: pods restarting one by one would otherwise read different values. What the application needs then depends on its state:
 
@@ -31,9 +33,9 @@ The service's page shows each environment's state under **Use it in &lt;applicat
 | In the portal | In the API | Meaning |
 |---------------|------------|---------|
 | **Connects when the service is ready** | `pickup` `waiting_for_service` | Ankra delivers the connection once the service has generated its credentials. Nothing to do. |
-| **Ankra is connecting it now** | `pickup` `delivering` | Ankra is writing the Secret into the application's namespace, without a redeploy or a restart. Nothing to do. |
+| **Ankra is connecting it now** | `pickup` `delivering` | Ankra is writing the Secret into the application's namespace, without a redeploy or a restart, or does so once a running deploy has finished or the cluster is connected again. Nothing to do. |
 | **Waiting for someone to choose a service** | `pickup` `holder_gone`, or a `holder_gone` entry on the delivery | The service that gave the environment names such as `DATABASE_URL` no longer serves it. **Choose the service** opens the application, where you choose which service provides them, or none, as under [Variable names](#variable-names). |
-| **Waits for its next deploy** | `pickup` `redeploy_needed`, not delivered yet | Ankra leaves the connection to a deploy. **Deploy &lt;environment&gt;** opens the application to deploy it. |
+| **Waits for its next deploy** | `pickup` `redeploy_needed`, not delivered yet | Ankra leaves the connection to a deploy, for example because the application has not been deployed there yet. **Deploy &lt;environment&gt;** opens the application to deploy it. |
 | **Delivered, its workloads do not read it yet** | `pickup` `redeploy_needed`, `state` `delivered` | The Secret is in the application's namespace, but the running workloads do not read it yet. **Deploy &lt;environment&gt;** opens the application to deploy it. |
 | **Waiting for a variable defined twice to be resolved** | `pickup` `redeploy_needed` with `name_collisions`, not delivered yet | A deploy would not deliver it either, so none is offered. Remove the other definition, or choose another service, or none, to provide those names, as under [Variable names](#variable-names). |
 | **Connected, its workloads need a restart** | `pickup` `restart_needed` | Running pods read the Secret but started before it existed. Restart them: Ankra never restarts them by itself. |
@@ -50,13 +52,13 @@ The same state is in the API, on each of `consumers` in [Get a managed service i
 | `pickup` | Meaning |
 |----------|---------|
 | `waiting_for_service` | The service is still being set up or has not generated its credentials. Ankra delivers the connection once it has. |
-| `delivering` | The credentials exist and no running pod references the connection, so Ankra is writing it into the application's namespace, without a redeploy or a restart. |
+| `delivering` | The credentials exist and no running pod references the connection, so Ankra is writing it into the application's namespace, without a redeploy or a restart. While a deploy of the application is running, an earlier change to its connections is being applied, or the cluster is not connected, Ankra writes it once that has ended, and `reason` says which it is. |
 | `holder_gone` | Delivery waits for you to choose which service provides the names without a prefix, as under [Variable names](#variable-names). |
-| `redeploy_needed` | Deploy the application. If `name_collisions` lists variables, first remove their other definition or choose another service, or none, to provide them: until then a deploy does not deliver the connection either. Otherwise the cause is one of these, and a deploy resolves each: the Secret is there but no running workload references it yet; running pods already reference it, so Ankra does not write it on its own; or another connection written with it is left to a deploy. |
+| `redeploy_needed` | Deploy the application. If `name_collisions` lists variables, first remove their other definition or choose another service, or none, to provide them: until then a deploy does not deliver the connection either. Otherwise the cause is one of these, and a deploy resolves each: the Secret is there but no running workload references it yet; running pods already reference it, so Ankra does not write it on its own; another connection written with it is left to a deploy; the application is not deployed into the namespace yet; its earlier connections were removed from the cluster or changed in a way only a deploy applies; or another service it is connected to is being deleted. |
 | `restart_needed` | Running pods read the Secret but started before it existed, so they lack its variables until they restart. Ankra never restarts them by itself. |
 | `in_use` | Every running pod that reads the Secret started after it existed. |
 
-`pickup` is absent when Ankra could not read it, and for a consumer it does not connect, such as one on another cluster.
+`pickup` is absent when Ankra could not read it, for a consumer it does not connect, such as one on another cluster, and when nothing brings the connection as things stand, for example because the service is being deleted or the application is being removed. `reason` says why.
 
 A workload annotated `ankra.io/deploy-overrides: "none"` keeps the manifest you committed, so it gets no `envFrom` reference. The `<service>-connection` Secret is still written to its namespace: reference it from the workload yourself. Jobs and CronJobs are not given the reference either.
 
@@ -70,18 +72,24 @@ To take one application off a service that keeps running for its other applicati
 
 ## Which credential your application connects with
 
+[Compare application identities and rotation effects](/guides/service-maintenance) before moving or disconnecting a consumer.
+
 A PostgreSQL service gives each application you connect to it a database role of its own, unless you ask for the shared owner credential. The role is named `ankra_` followed by an id, logs in with a password Ankra generates in the cluster, and each of its sessions acts as `app`, the owner of the database `app`. The application therefore reads and writes the same tables as on the owner credential, and what it creates belongs to `app`. Disconnecting the application switches its role off and removes it, so it can no longer log in, and [rotating the owner credential](/guides/change-a-managed-postgresql-service#rotate-the-owner-credential) does not affect it.
 
-A service can carry a role when it runs `postgresql` 1.8.0 or later, on a cluster with the [native deployment engine](/concepts/deployment-engines) and an Ankra agent 2.1.1166 or later, with CloudNativePG 1.25.3 or a later 1.25 release, 1.26.1 or a later 1.26 release, or 1.27.0 or later. Connecting to a service that cannot carry one gives the owner credential, which every application on the service shares. When Ankra cannot tell yet, for example because it cannot read the operator or the database has not settled, the connect is refused and says why, rather than giving the owner credential. The other services have one shared credential each.
+A service can carry a role when it runs `postgresql` 1.8.0 or later, on a cluster with the [native deployment engine](/concepts/deployment-engines) and an Ankra agent 2.1.1166 or later, with CloudNativePG 1.25.3 or a later 1.25 release, 1.26.1 or a later 1.26 release, or 1.27.0 or later. Connecting to a service that cannot carry one gives the owner credential, which every application on the service shares. When Ankra cannot tell yet, for example because it cannot read the operator or the database has not settled, the connect is refused and says why, rather than giving the owner credential. A NATS service gives each application a user of its own from package 1.4.0, and a SeaweedFS service a key of its own from package 1.7.0, as below. The other services have one shared credential each.
 
 | Where you connect | What the application gets | To ask for the owner credential |
 |-------------------|---------------------------|---------------------------------|
 | API, [Connect an application to a managed service](/api-reference/services/connect-an-application-to-a-managed-service) | A role of its own where the service can carry one. The answer names it in the consumer's `credential` | `"credential": "owner"` |
 | MCP and Ask Ankra, `connect_service_consumer` | A role of its own where the service can carry one | `credential` set to `owner` |
 | CLI 0.91.0 or later, [`ankra services connect`](/reference/cli/services) | A role of its own where the service can carry one, and the command prints which credential the application got | `--credential owner` |
-| Web app, **Connect another app** | A role of its own where the service can carry one. The page does not show which credential the application got, and offers no choice | Connect through the API, CLI or MCP instead |
+| Web app, **Connect an app** in the service's **Connections** | A role of its own where the service can carry one. **Logs in as** in **Connections** shows which credential the application got | Connect through the API, CLI or MCP instead |
 
-An application keeps the credential it was connected with.
+On a PostgreSQL service, an application keeps the credential it was connected with.
+
+A NATS service on package 1.4.0 or later gives every application a user of its own where its cluster can carry one, which takes the native deployment engine and an Ankra agent 2.1.1166 or later; on another cluster the application connects as the shared user `app`. It takes two choices instead of `credential`: `account` (`shared`, the default, or `own`) and `manages_streams` (`true` by default; `false` restricts the user). With the API and MCP name them in the connect. In the web app, **Connect an app** asks for them as **Its NATS account** and **It may change and delete streams**, for an application the service does not have yet. From CLI 0.126.0, `ankra services connect` takes them as `--account own` and `--manages-streams=false`; an older CLI connects a new application with the defaults. Connecting an application again keeps each choice the connect leaves out. See [Users of their own](/guides/change-a-managed-nats-service#users-of-their-own) for what each allows.
+
+A SeaweedFS service on package 1.7.0 or later gives every application an S3 key pair of its own for a bucket of its own, on the same clusters; on another cluster the application gets the service's admin keys, which reach every bucket. There is nothing to choose. An application connected before the service ran 1.7.0 keeps the admin keys until you disconnect it and connect it again. See [A key and a bucket of their own](/guides/change-a-managed-seaweedfs-service#a-key-and-a-bucket-of-their-own).
 
 ## Variable names
 
@@ -93,9 +101,10 @@ Each service delivers the variables its kind of client conventionally reads:
 | Valkey | `REDIS_URL`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD` | `REDIS_URL` is a complete `redis://` URL for the primary. |
 | NATS | `NATS_URL`, `NATS_USER`, `NATS_PASSWORD` | `NATS_URL` carries no credentials. |
 | OpenSearch | `OPENSEARCH_URL`, `OPENSEARCH_USERNAME`, `OPENSEARCH_PASSWORD`, `OPENSEARCH_CA_CERT` | `OPENSEARCH_CA_CERT` is the PEM text of the service's CA certificate, not a file path. |
-| SeaweedFS (S3) | `S3_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `S3_FORCE_PATH_STYLE` | Both endpoint variables are `http://seaweedfs-all-in-one.<service>.svc.cluster.local:8333`. The key pair is the admin pair. `AWS_REGION` is `us-east-1` and `S3_FORCE_PATH_STYLE` is `true`. |
+| SeaweedFS (S3) | `S3_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `S3_FORCE_PATH_STYLE`, and `S3_BUCKET` with a key of its own | Both endpoint variables are `http://seaweedfs-all-in-one.<service>.svc.cluster.local:8333`. On package 1.7.0 or later the key pair is the application's own and reaches the bucket `S3_BUCKET` names; otherwise it is the admin pair, and `S3_BUCKET` is not set. `AWS_REGION` is `us-east-1` and `S3_FORCE_PATH_STYLE` is `true`. |
 | VictoriaLogs | `VICTORIA_LOGS_URL`, `VICTORIA_LOGS_USERNAME`, `VICTORIA_LOGS_PASSWORD` | |
 | VictoriaMetrics | `VICTORIA_METRICS_URL`, `VICTORIA_METRICS_USERNAME`, `VICTORIA_METRICS_PASSWORD` | |
+| OneUptime | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | The endpoint is `http://oneuptime.<service>.svc.cluster.local:7849/otlp`. The headers carry the project's ingestion key. OpenTelemetry SDKs read both by themselves. |
 | GPU chat | `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | See [OpenAI-compatible inference](#openai-compatible-inference). |
 
 Every service also delivers each variable under its own prefix: the service name in capitals, with hyphens as underscores. A PostgreSQL service named `orders-db` delivers `ORDERS_DB_DATABASE_URL`, `ORDERS_DB_PGHOST` and so on.
@@ -104,7 +113,7 @@ The names without a prefix go to one service of each kind per application enviro
 
 The names without a prefix never move to another service by themselves. If the service that provides `DATABASE_URL` is retired while another PostgreSQL service still serves the environment, the application's next deploy is refused and nothing is deployed: giving `DATABASE_URL` to the other database would make the application read and write a different database without anyone choosing that. The service's page shows the same warning on the application. Choose which service provides the names, or choose none so the application reads only the prefixed names, then deploy again:
 
-- Ankra AI or MCP: `set_service_connection_default` with the application, cluster, namespace, the kind (`postgres`, `redis`, `nats`, `opensearch`, `s3`, `victorialogs` or `victoriametrics`) and the service's instance id, or `none: true`.
+- Ankra AI or MCP: `set_service_connection_default` with the application, cluster, namespace, the kind (`postgres`, `redis`, `nats`, `opensearch`, `s3`, `victorialogs`, `victoriametrics` or `otlp`) and the service's instance id, or `none: true`.
 - API: `PUT /api/v1/org/service-admission/connection-defaults` with `application_id`, `cluster_id`, `namespace`, `protocol` and `instance_id` (`null` for none).
 
 If no other service of that kind serves the environment, the deploy goes ahead without the names and says so on its result. A service of that kind connected later then provides them.
@@ -122,9 +131,10 @@ Open **Managed services**, choose the service in **My services**, and open **Con
 - the namespace, which is the service name;
 - each address, with a **Copy** button;
 - the name of the Secret that holds the credentials;
-- under **Read a credential yourself**, for each key in that Secret, an Ankra CLI command that prints its value, with a **Copy** button. The command names the service's cluster and also uses `jq`, as in [Read a value](#read-a-value).
+- **Show credentials**, which shows each value in that Secret with a **Copy** button. The values are hidden again after 30 seconds, or when you leave the window. See [Read a value](#read-a-value) for who can show them.
+- under **Read a credential with the CLI**, for each key in that Secret, an Ankra CLI command that prints its value, with a **Copy** button. The command names the service's cluster and also uses `jq`, as in [Read a value](#read-a-value).
 
-The portal never shows the values themselves. The details are derived from the service's package, not observed on the cluster, so they are shown as soon as the service is set up: the addresses answer once the service is running. The section is not shown for a deleted service or while a service is being deleted.
+The details are derived from the service's package, not observed on the cluster, so they are shown as soon as the service is set up: the addresses answer once the service is running. The section is not shown for a deleted service or while a service is being deleted.
 
 The same details are on the service in the API, as `connection` on [Get a managed service instance](/api-reference/services/get-a-managed-service-instance): the `namespace`, the named `endpoints` and the `secret` with its `name` and `keys`. They follow a fixed pattern for each service, below, with `<service>` standing for the service name.
 
@@ -134,12 +144,17 @@ The same details are on the service in the API, as `connection` on [Get a manage
 |---------|---------|--------|------|
 | PostgreSQL | Read-write: `postgresql-rw.<service>.svc.cluster.local:5432`<br />Read-only: `postgresql-ro.<service>.svc.cluster.local:5432` | `postgresql-app` | `fqdn-uri`, `fqdn-jdbc-uri`, `username`, `password`, `dbname`, `port` |
 | Valkey | Primary: `valkey.<service>.svc.cluster.local:6379`<br />Read replicas: `valkey-read.<service>.svc.cluster.local:6379` | `valkey-credentials` | `url`, `username`, `password`, `host`, `port` |
-| NATS | `nats://nats.<service>.svc.cluster.local:4222` | `nats-credentials` | `url`, `username`, `password` |
+| NATS | `nats://nats.<service>.svc.cluster.local:4222` | `nats-credentials`, the shared user `app`; on package 1.4.0, see below the table | `url`, `username`, `password` |
 | OpenSearch | `https://opensearch.<service>.svc.cluster.local:9200` | `opensearch-credentials` | `url`, `username`, `password`, `ca.crt` |
-| SeaweedFS (S3) | `http://seaweedfs-all-in-one.<service>.svc.cluster.local:8333` | `seaweedfs-s3-secret` | `admin_access_key_id`, `admin_secret_access_key`, `read_access_key_id`, `read_secret_access_key` |
+| SeaweedFS (S3) | `http://seaweedfs-all-in-one.<service>.svc.cluster.local:8333` | `seaweedfs-s3-secret`, the admin and read-only keys; on package 1.7.0, see below the table | `admin_access_key_id`, `admin_secret_access_key`, `read_access_key_id`, `read_secret_access_key` |
 | VictoriaLogs | `http://victoria-logs.<service>.svc.cluster.local:9428` | `victoria-logs-credentials` | `url`, `username`, `password` |
+| OneUptime | `http://oneuptime.<service>.svc.cluster.local:7849` | `oneuptime-telemetry` | `otlp-endpoint`, `otlp-headers` |
 | GPU chat | `http://litellm.<service>.svc.cluster.local:4000/v1` | `gpu-chat-credentials` | `url`, `api-key`, `model` |
 | VictoriaMetrics | `http://victoria-metrics.<service>.svc.cluster.local:8428` | `victoria-metrics-credentials` | `url`, `username`, `password` |
+
+On package `nats` 1.4.0 each application Ankra connects has a [user of its own](/guides/change-a-managed-nats-service#users-of-their-own), which its connection carries. The server accepts the shared user `app` in `nats-credentials` only on a service upgraded from 1.3.0, and on one where an application was connected while its cluster could not carry users of their own. Once every application uses its own user and nothing has connected as `app` for a day, Ankra removes it, under the conditions in [Upgrading an older service](/guides/change-a-managed-nats-service#upgrading-an-older-service). Ankra gives no user to a client it does not connect, such as one on another cluster, so on a 1.4.0 service without `app` such a client has no login. The Secret stays on the cluster, but the server refuses the login in it, so the service page does not offer to show it.
+
+On package `seaweedfs` 1.7.0 each application Ankra connects has [a key and a bucket of its own](/guides/change-a-managed-seaweedfs-service#a-key-and-a-bucket-of-their-own), which its connection carries. `seaweedfs-s3-secret` holds the keys that reach every bucket: give a client Ankra does not connect the read-only pair where that is enough.
 
 The addresses resolve from any namespace on the service's cluster, and not from outside it. On a cluster with a custom DNS domain, use the shorter `<name>.<service>.svc` form, for example `valkey.<service>.svc:6379`. Of the delivered variables, `DATABASE_URL`, `JDBC_DATABASE_URL`, `PGHOST`, `S3_ENDPOINT`, `AWS_ENDPOINT_URL_S3` and `OPENAI_BASE_URL`, and their prefixed copies, use the full `svc.cluster.local` form, so on such a cluster they do not resolve: give the application short-form values for them yourself, as in [Connect from another cluster](#connect-from-another-cluster), under variable names the delivery does not use. The other delivered addresses, in `REDIS_URL`, `REDIS_HOST`, `NATS_URL`, `OPENSEARCH_URL`, `VICTORIA_LOGS_URL` and `VICTORIA_METRICS_URL`, already use the short form and resolve there.
 
@@ -149,14 +164,16 @@ Resolving is not reaching: on their current package versions, PostgreSQL, Valkey
 
 <CliVersion since="0.21.1" command="cluster get secrets --reveal" />
 
-You need a value only to connect something Ankra does not connect for you. Select the service's cluster, then read the Secret by name with `--reveal`, using the Secret and namespace from the table:
+You need a value only to connect something Ankra does not connect for you. In the portal, open the service's connections and select **Show credentials**. A NATS service on package 1.4.0 without the user `app` has no shared login to show: see the note below the table.
+
+With the CLI, select the service's cluster, then read the Secret by name with `--reveal`, using the Secret and namespace from the table:
 
 ```bash
 ankra cluster select <cluster>
 ankra cluster get secrets <secret> -n <service> --reveal -o json
 ```
 
-Without `--reveal`, every value comes back as a `sha256:` digest. `--reveal` needs the `kubernetes.secrets_reveal` permission on the cluster, which the operator, admin and owner roles carry, and every reveal is recorded in the organisation's audit log. Values under `data` stay base64-encoded.
+Without `--reveal`, every value comes back as a `sha256:` digest. **Show credentials** and `--reveal` both need the `kubernetes.secrets_reveal` permission on the cluster, which the operator, admin and owner roles carry, and every reveal is recorded in the organisation's audit log. Values under `data` stay base64-encoded.
 
 For a PostgreSQL service named `orders-db`, this prints its password:
 
@@ -170,9 +187,50 @@ A key with a dot in its name, such as OpenSearch's `ca.crt`, works the same way:
 ankra cluster get secrets opensearch-credentials -n search --reveal -o json | jq -r '.data["ca.crt"]' | base64 -d > opensearch-ca.crt
 ```
 
+### When the credentials cannot be shown
+
+**Show credentials** reads the values from the cluster each time you select it. When the read fails, the page says why, and only the failures that can pass on their own say to try again:
+
+| The page says | What it means | What to do |
+|---------------|---------------|------------|
+| Your role cannot show these credentials | You do not have `kubernetes.secrets_reveal` on the service's cluster. | Ask an organisation owner or admin for the operator, admin or owner role on that cluster. |
+| The service has not created its credentials yet | Its Secret is not in its namespace and **Readiness** does not say **Ready**. Usually the service is still starting; the same message shows while Readiness reads **Not ready**, **Not checked recently** or **Not verified**. | Show them again once **Readiness** says **Ready**. If it stays **Not ready** or **Not verified**, check the service as in [Check that the service answers](#check-that-the-service-answers). |
+| The Secret `<secret>` is missing | The service is ready, but its Secret is not in its namespace, so applications that use the service cannot read it either. | Open the service's health with **See the service's health**. |
+| `<cluster>` is offline, or has no Ankra agent | Ankra reads the values through the cluster's agent, which is not connected. | Reconnect or install the agent with **Open agent settings**. |
+| The Ankra agent may not read this Secret | Kubernetes refused the agent's service account access to Secrets in the service's namespace. | Give the agent's service account permission to read Secrets there. |
+| `<cluster>` did not answer in time, or The credentials could not be shown | The read failed on the way. | Try again in a moment. |
+| `<cluster>` could not read the Secret | The cluster's Kubernetes API answered the agent with an error. | Try again in a moment. If it keeps failing, check the cluster with **Open cluster health**. |
+| The credentials were not shown | Ankra could not record the read in the audit log, so it showed nothing. | Try again in a moment. |
+| This service changed, or This page needs reloading | The page is older than the service's settings, or Ankra could not confirm the request came from it. | Select **Reload the page**, then show them again. |
+| This service is being deleted | Its credentials are deleted with it. | Nothing: they cannot be shown any more. |
+
+## Allow public access
+
+Open **Managed services**, choose the service, then open **Connections**. Under **Public access**, a new service shows **Private only**. If Ankra cannot read the firewall, refresh the page before relying on its status.
+
+The **Allow public access** switch appears only after the team that runs your Ankra platform has verified how the network carries client IPs, tested the firewall, set up mutual TLS and approved your service. To change access, you need `applications.deploy` and both `clusters.read` and `clusters.operate` on the service cluster. Ask that team for your client certificate and key, the expected server name and the trusted server CA through a secure channel. Keep the key private.
+
+1. Turn on **Allow public access**. Enter the client's public outbound IP, such as `203.0.113.42`, or an aligned CIDR, such as `198.51.100.0/28`. Separate entries with commas or new lines. Use 1 to 32 entries in the approved address family. Together they can cover up to 256 IPv4 addresses or the equivalent of one IPv6 `/64`.
+2. Choose **Enable public access**. Your provider may charge for a load balancer. If the load balancer forwards client addresses, the listener stays closed while the platform team verifies it. **Connections** shows your saved networks and “Waiting for the public address.”
+3. Refresh **Connections**. If you see “Public access is waiting for activation,” check the saved networks. Choose **Activate public access** only if the list is correct. To change it, turn off access, wait for **Private only**, then start again. If the address already appears, skip activation.
+4. Wait for the public address and port to appear. From an allowed network, connect a local TLS tunnel to that address and port. Bind the local end to loopback only. Use TLS 1.2 or newer, verify the server name and certificate against your trusted CA and present your client certificate and key.
+5. Point your service client at the tunnel's local port. Keep the normal service credentials and the service's own TLS checks. For example, a PostgreSQL client still needs to verify the database server's name inside the tunnel. Existing applications in the cluster keep their private addresses and credentials.
+
+<Warning>
+  An assigned address does not prove that the firewall works. Test an allowed connection and check that a client outside the list cannot connect. If either check fails, turn off public access and contact the team that runs your Ankra platform.
+</Warning>
+
+To replace the list, edit it and choose **Save firewall**. This interrupts public connections. To remove the listener, turn off **Allow public access** and choose **Turn off public access**. You can still choose **Turn off public access** during retirement or if approval is withdrawn. Removing approval alone leaves an existing listener running.
+
+Wait for **Private only**. Until the cluster reports that the public address is gone and the proxy has stopped, old connections may still work. If the status stays pending, use **Retry turning off public access** and ask your operator to verify the shutdown.
+
+The switch covers the primary client port of PostgreSQL, Valkey, NATS, OpenSearch, SeaweedFS S3, VictoriaLogs, VictoriaMetrics, Supabase and GPU inference on your own cluster. It is unavailable on playgrounds.
+
 ## Connect from another cluster
 
-An application on another cluster than the service is not connected for you, and the service's addresses do not resolve there. Reaching the service from another cluster needs a network path between the clusters that you provide, and the address that path exposes. A service whose client port admits only the namespaces named under [Addresses and Secrets](#addresses-and-secrets) also needs a NetworkPolicy of your own in its namespace that admits the traffic of that path.
+An application on another cluster than the service is not connected for you, and the service's addresses do not resolve there. Use the [mutual TLS tunnel](#allow-public-access) with the other cluster's outgoing IP on the firewall, or provide a private network path between the clusters. For a private path, you may need a NetworkPolicy that admits traffic from that path to the service's client port.
+
+A NATS service on package 1.4.0 may have no login to copy: its `nats-credentials` hold the shared user `app`, which the server has only as the note below [Addresses and Secrets](#addresses-and-secrets) says, so an application on another cluster may not be able to use it. For a service that has `app`, see the note below [Addresses and Secrets](#addresses-and-secrets).
 
 Give the application the values as [environment secrets](/reference/cli/application#ankra-application-env-secrets), from the service page's **Use it in &lt;application&gt;** button, which opens the application's **Variables**, or from the CLI. Piping the value keeps it out of your shell history:
 
@@ -193,9 +251,9 @@ A value you copy this way is yours: [deleting the service](/guides/delete-a-mana
 
 - **PostgreSQL.** `DATABASE_URL` and `JDBC_DATABASE_URL` carry the operator's `fqdn-uri` and `fqdn-jdbc-uri`. The operator also writes `uri`, `jdbc-uri` and `host` keys, but they name the short host `postgresql-rw`, which resolves only inside the service's own namespace. On the owner credential you connect as `app`, the owner of the database `app`. With a [role of its own](#which-credential-your-application-connects-with) the application logs in as that role, and its sessions act as `app`. Superuser access is off. The read-only address reaches replicas only, so it answers only when `instances` is above 1, and no variable names it. The image includes the pgvector and pgaudit extensions. A service that delivers `DATABASE_CA_CERT` accepts encrypted connections only: see [PostgreSQL and TLS](#postgresql-and-tls).
 - **Valkey.** Authenticate as the `app` user, which `REDIS_USERNAME` carries, with `REDIS_PASSWORD`; `REDIS_URL` is a complete `redis://` URL that carries both. Write to the primary address. The read-replicas address serves reads from every pod.
-- **NATS.** Connect as `app`. `NATS_URL` carries no credentials, so pass `NATS_USER` and `NATS_PASSWORD` separately. JetStream is on; memory-backed streams are disabled.
-- **OpenSearch.** Use HTTPS with basic auth as `admin`, the only user. The certificate is signed by a private CA generated in the cluster: have your client trust `OPENSEARCH_CA_CERT`, which holds that CA's certificate.
-- **SeaweedFS.** Use the S3 API over plain HTTP inside the cluster, with path-style addressing. The admin key pair, the one delivered, can read, write, list and administer buckets. The read-only key pair can only read, and is in the service's Secret only.
+- **NATS.** On package 1.4.0 or later each application connects as a user of its own, which `NATS_USER` carries. By default it shares the account `shared` with the service's other applications, so they exchange messages and share and manage streams as on one NATS account; `manages_streams` set to `false` restricts it to creating and using streams, and `account` set to `own` gives it an account no other application reaches. See [Users of their own](/guides/change-a-managed-nats-service#users-of-their-own). On an earlier version, and on a cluster without the native deployment engine and an Ankra agent 2.1.1166 or later, the application connects as `app`. `NATS_URL` carries no credentials, so pass `NATS_USER` and `NATS_PASSWORD` separately. JetStream is on; memory-backed streams are disabled.
+- **OpenSearch.** Use HTTPS with basic auth as the user `OPENSEARCH_USERNAME` carries: `app` on package 1.5.0 or later, which can do anything with indices but [not administer the cluster](/guides/change-a-managed-opensearch-service#what-applications-may-do), and `admin` on an earlier version. The certificate is signed by a private CA generated in the cluster: have your client trust `OPENSEARCH_CA_CERT`, which holds that CA's certificate.
+- **SeaweedFS.** Use the S3 API over plain HTTP inside the cluster, with path-style addressing. On package 1.7.0 or later the application's key pair reaches one bucket, which `S3_BUCKET` names and Ankra has created: use that name, and do not create a bucket at startup. See [A key and a bucket of their own](/guides/change-a-managed-seaweedfs-service#a-key-and-a-bucket-of-their-own). On an earlier version, and for an application connected before the upgrade, it is the admin pair, which can read, write, list and administer every bucket. The read-only key pair can only read, and is in the service's Secret only.
 - **VictoriaLogs.** Send logs over HTTP with basic auth, as JSON lines, Loki push, OpenTelemetry or Elasticsearch bulk, and query them with LogsQL. No log collector is installed, so ship logs with your own agent.
 - **VictoriaMetrics.** Push metrics with basic auth using Prometheus `remote_write`, OpenTelemetry, InfluxDB or another supported protocol, and query with PromQL or MetricsQL on the Prometheus HTTP API. It scrapes nothing itself, so push from vmagent, a Prometheus agent or an OpenTelemetry Collector.
 
@@ -266,11 +324,11 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-With `embeddings` set to 1, the same endpoint also answers `POST /v1/embeddings` with the bge-m3 model. The endpoint is not exposed outside the cluster. `api-key` is a client key the service creates for its consumers; it cannot mint, change or revoke keys. With `chat_ui` set to 1 the service also runs the Open WebUI chat UI, reachable from inside the service's namespace only, and with `chat_ui_access` set to 1 also from the Ankra Cloud tunnel connector's namespace. See [Managed Service Settings](/reference/managed-services#gpu-chat) for the models each `model_tier` runs.
+With `embeddings` set to 1, the same endpoint also answers `POST /v1/embeddings` with the bge-m3 model. The endpoint is private by default. `api-key` is a client key the service creates for its consumers; it cannot mint, change or revoke keys. With `chat_ui` set to 1 the service also runs the Open WebUI chat UI, reachable from inside the service's namespace only, and with `chat_ui_access` set to 1 also from the Ankra Cloud tunnel connector's namespace. See [Managed Service Settings](/reference/managed-services#gpu-chat) for the models each `model_tier` runs.
 
 ## Check that the service answers
 
-A finished deployment is not yet a ready service. The service's **Service health** section says whether its workload runs as planned, which does not prove a client can connect. Ankra checks that a client can connect for every service it publishes, about every five minutes, and shows the result as the service's **Readiness**: see [Health and readiness](/concepts/managed-services#health-and-readiness). Until readiness reads **Ready**, or while it reads **Not verified** because the cluster's agent is too old to run the check, check the service yourself before you rely on it. Its pods run in its namespace:
+A finished deployment is not yet a ready service. The service's **Service health** section says whether its workload runs as planned, which does not prove a client can connect. Ankra checks that a client can connect for every service it publishes, about every five minutes and as often as every minute while the service is still starting, and shows the result as the service's **Readiness**: see [Health and readiness](/concepts/managed-services#health-and-readiness). Until readiness reads **Ready**, or while it reads **Not verified** because the cluster's agent is too old to run the check, check the service yourself before you rely on it. Its pods run in its namespace:
 
 ```bash
 ankra cluster get pods -n <service>
@@ -282,7 +340,7 @@ A PostgreSQL service can report its deployment finished 30 to 100 seconds before
 ankra cluster describe Cluster postgresql -n <service> --group postgresql.cnpg.io --api-version v1
 ```
 
-About every five minutes, a service's namespace also holds a short-lived pod: labelled `app.kubernetes.io/name=ankra-postgres-connection-test` for PostgreSQL, and `app.kubernetes.io/name=ankra-service-canary` for every other service. That is Ankra's readiness check, which connects the way an application would; it is deleted when it finishes.
+About every five minutes, or as often as every minute while the service is still starting, a service's namespace also holds a short-lived pod: labelled `app.kubernetes.io/name=ankra-postgres-connection-test` for PostgreSQL, and `app.kubernetes.io/name=ankra-service-canary` for every other service. That is Ankra's readiness check, which connects the way an application would; it is deleted when it finishes.
 
 ## Next steps
 

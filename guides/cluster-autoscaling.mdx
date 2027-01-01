@@ -5,7 +5,7 @@ description: Automatically scale node groups on Ankra-provisioned clusters based
 
 import { CliVersion } from "/snippets/cli-version.jsx";
 
-Ankra-provisioned clusters on Hetzner, OVHcloud, UpCloud, DigitalOcean, Scaleway, AWS EC2 and Ankra Cloud (both k3s and kubeadm; Scaleway and Ankra Cloud are in closed beta) can automatically scale worker node groups based on pod demand. Ankra runs the upstream [Kubernetes Cluster Autoscaler](https://github.com/kubernetes/autoscaler) inside your cluster and wires it to the Ankra platform, which provisions and removes the actual cloud servers.
+Ankra-provisioned clusters on Hetzner, OVHcloud, UpCloud, DigitalOcean, Scaleway, AWS EC2 and Ankra Cloud (both k3s and kubeadm; Scaleway is in closed beta) can automatically scale worker node groups based on pod demand. Ankra runs the upstream [Kubernetes Cluster Autoscaler](https://github.com/kubernetes/autoscaler) inside your cluster and wires it to the Ankra platform, which provisions and removes the actual cloud servers.
 
 When pods are unschedulable because a node group is full, the autoscaler adds nodes (up to the group's **max**). When nodes sit underutilised and their pods fit elsewhere, it drains and removes them (down to the group's **min**), respecting PodDisruptionBudgets throughout.
 
@@ -128,9 +128,15 @@ A group already inside the bounds keeps its node count, and so does a group you 
 
 ## Interaction with manual scaling
 
-Per-group manual scaling stays available while autoscaling is enabled, but the requested count is **clamped into `[min, max]`** - you cannot manually push an autoscaled group outside its bounds. The legacy whole-cluster worker scale (`ankra cluster scale`) is refused while any group is autoscaling-enabled, since it removes workers across all groups indiscriminately. To take full manual control again, disable autoscaling first.
+Per-group manual scaling stays available while autoscaling is enabled, inside `[min, max]`. A count outside the bounds is **refused**, and the refusal names the bound in the way and the command that moves it - for a group autoscaling between 4 and 6 nodes, `ankra cluster node-group scale <cluster_id> ci-large 10` exits non-zero and changes nothing until you raise the maximum:
 
-New nodes added by the autoscaler carry the group's labels and taints, plus the canonical `ankra.cloud/node-group` label Ankra uses to track group membership.
+```bash
+ankra cluster node-group autoscaling set <cluster_id> ci-large --enabled --max 10
+```
+
+The legacy whole-cluster worker scale (`ankra cluster scale`) is refused while any group is autoscaling-enabled, since it removes workers across all groups indiscriminately. To take full manual control again, disable autoscaling first.
+
+New nodes added by the autoscaler carry the group's labels and taints, plus the canonical `ankra.cloud/node-group` label Ankra uses to track group membership. They join without installing their pending OS updates first, so a scale-up registers within the autoscaler's 15-minute provision time ([New nodes](/guides/os-patching#new-nodes)).
 
 ---
 
@@ -140,6 +146,59 @@ New nodes added by the autoscaler carry the group's labels and taints, plus the 
 - **Failed provisioning is self-healing**: if a cloud server fails to create or join, the autoscaler is told about the failure and backs off; stuck half-created servers are garbage-collected automatically.
 - **Node upgrades and autoscaling do not fight**: a node the autoscaler is draining for removal is skipped by Kubernetes version upgrades.
 - **Control planes are never autoscaled** - only worker node groups.
+
+### A CI node group keeps its nodes while its provider refuses new ones
+
+On a cluster that runs pipeline steps, a node group whose provider has just refused it a node, for example because the server type is out of stock, keeps the nodes it has. The autoscaler does not remove an idle node of the group, because it might not get the node back. The hold ends as soon as a node of the group is created again, or two hours after the last refusal. Clusters that run no pipeline steps are never held.
+
+From `ankra` v0.111.0, `ankra cluster node-group autoscaling get` prints `Scale-down: held until <time> UTC` while a group is held, with when the provider refused and its own words. `-o json` carries it as `scale_down_hold`. To let steps run on another node group while one is out of stock, name [fallback node groups](/guides/ankra-pipelines#fall-back-to-another-node-group). They take effect once the cluster's agent supports them; until then steps stay on the node group.
+
+## See why a node is not removed
+
+When an autoscaled node stays although it looks idle, ask Ankra what keeps it:
+
+<CliVersion since="0.134.0" command="cluster node-group autoscaling why" />
+
+```bash CLI
+ankra cluster node-group autoscaling why <cluster>
+ankra cluster node-group autoscaling why <cluster> --group <group_name>
+ankra cluster node-group autoscaling why <cluster> --node <node_name>
+```
+
+```bash cURL
+curl -H "Authorization: Bearer <your-token>" \
+  "https://platform.ankra.app/api/v1/clusters/<cluster-id>/autoscaler/scale-down?node_group=<group-name>"
+```
+
+In the API, leave out `node_group` for every autoscaled group, or send `node=<node-name>` for one node. Over MCP, ask "why is this node not removed?"; the tool is [`get_autoscaler_scale_down`](/platform/mcp-tools#cluster-lifecycle-&-node-groups). Reading it needs `kubernetes.read` on the cluster.
+
+**Ankra lists more than the autoscaler's log does.** The autoscaler logs only the first pod it stops at on a node. Ankra lists each pod that keeps the node, so you can clear them together. A pod is listed with the first rule it meets, so clearing that one can show another. Up to 25 reasons are listed per node, and `reasons_not_listed` counts the rest.
+
+Ankra answers from its own copy of the cluster and never calls the cluster. It applies the Cluster Autoscaler's rules with the flags your cluster's autoscaler runs with. When that autoscaler is a newer release than the rules Ankra has, it applies the newest it has, and `limits` says so. On a cluster whose autoscaler Ankra does not run, it judges no node, and `limits` says that too.
+
+Each node has one verdict. The command prints it with each reason as a sentence; add `-o json` to see the fields and codes below.
+
+| `verdict` | Meaning |
+|---|---|
+| `kept` | At least one rule keeps the node. `reasons` lists what to clear before the autoscaler can remove it. |
+| `none_found` | No rule Ankra can check keeps it. The autoscaler still waits until the node has been unneeded for 10 minutes by default, or 20 if the node is not Ready, and its pods fit on other nodes. |
+| `being_removed` | The autoscaler has started to remove it. |
+| `unknown` | Ankra cannot judge the node. `unknowns` and `limits` say why, for example that its copy of the cluster is out of date or that the autoscaler is not running. |
+
+What to do about some of the reasons. Every reason also has a `message` that says what keeps the node:
+
+| `code` | What keeps the node | What to do |
+|---|---|---|
+| `group_at_minimum` | The group is at its **Min** | Lower **Min**. An Ankra Cloud Kubernetes pool keeps at least one node. On other clusters, set `0` with the [CLI or API](#scale-a-group-to-zero) |
+| `utilization_above_threshold` | The node's pods request more of its CPU, memory or GPU than the autoscaler's threshold, half by default | Lower the pods' requests. What the pods actually use does not count |
+| `pod_disruption_budget_exhausted` | A PodDisruptionBudget allows no disruption right now | When a pod is not ready, fix that pod first. Otherwise change the budget so it allows one, or add a replica if it asks for a fixed number of ready pods |
+| `pod_local_storage` | A pod has a `hostPath` volume or an `emptyDir` on disk | If you can afford to lose the data, name the volume in the pod's annotation `cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes`. Separate several names with commas and no spaces |
+| `pod_not_safe_to_evict` | A pod carries `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` | Remove the annotation if the pod can be moved. Leave it on Ankra's own pods, such as a running pipeline step |
+| `pod_left_to_finish` | A pod carries `cluster-autoscaler.kubernetes.io/safe-to-evict: on-completion` (autoscaler 1.36 and later) | Wait for the pod to finish |
+| `pod_not_replicated` | A pod has no controller to start it again | Run it from a Deployment, StatefulSet or Job, or delete it if nothing needs it. Leave a pipeline run's pod until the run ends |
+| `scale_up_cooldown` | The autoscaler added a node in the last 10 minutes | Wait until the time in `until` |
+
+`limits` also lists what Ankra cannot see: how long the autoscaler has counted a node as unneeded, whether it pauses after a recent or failed removal, and whether the pods fit on the other nodes. Ankra reports only a plain lack of room, as the reason `no_room_for_pods`.
 
 ## Scale a group to zero
 
