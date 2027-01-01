@@ -20,7 +20,7 @@ A new service is set up at the newest version of its package unless you name ano
 | Package | Newest version | Oldest version for a new service |
 |---------|----------------|----------------------------------|
 | `postgresql` | 1.13.0 | 1.9.0 |
-| `valkey` | 1.6.0 | 1.4.0 |
+| `valkey` | 1.7.0 | 1.4.0 |
 | `nats` | 1.5.0 | 1.4.0 |
 | `opensearch` | 1.6.0 | 1.5.0 |
 | `seaweedfs` | 1.8.0 | 1.6.0 |
@@ -91,16 +91,35 @@ The two disk rules read the kubelet's volume statistics (`kubelet_volume_stats_a
 
 ## Valkey
 
-Package `valkey` 1.6.0: Valkey 9.1.5. From 1.5.0 the service is backed up daily, and each restore point carries every pod's snapshot volume. [Back Up and Restore a Managed Valkey Service](/guides/back-up-and-restore-a-managed-valkey-service) says which vault, and what a service rolled back to an earlier version keeps.
+Package `valkey` 1.7.0: Valkey 9.1.5. From 1.5.0 the service is backed up daily, and each restore point carries every pod's snapshot volume. [Back Up and Restore a Managed Valkey Service](/guides/back-up-and-restore-a-managed-valkey-service) says which vault, and what a service rolled back to an earlier version keeps.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
-| `replicas` | 0 to 2 | 0 | Read-only replicas of the primary, served through the read-replicas address. 0 is a single primary. Replicas add read capacity and a warm copy of the data, but they do not take over writes while the primary is down. |
+| `replicas` | 0 to 2 | 0 | Copies beside the one that takes the writes. 0 is a single copy. With 1 or 2, another copy takes over by itself when that one stops: see [Several copies](#several-copies). Every copy serves reads through the read-replicas address. |
+| `tier` | 0 or 1 | 0 | Where the copies run. 0 is Standard: each copy prefers a node of its own and shares one when the cluster has no other. 1 is Production: each copy requires a node of its own and prefers a zone of its own. |
 | `memory_mib` | 128 to 16384 MiB | 256 | Memory for each pod. The cache holds at most 60% of it, then evicts the least recently used keys. |
 | `storage_gib` | 1 to 100 GiB | 2 | Size of each pod's snapshot volume. It needs to hold one snapshot of the data, which is at most 60% of `memory_mib`. Snapshots let a restarted pod come back with its data. |
 | `cpu_millicores` | 50 to 4000 | 100 | CPU for each pod. |
 
-`replicas`, `cpu_millicores`, a larger `storage_gib` and a larger `memory_mib` can be changed on a running service: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service). From package 1.6.0, so can [five settings of Valkey itself](/guides/change-a-managed-valkey-service#change-its-settings), such as what happens when its memory is full.
+`replicas`, `tier`, `cpu_millicores`, a larger `storage_gib` and a larger `memory_mib` can be changed on a running service: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service). From package 1.6.0, so can [five settings of Valkey itself](/guides/change-a-managed-valkey-service#change-its-settings), such as what happens when its memory is full.
+
+### Several copies
+
+From package 1.7.0, a service with `replicas` 1 or 2 keeps working when the copy that takes the writes stops. Another copy takes over, and your applications keep the one address they were given, `valkey-primary`. Your client needs no support for Valkey Sentinel. It does need to reconnect, because the connections open at that moment close.
+
+| What happens, with three copies | Writes pause for about |
+|---|---|
+| A change restarts the copies one at a time | 1 second |
+| The copy that takes the writes crashes or hangs | 7 to 8 seconds |
+| The node under it is lost | 8 to 10 seconds |
+| Every copy stops at once | 2 minutes, most of it attaching the volumes again |
+
+These are measured on a small cluster, with no confirmed write lost in the first three. What to know before you choose:
+
+- **Use three copies for data you want to keep.** With `replicas` 2, writes are refused when no other copy has kept up in the last 5 seconds, so a copy that is cut off from the others cannot go on accepting writes that would be lost. With `replicas` 1 that check is off, because one stopped copy would stop every write.
+- **The last moment of writes can still be lost.** The copies follow each other asynchronously, and each saves a snapshot, not every write. If all of them crash at the same moment, the service goes back to its last snapshot.
+- **Several copies take more room.** Beside the copies run three small pods that decide which copy takes the writes, and two that pass connections on to it. Each of those two may use up to 1 GiB of memory. On a [playground](/get-started/playground) they count towards its quota.
+- **The Production tier** needs `replicas` 2, three nodes that can run them, and backups. It is refused on a playground, and for the same reasons as [PostgreSQL's](#postgresql).
 
 ## NATS
 
@@ -223,7 +242,7 @@ Ankra decides a service's [health](/concepts/managed-services#health) from these
 | Service | Workload, ready against the plan | Kubernetes Service | Secret, with every key [the connection lists](/guides/connect-to-a-managed-service#addresses-and-secrets) |
 |---------|----------------------------------|--------------------|------------------------------|
 | PostgreSQL | CloudNativePG pods labelled `cnpg.io/cluster=postgresql`: the primary Ready, `instances` pods Ready, and one `Bound` volume claim per instance | `postgresql-rw` | `postgresql-app` |
-| Valkey | StatefulSet `valkey`, `1 + replicas` ready | `valkey` | `valkey-credentials` |
+| Valkey | StatefulSet `valkey`, `1 + replicas` ready. From package 1.7.0 with `replicas` above 0, also StatefulSet `valkey-sentinel` and Deployment `valkey-haproxy` | `valkey-primary`, before package 1.7.0 `valkey` | `valkey-credentials` |
 | NATS | StatefulSet `nats`, `replicas` ready | `nats` | `nats-credentials` |
 | OpenSearch | StatefulSet `opensearch`, 1 ready | `opensearch` | `opensearch-credentials` |
 | SeaweedFS | Deployment `seaweedfs-all-in-one`, 1 available | `seaweedfs-all-in-one` | `seaweedfs-s3-secret` |
