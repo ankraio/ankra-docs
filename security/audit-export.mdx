@@ -157,7 +157,7 @@ If your framework requires a longer trail - and most do, with ISO/IEC 27001 and 
 
 ## Forwarding to a SIEM
 
-There are two routes. For the full entries, your SIEM pulls: run a scheduled job that exports a bounded window with a service token and hands the file to your SIEM's ingestion, and keep the raw file in your evidence store as well - the SIEM is for detection, the file is for the assessor. Ankra can also send a signed summary of each entry to a webhook you run: see [Signed audit delivery](#signed-audit-delivery). The summary leaves out email addresses, IP addresses and details, so it does not replace the export.
+There are two routes. For the full entries, your SIEM pulls: run a scheduled job that exports a bounded window with a service token and hands the file to your SIEM's ingestion, and keep the raw file in your evidence store as well - the SIEM is for detection, the file is for the assessor. Ankra can also send a signed record of each change to the log, with a summary of the entry, to a webhook you run: see [Signed audit delivery](#signed-audit-delivery). The summary leaves out email addresses, IP addresses, resource names and most details, so it does not replace the export.
 
 <Steps>
   <Step title="Create a role that can only read the audit log">
@@ -212,13 +212,13 @@ The JSON document is `{"entries": [...], "truncated": false}`, newest entry firs
 
 ## Signed audit delivery
 
-Ankra can also send the audit log to a webhook you run. What it sends is a signed summary of each entry, in the order the entries were recorded, with the hashes that link one to the next. Your SIEM learns that something happened, and you can check that nothing is missing. It is not a copy of the log: a summary carries no email address, IP address, resource name or details, so keep [exporting](#exporting-for-automation) for the full entries.
+Ankra can also send the audit log to a webhook you run. What it sends is a signed record of each change to the log, in the order the changes were recorded, with the hashes that link one to the next and a summary of the entry where it still exists. Your SIEM learns that something happened, and you can check that nothing is missing. It is not a copy of the log: a summary carries no email address, IP address or resource name, and from an entry's details only `model`, `tool_name`, `intent_id`, `success` and `outcome`, so keep [exporting](#exporting-for-automation) for the full entries.
 
 ### Turn it on
 
 <Steps>
   <Step title="Connect a signed webhook">
-    Open **Security → Evidence → Export evidence → Connect a destination**, choose **Signed webhook**, and give it a **Name**, an **HTTPS endpoint** and a **Webhook signing secret** of your own. Ankra stores the secret and never shows it again. Connecting a destination needs `security.manage`.
+    Open **Security → Evidence → Export evidence → Connect a destination**, choose **Signed webhook**, and give it a **Name**, an **HTTPS endpoint** and a **Webhook signing secret** of your own. Ankra stores the secret without any spaces at its start or end, and never shows it again. Connecting a destination needs `security.manage`.
   </Step>
   <Step title="Choose it for the audit log">
     Open **Ankra AI → Settings → Security and audit**. Under **Organisation controls**, set **Signed audit delivery** to the webhook, click **Save controls** and confirm with **Apply controls**. Choosing **Off** stops delivery.
@@ -227,7 +227,7 @@ Ankra can also send the audit log to a webhook you run. What it sends is a signe
 
 Only a person signed in to the web app as themselves can read or change the setting, and their role must hold `ai.manage`, `security.manage`, `organisation.manage` and `audit.read`. The Owner and Admin roles hold all four. An API token, a service token and the CLI cannot read or change it. One webhook is chosen at a time, and only a signed webhook can be chosen.
 
-A webhook receives the chain from its first event, not from the moment you turn delivery on. Entries recorded before 14 December 2026, when the chain began, are in it only if they were changed or removed after that day.
+A webhook receives the chain from its first event, not from the moment you turn delivery on. Entries recorded before the chain began, on 14 December 2026, are in it only if they were changed or removed since.
 
 ### What a delivery carries
 
@@ -236,7 +236,7 @@ Each delivery is an HTTPS `POST` with a JSON body of at most 250 events.
 | Header | Value |
 |--------|-------|
 | `Content-Type` | `application/json` |
-| `X-Ankra-Event-Id` | The id of the delivery, the same as `event_id` in the body. A retry repeats it |
+| `X-Ankra-Event-Id` | The id of the delivery, the same as `event_id` in the body. A retry repeats it. The signature does not cover this header |
 | `X-Ankra-Event-Type` | `security.evidence`. Evidence you send to the same webhook from **Security → Evidence** carries the same value, so tell the two apart by `schema` in the body |
 | `X-Ankra-Signature` | `sha256=` followed by the HMAC-SHA256 of the exact body, in lowercase hex, keyed with your signing secret |
 
@@ -305,27 +305,27 @@ The hashes are 64 hex characters, shortened here.
 | Field | What it holds |
 |-------|---------------|
 | `schema` | `ankra.audit.evidence.v1` |
-| `event_id`, `captured_at` | The id of the delivery and when it was queued |
+| `event_id`, `captured_at` | The id of the delivery and when it was queued, an RFC 3339 time in UTC with up to nine decimals |
 | `audit.events` | The events, in order. Each has a `sequence` that rises by one, the `hash` of the event before it as `previous_hash`, its own `hash`, the entry's id as `audit_id`, the `operation` (`INSERT`, `UPDATE` or `DELETE`), the time it was recorded as `recorded_us` (microseconds since 1970, UTC) and a `payload_hash` of the full entry |
-| `summary` | `action_type` and `resource_type`, and where the entry has them `user_id`, `cluster_id`, `model`, `tool_name`, `success`, `intent_id` and `outcome`. Only the newest event of an entry that still exists has a summary |
+| `summary` | `action_type` and `resource_type`, and where the entry has them `user_id` (the id of the person in Ankra), `cluster_id`, `model`, `tool_name`, `success`, `intent_id` and `outcome`. Of these, `model`, `tool_name`, `intent_id` and `outcome` are left out when they are not one short word or id. Only the newest event of an entry that still exists has a summary |
 | `audit.more` | `true` when more events were waiting when the delivery was queued |
-| `audit.next_sequence` | The sequence of the last event the delivery covers |
-| `audit.seal` | Present when the delivery closes a UTC day: the `day`, the `sequence` and `hash` of the last event recorded before the day ended, and a `signature` |
+| `audit.next_sequence` | The sequence of the last event the delivery covers, or of the last event already delivered when `events` is empty |
+| `audit.seal` | Present when a UTC day is sealed: the `day`, the `sequence` and `hash` of the last event recorded before that day ended, a `signature`, and the id Ankra gave the webhook as `destination_id`. Days are sealed in order, one in a delivery, so a delivery can carry a seal and no events. When nothing had been recorded before that day ended, `sequence` is `0` and `hash` is 64 zeros. A day can have no seal at your webhook: a seal whose delivery was cancelled because delivery was turned off is not sent again |
 | `audit.policy` | The organisation controls of the same settings page when the delivery was queued |
 
 One entry can appear in several events. Ankra adds an `UPDATE` event when it completes an entry after writing it, for example with an outcome, and a `DELETE` event when [retention](#retention-and-why-you-export) removes it.
 
 ### Check what you receive
 
-1. Compute the HMAC-SHA256 of the raw body with your signing secret and compare it with `X-Ankra-Signature` before you parse the body. The signature covers the body only. It carries no timestamp, so drop a delivery whose `X-Ankra-Event-Id` you already hold.
+1. Compute the HMAC-SHA256 of the raw body with your signing secret and compare it with `X-Ankra-Signature` before you parse the body. The signature covers the body only. It carries no timestamp, so a delivery somebody captured can be sent to you again: keep the `event_id` of each delivery you stored, and answer `2xx` without storing one you already hold. `X-Ankra-Event-Id` repeats that id but is not signed.
 2. For each event, compute the SHA-256, in lowercase hex, of the line below and compare it with `hash`. The ids are lowercase with hyphens and the numbers are decimal.
 
    ```text
    organisation_id|sequence|previous_hash|audit_id|operation|recorded_us|payload_hash
    ```
 
-3. Check that each `sequence` is one more than the last and that each `previous_hash` is the `hash` of the event before it, across deliveries too. The first event of a chain has 64 zeros as `previous_hash`.
-4. When a delivery carries a `seal`, compute the HMAC-SHA256 of the line below with your signing secret and compare `sha256=` and its lowercase hex with `seal.signature`. Then check that `seal.hash` is the `hash` you hold for the event at `seal.sequence`.
+3. Check that each `sequence` is one more than the last and that each `previous_hash` is the `hash` of the event before it, across deliveries too. The first event of a chain has 64 zeros as `previous_hash`. A delivery can begin with events you already hold (see **At least once** below): check that their hashes are the ones you hold and continue from the first new event. A delivery can also carry no events.
+4. When a delivery carries a `seal`, compute the HMAC-SHA256 of the line below with your signing secret and compare `sha256=` and its lowercase hex with `seal.signature`. Then check that `seal.hash` is the `hash` you hold for the event at `seal.sequence`, or 64 zeros when `seal.sequence` is `0`.
 
    ```text
    ankra.audit.evidence.v1|organisation_id|seal.destination_id|seal.day|seal.sequence|seal.hash
@@ -335,17 +335,17 @@ You cannot recompute `payload_hash`: it covers the full entry, which the deliver
 
 ### Order, retries and a stopped feed
 
-- **One at a time, in order.** Ankra looks for new entries about once a minute and sends one delivery at a time to a webhook. The next leaves only after the one before was answered with a `2xx` status. Nothing bounds how long after an entry its delivery arrives.
-- **Answer on the endpoint itself.** Answer with a `2xx` status within 30 seconds, and do not redirect. The endpoint must use `https`. One that resolves to a private or loopback address is accepted when you save it and fails at every attempt.
+- **One at a time, in order.** Ankra looks for new entries about once a minute and sends one delivery at a time to a webhook. The next leaves only after the one before was answered with a `2xx` status. A long chain reaches a new webhook at no more than about 250 events a minute, and nothing bounds how long after an entry its delivery arrives.
+- **Answer on the endpoint itself.** Answer with a `2xx` status within 30 seconds, from the address you saved. Do not redirect: after a redirect, a delivery can be recorded as received without its events reaching you. The endpoint must use `https`. One that resolves to a private or loopback address is accepted when you save it and fails at every attempt.
 - **Retries.** A network error and the answers `408`, `429` and `5xx` are retried: six attempts in all, 1, 2, 4, 8 and 16 minutes apart, or later when your `Retry-After` asks for it, up to 6 hours.
 - **A stopped feed.** Any other answer that is not a `2xx`, `401`, `403` and `404` included, stops delivery at once, and so does the sixth failed attempt. A stopped feed does not start again by itself, and choosing **Off** and then the same webhook does not restart it. Connect another signed webhook and choose it: it receives the chain from its first event.
-- **At least once.** The same delivery can arrive twice, with the same `X-Ankra-Event-Id`. After you turn delivery off and on again, or choose another webhook, events you already hold can arrive in new deliveries. Keep one copy of each event by `organisation_id` and `sequence`.
+- **At least once.** The same delivery can arrive twice, with the same `event_id`. After you turn delivery off and on again, or choose another webhook, events you already hold can arrive in new deliveries. Keep one copy of each event by `organisation_id` and `sequence`. Its chain fields are the same in every copy. Its `summary` can be absent from a later copy, when a newer event of the same entry carries it or the entry was removed.
 
-Under **Audit evidence** on the same settings page, a member with `audit.read` sees where delivery stands: **Delivery confirmed**, **No delivery recorded**, **Delivery pending**, **Retrying delivery** or **Delivery problem** with its reason, and how far the chain has been delivered. The same section pages through the chain 250 events at a time, and **Export page** downloads a page as JSON.
+Under **Audit evidence** on the same settings page, a member with `audit.read` sees where delivery stands: **Delivery confirmed**, **No delivery recorded**, **Delivery pending**, **Retrying delivery** or **Delivery problem** with a word for what went wrong, and how far the chain has been delivered. The same section pages through the chain 250 events at a time, and **Export page** downloads a page as JSON.
 
 ### What the chain proves
 
-Every organisation's entries are chained, whether or not delivery is on. A change made the normal way cannot hide: a changed or removed entry adds an event of its own. The chain is kept in the same database as the log, and Ankra holds your signing secret too, so neither the chain nor a seal is proof on its own that nobody with access to Ankra's database altered the log. The copies your webhook received are that proof: a chain rewritten later no longer matches the events you hold.
+Every organisation's entries are chained from the day the chain began, whether or not delivery is on. A change made the normal way cannot hide: a changed or removed entry adds an event of its own. The chain is kept in the same database as the log, and Ankra holds your signing secret too, so neither the chain nor a seal is proof on its own that nobody with access to Ankra's database altered the log. What you can hold against a later rewrite is the copies your webhook received: a chain rewritten after delivery no longer matches the hashes you hold, in the next delivery's `previous_hash` or under **Audit evidence**. The copies cover the order, operation and time of each event, not an entry's full content, whose `payload_hash` you cannot recompute, and they cover only what had been delivered.
 
 ---
 
