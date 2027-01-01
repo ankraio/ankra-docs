@@ -18,6 +18,7 @@ Every PR runs these checks in CI (`.github/workflows/docs-ci.yml`). Run them loc
 ```bash
 pnpm run check              # all of the below
 pnpm run check:nav          # every page reachable from docs.json, no dead nav entries
+pnpm run check:operations   # CLI guide mapping, selected MCP scopes, preview caveat and portal images
 pnpm run check:frontmatter  # every page has title + description
 pnpm run check:snippets     # code blocks free of corruption patterns, YAML parses, mermaid arrows valid
 pnpm run check:api-paths    # every /api/v1 and /org path stated by hand exists on the cluster router (needs routes.json, see below)
@@ -35,6 +36,8 @@ Prose style is linted with [Vale](https://vale.sh) (`vale .`) using the rules in
 |------|----------|
 | `docs.json` | Navigation, theme, redirects, integrations |
 | `index.mdx` | Landing page |
+| `user-manual.mdx` | Task finder and numbered chapter index for the illustrated manual |
+| `reference/cli-guides.mdx` | CLI command families and their guides, checked against `scripts/cli-guide-map.json` |
 | `get-started/` | Quickstart / getting-started tutorial |
 | `concepts/` | How Ankra works (stacks, add-ons, GitOps, agent, deployment engines) |
 | `guides/` | End-to-end task guides (provision, operate, deliver) |
