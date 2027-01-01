@@ -237,13 +237,58 @@ regex, but it still carries `key` as an alternative, so it seals that same
 affinity term.
 
 The rendered chart then fails, and every GitOps sync of that cluster fails to
-decrypt with `Input string kubernetes.io/hostname does not match sops data
-format`, until the file is decrypted again.
+decrypt with `SOPS decryption failed (value_not_encrypted)`, until the file is
+decrypted again. The message does not name the value.
 
 Give the value a distinctive key name instead (`opsgenieApiKey`, `smtpPassword`),
 or seal the whole credential as its own Secret manifest. Renaming the parent
 section does not help; only the last segment decides what is matched.
 </Warning>
+
+### A Key Whose Own Name Has Dots
+
+Some keys carry dots in their own name. This is one key, not three levels:
+
+```yaml
+spec:
+  dashboards:
+    additionalConfig:
+      opensearch_security.openid.client_secret: s3cr3t   # one key, two dots in its name
+```
+
+Declare it by its name, written exactly as it is in the file:
+
+```yaml
+encrypted_paths:
+  - opensearch_security.openid.client_secret
+```
+
+The full path to the key works too:
+`spec.dashboards.additionalConfig.opensearch_security.openid.client_secret`.
+When an entry is the full path to a key, Ankra adds that key's own name to what
+it seals, in the GitOps push, in the GitOps pull request check and wherever else
+it seals or checks the file.
+
+Prefer the bare name. The `.sops.yaml` Ankra writes builds its `encrypted_regex`
+from the entries as they are written, so a `sops` run of your own seals the key
+only when the entry is the key's name.
+
+There is no quoting or escaping for a dotted name, and it needs no `glob:`
+entry. The last segment still counts as a name: either entry can also seal a key
+called `client_secret` anywhere in the same file.
+
+<CliVersion since="0.110.1" command="cluster encrypt --key a.dotted.name" />
+
+The CLI seals such a key when `--key` is its name or the full path to it, and
+leaves the keys next to it as they are:
+
+```bash
+ankra cluster encrypt manifest opensearch-cluster --key opensearch_security.openid.client_secret --cluster prod
+```
+
+An entry that is already declared is left as written. With none declared, the
+CLI records the key's name. Older versions of the CLI took the last segment,
+`client_secret`, as the key name and refused when no key had that name.
 
 ---
 
@@ -444,6 +489,16 @@ The helm-secrets plugin is automatically configured with:
     ```
 
     On the native engine the failing step's own message in the deployment view names the file and the reason.
+
+    A GitOps sync, `ankra cluster decrypt` and `ankra cluster encrypt` run SOPS on the platform. When SOPS refuses a file there, Ankra says in its own words what is wrong and what to do. It does not repeat what SOPS printed, because that text can quote a value from the file. For a file read from Git, a sync's error starts `Failed to decrypt "<file>": SOPS decryption failed (<reason>):`. For an add-on, an application or a manifest of a Stack it starts `Failed to decrypt addon values '<name>' in stack '<stack>': SOPS decryption failed (<reason>):`, with `application '<name>'` or `manifest '<name>'` in place of the add-on. Either way it then says what is wrong and what to do. The reasons you are most likely to meet:
+
+    - `key_not_usable`: the SOPS key in use does not open this file. Encrypt it again for the organisation's current public key.
+    - `mac_mismatch`: the encrypted file was changed outside SOPS and its checksum no longer matches. Restore the last working version or encrypt it again.
+    - `value_not_encrypted`: a value under an encrypted path is stored in plain text. Remove it, decrypt the file, add it back and encrypt the file; if it reached Git, replace the secret. When the value is a chart's own field and not a secret, see **A Chart Field Was Encrypted That Should Not Have Been** below.
+    - `malformed_document`: the file or its SOPS metadata is not valid YAML or JSON. Correct it or restore the last working version.
+    - `metadata_unclear`: the file's SOPS metadata is not in the form SOPS writes. Restore the last working version or encrypt the file again.
+
+    `ankra cluster decrypt` and `ankra cluster encrypt` end their error with the same explanation, without the name of the reason.
   </Accordion>
   <Accordion title="Cluster Not Decrypting Encrypted Values">
     On the native engine the agent decrypts on its own and needs nothing installed in the cluster, so check the first entry above instead.
@@ -463,7 +518,7 @@ The helm-secrets plugin is automatically configured with:
     Name a top-level key directly, or use dot notation to locate a nested one. Either way the entry names a key, and every key of that name in the document is sealed - see [What an Entry Actually Matches](#what-an-entry-actually-matches).
   </Accordion>
   <Accordion title="A Chart Field Was Encrypted That Should Not Have Been">
-    An entry seals every key of that name at every depth, so an entry named after a structural field (`key`, `name`, `path`, `value`, `type`, `host`, `port`, `operator`) also seals the chart's own fields. Check dotted entries by their **last segment**: `tls.key` and `metadata.name` are the same hazard as a bare `key` or `name`. The symptom is a render or sync failure naming a value that was never a secret, such as `Input string kubernetes.io/hostname does not match sops data format`.
+    An entry seals every key of that name at every depth, so an entry named after a structural field (`key`, `name`, `path`, `value`, `type`, `host`, `port`, `operator`) also seals the chart's own fields. Check dotted entries by their **last segment**: `tls.key` and `metadata.name` are the same hazard as a bare `key` or `name`. The symptom is a render or sync failure over a value that was never a secret. A GitOps sync reads `SOPS decryption failed (value_not_encrypted)`: a value under an encrypted path is stored in plain text. The message does not name the value, so look for a structural field among the keys that your entries match.
 
     Decrypt the file, remove the over-broad entry from `encrypted_paths`, give the secret a distinctive key name, and re-encrypt. See [What an Entry Actually Matches](#what-an-entry-actually-matches).
 
@@ -522,7 +577,8 @@ A new organisation key, one whose public key starts with `age1pq1`, is a hybrid 
 
 - The public key starts with `age1pq1` and is 1,959 characters long. The private key, which Ankra keeps and never shows, starts with `AGE-SECRET-KEY-PQ-1`.
 - `ankra cluster encrypt` seals on Ankra and needs nothing on your machine. To seal with your own `sops` against the public key, use sops 3.12.0 or later.
-- The Ankra agent decrypts with sops 3.13, above that minimum, and so does ArgoCD's repo-server, which takes its `sops` from the agent image through helm-secrets.
+- The Ankra agent decrypts with sops 3.13, above that minimum, from version 2.0.380, and so does ArgoCD's repo-server, which takes its `sops` from the agent image through helm-secrets.
+- While one of your clusters has an older agent, Ankra makes an X25519 key instead, which that agent can read. A cluster that is offline or stopped counts, because it comes back with the agent it had. If your organisation already has a post-quantum key, a cluster with an older agent cannot deploy sealed values until you [upgrade its agent](/platform/cluster-settings#agent).
 
 An organisation whose public key does not start with `age1pq1` has an X25519 key and keeps it for now. Ankra cannot yet move an existing organisation to a post-quantum key: every value already sealed has to be sealed again first, which a [key rotation](#key-rotation) does not do today. When that move comes, values sealed under the old key will still be in your Git history, so rotate the credentials those values hold once the organisation has moved.
 
