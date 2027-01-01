@@ -85,9 +85,27 @@ An Application that [declares its own registry](/concepts/applications#using-you
 
 Ankra does not write the login secrets for a registry you operate unless you hand it robot management there: the robots are yours to administer, and overwriting a push robot with the credential Ankra holds would deny every later build. Publish readiness reports whether the named secrets exist. Name an `admin_credential_name` on the declaration to have Ankra mint a push robot for the application on your registry and write that into the secrets, or opt in with `manage_actions_secrets: true` to have it write the declared credential.
 
+## The release in the container
+
+Every Deployment Ankra generates gives its container one environment variable before any of yours, `ANKRA_RELEASE`, carrying the same `${{ ankra.image_tag }}` token as the image line, so the deploy fills both with the tag it runs:
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+        - name: <component>
+          image: <repository>:${{ ankra.image_tag }}
+          env:
+            - name: ANKRA_RELEASE
+              value: "${{ ankra.image_tag }}"
+```
+
+Your code can read it to say which release it runs, in a footer or a health route, without asking the platform, and your own variables can refer to it as `$(ANKRA_RELEASE)`. The name belongs to Ankra: a variable or secret of your own called `ANKRA_RELEASE` is not written into the generated Deployment, because a value fixed at setup would name the release that was set up, not the one running. Ankra has written it into every Deployment it has generated since 26 October 2026. A Deployment generated before then does not carry it; add the same entry to that Deployment under `.ankra/manifests/` and the deploy fills it the same way.
+
 ## Registry storage
 
-Every project on your organisation's Ankra registry has a storage limit, **50 GiB by default**, and a full project refuses every image push, so builds stop publishing. The limit is per registry project: an [extra project](/reference/cli/registry#ankra-registry-projects) has the same limit as your own. A build whose image a full project refuses fails at its push with nothing wrong about the build itself; free space (it comes back at the weekly garbage collection, see below) or ask for more storage, then re-run the pipeline.
+Every project on your organisation's Ankra registry has a storage limit, **50 GiB by default**, and a full project refuses every image push, so builds stop publishing. The limit is per registry project: an [extra project](/reference/cli/registry#ankra-registry-projects) has the same limit as your own. A build whose image a full project refuses fails at its push with nothing wrong about the build itself; [free space](#what-a-cleanup-removed) or ask for more storage, then re-run the pipeline.
 
 Read how full the registry is under **Build & delivery → Registry storage** (`/next/organisation/registry-storage`), which also lists the repositories that take the space, or from the CLI:
 
@@ -102,7 +120,7 @@ The `ankra-ci/` repositories hold the images Ankra builds and scans in CI, one p
 
 ### Image retention
 
-The registry does not keep every image forever. A retention policy runs once a day: an image is kept while it was pushed within the policy's days, and the newest tagged images of every repository are kept whatever their age. The platform default keeps images pushed in the last **30 days** and the **3 newest** of each repository. Everything else is deleted at the daily run, and the space comes back at the registry's garbage collection, weekly on Sunday 03:00 UTC, so the usage figure drops then rather than at once.
+The registry does not keep every image forever. A retention policy runs once a day: an image is kept while it was pushed within the policy's days, and the newest tagged images of every repository are kept whatever their age. The platform default keeps images pushed in the last **30 days** and the **3 newest** of each repository. Everything else is deleted at the daily run, and stops counting against the storage limit when that run finishes.
 
 The policy is yours to set, for the whole organisation and per repository pattern - typically a short one for CI build images, which every pipeline run adds to:
 
@@ -124,7 +142,39 @@ Two consequences worth planning for:
 - A rollback can only reach a version that is still in the registry: one of the newest kept, one pushed within the policy's days, or, under a policy you set, one pulled in the last 7 days.
 - A workload still running an image older than that keeps running, because the image is cached on its node, but it cannot be rescheduled onto a fresh node once the image is gone. Redeploy long-lived workloads from a recent build.
 
+### What a cleanup removed
+
+**Clean up now**, on the **Registry storage** page and in an application's **Settings** → **Registry**, runs the policy without waiting for the daily time. The page follows the cleanup and says how many images it removed and kept. **Cleanup** in the page's summary shows the latest one, the daily run included. The CLI has the same two:
+
+<CliVersion since="0.130.0" />
+
+```bash
+ankra registry storage retention run --wait   # start a cleanup and wait for its numbers
+ankra registry storage retention status       # the latest cleanup of each registry project
+```
+
+A cleanup that removes nothing has not failed: every image is still covered by the policy, by a rule, or by the protection for images pulled in the last 7 days. Keep images for a shorter time and run it again. When the registry could not be read, the page and the CLI say that the result is not known, and never that nothing was removed.
+
 Changing or running retention needs `credentials.write`. A registry you operate yourself is never touched: retention there is yours to configure.
+
+### Buy more storage
+
+Buy storage in blocks from **Buy more storage** on the **Registry storage** page, or with `ankra registry storage buy --blocks <n>`. Each block adds its size to the limit of every registry project at once. `--blocks` is the number of blocks to hold, not to add: 0 stops paying for extra storage, and lowering it below what the registry already holds is refused, so free space first. Buying needs `billing.manage`. Beyond the self-serve maximum, ask for more storage as below.
+
+How you pay follows how your organisation pays Ankra:
+
+- **On an invoice**, storage is billed monthly, prorated by day.
+- **From prepaid credit**, its monthly price is taken from your [credit](/platform/billing#credit) hour by hour. You need a saved payment method, and enough credit left to spend for one month of all the blocks you will hold. Ankra Cloud usage that has not been taken from your credit yet counts as spent. While your credit is on hold, for example during a payment dispute, you cannot buy.
+
+If your credit runs out, Ankra emails you before anything changes. The extra storage is paused 48 hours after the credit ran out, and never sooner than 24 hours after that email. While it is paused:
+
+- Image pushes above your included limit are refused.
+- No images are deleted, and you can still pull and delete images.
+- The extra storage costs nothing.
+
+It comes back within minutes once there is credit to spend. The hours you held it after your credit ran out are still charged, so add enough to cover those too. To give paused storage up instead, choose 0 blocks on the page, or run `ankra registry storage buy --blocks 0` with `ankra` v0.131.0 or later. Earlier versions answer that nothing changed, and the storage comes back with your credit.
+
+A hold on your credit pauses the extra storage in the same way. Adding credit does not end a hold, so contact support. The **Registry storage** page, and `ankra registry storage` from v0.131.0, say why your storage is paused, or when it will be.
 
 ### Ask for more storage
 
