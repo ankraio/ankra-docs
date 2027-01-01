@@ -1,13 +1,13 @@
 ---
 title: Change a Managed OpenSearch Service
-description: Resize a running managed OpenSearch service or grow its storage, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, and change its passwords.
+description: Resize a running managed OpenSearch service or grow its storage, change its settings, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, and change its passwords.
 ---
 
-A managed OpenSearch service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `opensearch` package. From package 1.5.0 its passwords can be changed and your applications connect as `app`, a user they share, instead of as the administrator. With a configured backup vault, a 1.5.0 service can also be backed up.
+A managed OpenSearch service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `opensearch` package. From package 1.5.0 its passwords can be changed and your applications connect as `app`, a user they share, instead of as the administrator. With a configured backup vault, a 1.5.0 service can also be backed up. From package 1.6.0 [OpenSearch's own settings](#change-its-settings) can be changed.
 
 A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its indices.
 
-Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and also through the CLI for a [resize](/reference/cli/services#ankra-services-reconfigure), from 0.109.0, and a [password change](/reference/cli/services#ankra-services-rotate-credential), from 0.108.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its passwords, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its passwords changed. For OpenSearch `rollback` reads false, because no move to another OpenSearch release can be rolled back; the [rollback below](#roll-back-an-upgrade-whose-roll-failed), from 1.5.0 to 1.4.0, which run the same release, is reviewed all the same. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and also through the CLI for a [resize](/reference/cli/services#ankra-services-reconfigure), from 0.109.0, and a [password change](/reference/cli/services#ankra-services-rotate-credential), from 0.108.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, changes its settings, upgrades it and changes its passwords, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its passwords changed. For OpenSearch `rollback` reads false, because no move to another OpenSearch release can be rolled back; the [rollback below](#roll-back-an-upgrade-whose-roll-failed), from 1.5.0 to 1.4.0, which run the same release, is reviewed all the same. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
 ---
 
@@ -84,9 +84,56 @@ An in-place restore of a restore point taken before the storage grew, or a deplo
 
 ---
 
+## Change its settings
+
+From package `opensearch` 1.6.0, six settings of OpenSearch itself can be changed on a running service. A service on an older version has none to change until you [upgrade it](#upgrade-the-service), and the upgrade leaves each at the value it ran with.
+
+| Setting | Values | Default | What it changes |
+|---------|--------|---------|-----------------|
+| `destructive_requires_name` | `true`, `false` | `false` | Whether every index to delete or close has to be named. With `false`, one request can delete every index a pattern such as `logs-*` or `_all` matches. |
+| `auto_create_index` | `true`, `.*` | `true` | Whether a write to an index that does not exist creates it. `.*` creates only names that start with a dot, which OpenSearch and its tools use themselves. |
+| `max_shards_per_node` | 100 to 10000 | 1000 | How many shards the service may hold. Every shard uses some of the Java heap. |
+| `max_buckets` | 1000 to 1000000 | 65535 | How many buckets the aggregations of one search may make. More use more memory. |
+| `max_clause_count` | 256 to 65536 | 1024 | How many clauses one query may have, such as the values in a long list of filters. |
+| `max_request_mib` | 1 to 1024 MiB | 100 | The largest request OpenSearch takes, a bulk write among them. At most a quarter of the service's memory. |
+
+Every change restarts the single OpenSearch node once, as a change of CPU or memory does. The review says what each change does before you confirm it.
+
+**Set `destructive_requires_name` to `true` to keep a pattern from deleting your indices.** A script or a tool that deletes old indices by a pattern then stops working, and has to name them.
+
+With `auto_create_index` at `.*`, a misspelled index name fails instead of creating a new index. A log shipper that starts a new index every day then has to create it first.
+
+A review that asks for a `max_request_mib` the Java heap cannot hold is refused. The refusal says how much memory it needs, and a larger `memory_mib` can go into the same review.
+
+<Tabs>
+  <Tab title="Web app">
+    Open **Managed services**, choose the service under **My services** and open **Settings** in its menu. **OpenSearch settings** lists each setting with the value it has, its default and what it does. Choose the new values and select **Review the change**. A new size you have chosen goes into the same review, and the service restarts once for both.
+  </Tab>
+  <Tab title="API">
+    `GET /org/service-admission/instances/<instance-id>/settings` lists the settings with the values each takes. [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the ones to change in `settings`, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) as for a resize:
+
+    ```bash
+    curl https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/settings \
+      -H "Authorization: Bearer <your-token>"
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "settings": {"destructive_requires_name": "true"}}'
+    ```
+
+    `null` returns a setting to its default, and one you leave out keeps its value. Add `parameters` to resize in the same review. The plan's `settings` lists each one that moves with its old and new value.
+  </Tab>
+  <Tab title="MCP">
+    `get_service_settings` lists the settings. `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `settings` to change returns the review, and `confirm_service_reconfiguration` applies it.
+  </Tab>
+</Tabs>
+
+---
+
 ## Upgrade the service
 
-An upgrade moves the service to a newer version of the `opensearch` package. Package 1.5.0 runs OpenSearch 3.9.0, the release version 1.4.0 ran, from an image pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+An upgrade moves the service to a newer version of the `opensearch` package. Packages 1.5.0 and 1.6.0 run OpenSearch 3.9.0, the release version 1.4.0 ran, from an image pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
 
 How far an upgrade may move OpenSearch:
 
