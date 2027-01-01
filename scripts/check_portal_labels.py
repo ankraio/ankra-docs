@@ -14,9 +14,8 @@ it; regenerate it when the portal changes:
     git -C ../ankra-frontend fetch origin
     python3 scripts/gen_portal_inventory.py --frontend-repo ../ankra-frontend
 
-What is read: every hand-written .mdx page (reference/cli, changelog.mdx and
-integrations/ankra-cli-changelog.mdx are records, not instructions), outside
-code fences:
+What is read: every hand-written .mdx page (reference/cli and changelog.mdx are
+records, not instructions), outside code fences:
 
   menu paths  bold labels joined by an arrow, **A** → **B** → **C**, or one
               bold span holding the arrows, **A → B → C**. The arrow is →,
@@ -72,7 +71,7 @@ ALLOWLIST_PATH = os.path.join(ROOT, "scripts", "portal-labels-allowlist.json")
 BASELINE_PATH = os.path.join(ROOT, "scripts", "portal-labels-baseline.json")
 SKIPPED_DIRECTORIES = {"node_modules", ".git", ".claude", ".vale", ".mr-worktrees"}
 GENERATED_DIRECTORY = os.path.join("reference", "cli")
-GENERATED_PAGES = {"changelog.mdx", os.path.join("integrations", "ankra-cli-changelog.mdx")}
+GENERATED_PAGES = {"changelog.mdx"}
 REGENERATE = "python3 scripts/gen_portal_inventory.py --frontend-repo <ankra-frontend checkout> (git fetch it first)"
 # The inventory is a copy, so it ages. Past this many days the run says so: a label the portal gained since
 # the copy was taken fails here although the page is right. A warning, and a failure under --strict.
