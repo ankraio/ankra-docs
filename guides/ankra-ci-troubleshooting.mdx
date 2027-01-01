@@ -55,6 +55,23 @@ With no flag it covers every repository you can see over 24 hours; `--applicatio
 
 With an API token, the same answer is `GET /api/v1/org/pipelines/outcomes?window=24h` for the organisation and `GET /api/v1/org/pipeline-repositories/{repository_id}/pipeline-outcomes` for one repository. Both need `pipelines.read`.
 
+## Find the stage that decides how long runs take
+
+For one repository, `ankra pipeline outcomes --repository <repository-id>` adds a `Holdup:` line when one stage decides how long its runs take. It reads the newest 200 successful runs of the last 7 days, whatever `--window` says, though the command prints the line only when a run finished in the window you asked for (24 hours by default; use `--window 7d` for a repository with no run today). It works out, for each run, how much sooner it would have ended without each stage: when the next slowest path finishes, with every step that waited on that stage moved up. That is not always the longest step. A step that runs without a container, such as a build on Ankra's builders or a gate, counts with the time it took; a skipped step takes no time, and what waited on it waits on whatever it waited on.
+
+A stage is named only when it ran in at least 20 of those runs, was on the slowest path in at least half of them, would end them at least 30 seconds and 15% sooner, and saves at least 1.5 times as much as the next stage. Where it can tell, the line also says what holds that stage back and, where you can make one in `.ankra/pipeline.yaml`, the change to make:
+
+| What holds the stage back | The change |
+| --- | --- |
+| It waits at least as long as it works: for a slot, room on a node, its workspace volume or its image | Nothing in the pipeline file. On capacity Ankra runs (a hosted step, Ankra's builders, or a gate or publish Ankra settles) the wait is on Ankra's side; on your own CI cluster, more capacity there shortens it. |
+| Its CPU limit: throttled at the limit `resources.cpu` sets for at least 10% of the time it wants CPU (95th percentile) | Raise `resources.cpu` to the whole cores the line names and keep `resources.cpu_request`, so it uses idle cores without reserving more of the node. |
+| Its memory: a process was killed for memory (reaching the limit alone is often page cache, so it does not count) | Raise `resources.memory` to the size the line names, half as much again, rounded up to a whole GiB. |
+| Its own work, in a `run` stage | Split it into legs with a `matrix`. |
+
+CPU and memory changes are named only for a stage that runs in a container in a CI cluster, and a `matrix` only for a `run` stage. A stage there is nothing to change for, such as a build on Ankra's builders that works more than it waits, is named with no change. Runs in which the stage needed a second attempt count for how much sooner they would end, but not for how long it waited and worked: the time of the first attempt is neither.
+
+With too few runs, no stage that clearly decides, or a read that failed, there is no line. In `-o json`, in the API answer for one repository and in the MCP tool `get_pipeline_outcomes` for one repository, `holdup.standing` says which: `found`, `too_few_runs`, `no_clear_stage` or `unknown`.
+
 ## A push or pull request started no run
 
 Work down this list - each line is a reason Ankra records for an event that did not start a run.
@@ -97,6 +114,12 @@ An application created from the portal by a person with pipeline management acce
 The steps still run, but the check stays in progress until a person approves. An AI agent or a service token cannot approve.
 
 A stage that uses a service, such as a test stage with a database, cannot run without it. A push with such a stage is skipped until the services are approved, and the run says so: `Service "postgres" is waiting for an administrator to approve the protected section services, and stage "test-backend" uses it, so no run can start until then.` The approval starts a new run, which takes over the same check. On Bitbucket Cloud, a push that waits like this posts no build status; the run page and the pull request's own run say what it waits for.
+
+<Frame caption="Example portal with demonstration data">
+  <img src="/images/operations/authority.png" alt="Review a pipeline authority change" />
+</Frame>
+
+Check the repository and commit in the side panel. Compare changed and removed settings before approving future runs.
 
 Approve once:
 
@@ -142,11 +165,18 @@ The run page and `ankra pipeline get` say why a step is waiting. The common reas
 | `no_node_group_fits`, `stage_exceeds_node_size` | No node is big enough for what the stage asks for. Lower its `resources`, or add a node group with bigger nodes. |
 | `provider_quota_exceeded` | Your cloud provider refused a new node for a quota. Raise the quota with the provider. |
 | `provider_server_type_unavailable` | Your cloud provider no longer sells the node group's server type in its location. Move the group to a type the location sells. |
-| `image_pull_auth`, `image_pull_failed` | The cluster cannot pull the step's image. Check the name and tag, and that the registry is reachable. For a private image, see [Private images](/guides/ankra-pipelines#private-images). |
+| `image_pull_auth`, `image_pull_failed` | The cluster cannot pull the step's image. Check the name and tag, and that the registry is reachable. For a private image, see [Private images](/guides/ankra-pipelines#private-images). For a pull refused for too many pulls, see [The registry refused the image for too many pulls](#the-registry-refused-the-image-for-too-many-pulls). |
 
 `ankra pipeline validate` warns about a stage that is too large before anything runs, when your pipelines run on one cluster that cannot add nodes, such as a playground: `stage "test-backend" asks for 1.5 CPU and 5Gi memory together with its services`, and what the largest node offers. A stage's request and its services' requests are added together, because they share one pod.
 
 A step that never starts is eventually concluded with a message pointing at the cluster's agent and its worker count, so a run never stays open forever. [Diagnosis codes](/guides/ankra-pipelines#diagnosis-codes) lists every code.
+
+### The registry refused the image for too many pulls
+
+A registry can refuse a pull for a limit on how many it serves, with HTTP 429. Docker Hub limits pulls made without signing in and counts them per public address, which nodes can share: a scale-out of many fresh nodes behind one address, each pulling the same images at once, can reach it. The step then says which registry refused, on which node, and whose image it was:
+
+- **Ankra's image** (its pipeline helper, checkout, scanner or image builder): nothing in your pipeline needs to change. Ankra pulls these images from its own registry, the one the agent comes from, and a node that cannot pull one from there pulls the same image from Docker Hub, so a cluster needs to reach one of the two. To pull the helper image from a registry of your own instead, set the chart value [`ci_helper_image`](/reference/agent-helm-values#pipelines).
+- **Your pipeline's image** (a step's `image:` or a service): a retry soon after is likely to meet the same limit. Copy the image into your organisation's registry once and use it from there (see [Private images](/guides/ankra-pipelines#private-images)), or use a mirror of your own.
 
 ## The step cannot reach the network
 

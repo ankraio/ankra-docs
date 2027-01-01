@@ -68,8 +68,8 @@ automatic rollback then starts a fresh wait with the same budget, so a failing
 update can occupy twice the configured timeout before the step reports.
 
 The agent waits second, watching the rendered resources after Helm returns. If
-that wait expires, the agent rolls the release back to its previous revision -
-or uninstalls it, when the update was the add-on's first install.
+that wait expires, the agent rolls the release back to the last revision that
+deployed - or uninstalls it, when the update was the add-on's first install.
 
 Two add-on settings switch both behaviours off: `rollback_on_failure: false`
 and `keep_failed_resources_for_debug: true`. With either set, Helm applies the
@@ -90,10 +90,53 @@ update and deleting the Pods afterwards. In the second case the step still
 reports a rollout timeout, but the new revision stays applied.
 </Warning>
 
-If the agent stops while a rollback is running, the release can be left in
-`pending-rollback`, which blocks every later Helm operation on it. Clearing that
-by hand is not necessary: the next update of the add-on recovers the release
-before retrying, and so does the reconcile sweep below.
+### When the agent stops during an update
+
+If the agent stops while an update or a rollback is running, the release can be
+left in `pending-upgrade` or `pending-rollback`, which blocks every later Helm
+operation on it. Clearing that by hand is not necessary: the next deployment of
+the add-on recovers the release, and the reconcile sweep below asks for one when
+it finds a release in that state.
+
+From agent 2.1.1465, the add-on then goes straight on to the version it was
+asked for. The interrupted revision is marked `failed` in the release's history,
+and the previous version is not deployed in between. An earlier agent first
+rolls the release back to its previous revision, so the previous version runs
+for a short time before the update is tried again.
+
+If the update that follows does not become healthy, the release goes back to the
+last revision that deployed, not to the interrupted one.
+
+### Removed fields that stay live
+
+Kubernetes removes a field you drop from a chart or its values only when nothing
+else has set the same field. If something else has, such as a manual
+`kubectl edit`, the field stays on the cluster although the update succeeds.
+
+When an update leaves such fields behind, the step **Check for removed fields
+that are still live** appears on it and names each field and what keeps it. It
+lists paths, never values, and Ankra removes nothing: a field on the list may be
+in use. If you no longer need it,
+remove it from the live object.
+
+Add-ons you moved from ArgoCD start with every field set twice, once by ArgoCD
+and once by Helm. Ankra releases ArgoCD's half when the add-on moves, or on its
+next update if it moved earlier, so a container or environment variable you
+remove afterwards leaves the cluster. ArgoCD's half stays on:
+
+- the replica count, so turning on autoscaling does not reset the workload to
+  one replica
+- fields your `ignoreDifferences` cover
+- objects another ArgoCD `Application` still manages
+
+<Note>
+Kubernetes refuses to remove some fields from a live object, such as a
+StatefulSet's `serviceName`. On an add-on you moved from ArgoCD, dropping one
+used to succeed and change nothing. The update now fails, as it does on any
+other add-on. Put the field back, or recreate the object.
+</Note>
+
+This needs cluster agent 2.1.1457 or later.
 
 ## Reconcile loop
 
@@ -112,9 +155,11 @@ paused for six hours rather than fighting whatever keeps changing the resource.
 
 Each sweep:
 
-1. Recovers any release stuck in `pending-*` for more than 10 minutes:
-   first attempts a fresh `helm upgrade --install --atomic`; if that fails,
-   rolls back to the last `deployed` revision.
+1. Finds a release stuck in `pending-*` for more than 10 minutes and asks Ankra
+   to deploy the add-on again, which
+   [recovers it](#when-the-agent-stops-during-an-update). When Ankra cannot take
+   the request, the next sweep asks again. An agent before 2.1.1465 rolls
+   the release back to its last `deployed` revision instead.
 2. Detects drift against `helm get manifest` (live resources fetched in
    parallel; Helm-injected metadata stripped from both sides before diff).
 3. If drift is detected and `sync_policy.self_heal=true`, marks the addon for
@@ -124,10 +169,21 @@ Each sweep:
 
 ## Sync windows
 
-Set `settings.sync_window.enabled=true` on the addon and provide a 5-field cron
-expression and duration. The agent will only run `create`/`update`/`self-heal`
-operations inside the configured window. Outside the window, jobs return
-immediately as `cancelled` with an "outside_sync_window" task message.
+In the Stack or Stack profile editor, select **Restrict sync to a schedule**.
+Enter a five-field cron expression and check the duration and time zone before saving.
+A new window starts with `1h` and `UTC`. For example, `0 8 * * *` with these settings
+opens the window every day at 08:00 UTC for one hour.
+
+In YAML, set `settings.sync_window.enabled` to `true` and specify `schedule`,
+`duration` (for example, `30m`) and `timezone`. Older definitions can have an
+empty duration. Editing another field leaves that duration unset.
+
+For native releases, a missing time zone means UTC. A missing schedule leaves
+sync unrestricted. A schedule with no duration opens only through the first
+59 seconds after each scheduled time. Enter an explicit positive duration to
+avoid relying on this fallback. Outside the window the agent cancels create
+and update jobs with the message `outside_sync_window`. Drift detection
+continues while self-healing and pruning wait for the window.
 
 ## What Ankra never takes over
 
