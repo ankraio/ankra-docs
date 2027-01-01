@@ -1,18 +1,19 @@
 ---
 title: Change a Managed Valkey Service
-description: Resize a running Valkey service or grow its storage, upgrade it to a newer version of its package, roll back an upgrade whose roll failed, and rotate the password its applications connect with, each through a review you confirm.
+description: Resize a running Valkey service or grow its storage, change its settings, upgrade it to a newer version of its package, roll back an upgrade whose roll failed, and rotate the password its applications connect with, each through a review you confirm.
 ---
 
-A managed Valkey service that Ankra runs in your cluster can change after setup in four ways:
+A managed Valkey service that Ankra runs in your cluster can change after setup in five ways:
 
 - **Resize** it: more or fewer read replicas, more storage, other CPU, or more memory.
+- **Change its settings**, such as what happens when its memory is full, from package 1.6.0.
 - **Upgrade** it to a newer version of its package.
 - **Roll back** an upgrade whose roll failed, to the version the service ran before.
 - **Rotate its credential**, the password of the user `app` that applications connect with.
 
 Each change takes two steps. Preparing it stores a review that says what will happen to the running cache, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name and its data. A resize or an upgrade also keeps its credentials and its address; a rotation changes the password, so each connected application cannot connect until its next deploy.
 
-All of them are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI can rotate the credential, and from version 0.109.0 resizes the service with `ankra services reconfigure`. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and rotates its password, each through the same review. It has no button for rolling back yet. A service's `capabilities` say which of them it can do.
+All of them are available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI can rotate the credential, and from version 0.109.0 resizes the service with `ankra services reconfigure`. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, changes its settings, upgrades it and rotates its password, each through the same review. It has no button for rolling back yet. A service's `capabilities` say which of them it can do.
 
 ---
 
@@ -118,6 +119,48 @@ The same review also creates the StatefulSet again when it is gone while the ser
 A review of any other change puts a smaller StatefulSet back as well, because Kubernetes would refuse that change's deployment otherwise. So after a resize that no node had room for, a review that asks for less CPU or memory is enough.
 
 Both need a deployment of the service that is still waiting to run, and a refused deployment leaves one. When none is waiting, a review that only asks for the same size is refused, because nothing would create the StatefulSet again. Ask for the same `storage_gib` and change another setting in the same review, such as `cpu_millicores`: that review deploys the service itself. Or ask for a larger size, as the refusal says. At 100 GiB, the largest size, change another setting.
+
+## Change its settings
+
+From package `valkey` 1.6.0, five settings of Valkey itself can be changed on a running service. A service on an older version has none to change until you [upgrade it](#upgrade-the-service), and the upgrade leaves each at the value it ran with.
+
+| Setting | Values | Default | What it changes |
+|---------|--------|---------|-----------------|
+| `maxmemory_policy` | `allkeys-lru`, `allkeys-lfu`, `allkeys-random`, `volatile-lru`, `volatile-lfu`, `volatile-random`, `volatile-ttl`, `noeviction` | `allkeys-lru` | What happens when the memory for data is full and a write needs room. |
+| `notify_keyspace_events` | `none`, or Valkey's own letters, such as `Ex` or `KEA` | `none` | Which changes of keys Valkey publishes to subscribers. |
+| `maxclients` | 100 to 65000 | 10000 | How many clients may be connected to each pod at once. |
+| `idle_timeout_seconds` | 0 to 604800 | 0 | How long a client may stay connected without sending a command. 0 never closes a connection. |
+| `active_defrag` | `enabled`, `disabled` | `disabled` | Whether Valkey gives back memory lost between keys while it runs. It uses some CPU. |
+
+Every change restarts each pod once, the primary last, as a change of CPU or memory does. The review says what each change does before you confirm it.
+
+**Choose `noeviction` for data that must not disappear**, such as a job queue. Valkey then removes nothing when its memory is full: writes fail until there is room, and reads keep working. The `volatile-` policies remove only keys with an expiry, so writes fail when none of those are left.
+
+<Tabs>
+  <Tab title="Web app">
+    Open **Managed services**, choose the service under **My services** and open **Settings** in its menu. **Valkey settings** lists each setting with the value it has, its default and what it does. Choose the new values and select **Review the change**. A new size you have chosen goes into the same review, and the service restarts once for both.
+  </Tab>
+  <Tab title="API">
+    `GET /org/service-admission/instances/<instance-id>/settings` lists the settings with the values each takes. [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the ones to change in `settings`, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) as for a resize:
+
+    ```bash
+    curl https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/settings \
+      -H "Authorization: Bearer <your-token>"
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "settings": {"maxmemory_policy": "noeviction"}}'
+    ```
+
+    `null` returns a setting to its default, and one you leave out keeps its value. Add `parameters` to resize in the same review. The plan's `settings` lists each one that moves with its old and new value.
+  </Tab>
+  <Tab title="MCP">
+    `get_service_settings` lists the settings. `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `settings` to change returns the review, and `confirm_service_reconfiguration` applies it.
+  </Tab>
+</Tabs>
+
+---
 
 ## Upgrade the service
 
