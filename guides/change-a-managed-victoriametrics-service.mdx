@@ -3,11 +3,11 @@ title: Change a Managed VictoriaMetrics Service
 description: Resize a running managed VictoriaMetrics service or grow its storage, change its retention, upgrade it, roll back an upgrade whose roll failed, change its password, and back it up.
 ---
 
-A managed VictoriaMetrics service that Ankra runs in your cluster can change after setup: its retention, CPU and memory can be changed and its storage grown, it can be upgraded to a newer version of the `victoria-metrics` package, and its password can be changed. From package 1.3.0 it is also backed up, and its admin endpoints answer to no application.
+A managed VictoriaMetrics service that Ankra runs in your cluster can change after setup: its retention, CPU and memory can be changed and its storage grown, it can be upgraded to a newer version of the `victoria-metrics` package, and its password can be changed. From package 1.3.0 it is also backed up, and its admin endpoints answer to no application. From package 1.4.0 [VictoriaMetrics's own settings](#change-its-settings) can be changed.
 
 A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name and its connections, and its samples, except those a shorter retention deletes. A resize and an upgrade keep its credentials too; a password change replaces the password of the `metrics` user, as [Change the password](#change-the-password) describes.
 
-Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI changes its password from version 0.108.0 and resizes it from version 0.109.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and rotates its password, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its password changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation. The Ankra CLI changes its password from version 0.108.0 and resizes it from version 0.109.0. In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, changes its settings, upgrades it and rotates its password, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its password changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
 ---
 
@@ -84,9 +84,59 @@ In all three cases, ask for the `storage_gib` the service already has. Instead o
 
 ---
 
+## Change its settings
+
+From package `victoria-metrics` 1.4.0, seven settings of VictoriaMetrics itself can be changed on a running service. A service on an older version has none to change until you [upgrade it](#upgrade-the-service), and the upgrade leaves each at the value it ran with.
+
+| Setting | Values | Default | What it changes |
+|---------|--------|---------|-----------------|
+| `flush_interval` | `1s`, `5s`, `30s` | `5s` | How often the newest samples are written to the disk. See [What a crash can lose](#what-a-crash-can-lose). |
+| `max_query_seconds` | 1 to 3600 seconds | 30 | How long a query may run before VictoriaMetrics stops it and answers with an error. |
+| `deduplication_seconds` | 0 to 3600 seconds | 0 | Keeps one sample of each series for every this many seconds. 0 keeps every sample. |
+| `latency_offset_seconds` | 0 to 300 seconds | 30 | How much of the newest data a query leaves out, because some of it may still be on its way. |
+| `max_labels_per_series` | 10 to 250 | 40 | How many labels a series may have. Samples of a series with more are dropped. |
+| `max_hourly_series` | 0 to 10000000 | 0 | How many different series may be written in an hour. 0 sets no limit. |
+| `max_daily_series` | 0 to 10000000 | 0 | How many different series may be written in a day. 0 sets no limit. |
+
+Every change restarts the server once, as a resize does. The review says what each change does before you confirm it.
+
+**Set `deduplication_seconds` to your scrape interval when two scrapers send the same metrics.** It applies to the samples already stored too: the ones left out are deleted for good over time, and setting it back to 0 does not bring them back.
+
+`max_hourly_series` and `max_daily_series` protect the service when a label suddenly takes a new value with every request. Samples of the series past the limit are dropped until the next hour or day, and VictoriaMetrics still answers the sender that all is well.
+
+<Tabs>
+  <Tab title="Web app">
+    Open **Managed services**, choose the service under **My services** and open **Settings** in its menu. **VictoriaMetrics settings** lists each setting with the value it has, its default and what it does. Choose the new values and select **Review the change**. A new size you have chosen goes into the same review, and the service restarts once for both.
+  </Tab>
+  <Tab title="API">
+    `GET /org/service-admission/instances/<instance-id>/settings` lists the settings with the values each takes. [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the ones to change in `settings`, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) as for a resize:
+
+    ```bash
+    curl https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/settings \
+      -H "Authorization: Bearer <your-token>"
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "settings": {"deduplication_seconds": "30"}}'
+    ```
+
+    `null` returns a setting to its default, and one you leave out keeps its value. Add `parameters` to resize in the same review. The plan's `settings` lists each one that moves with its old and new value.
+  </Tab>
+  <Tab title="MCP">
+    `get_service_settings` lists the settings. `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `settings` to change returns the review, and `confirm_service_reconfiguration` applies it.
+  </Tab>
+</Tabs>
+
+### What a crash can lose
+
+VictoriaMetrics holds the newest samples in memory and writes them to the disk every `flush_interval`, after holding each back for a few seconds. A planned restart, an upgrade and a resize write them first. When the server is killed or its machine stops without warning, the samples it had not written are lost. In our tests that was up to 8 seconds of them at `1s`, 12 seconds at `5s` and 38 seconds at `30s`. Writing more often uses more of the disk's write capacity.
+
+---
+
 ## Upgrade the service
 
-An upgrade moves the service to a newer version of the `victoria-metrics` package. Package 1.3.0 runs VictoriaMetrics 1.153.0, the release earlier versions ran, from an image pinned by its digest, and is the first version that backs the service up. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+An upgrade moves the service to a newer version of the `victoria-metrics` package. Packages 1.3.0 and 1.4.0 run VictoriaMetrics 1.153.0, the release earlier versions ran, from an image pinned by its digest, and 1.3.0 is the first version that backs the service up. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
 
 How far an upgrade may move VictoriaMetrics:
 
