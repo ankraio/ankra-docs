@@ -1,13 +1,13 @@
 ---
 title: Change a Managed SeaweedFS Service
-description: Resize a running managed SeaweedFS service or grow its storage, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, change its access keys, and see what each application's own key may do.
+description: Resize a running managed SeaweedFS service or grow its storage, change its settings, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, change its access keys, and see what each application's own key may do.
 ---
 
-A managed SeaweedFS service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `seaweedfs` package. From package 1.6.0 it is also backed up, and its access keys can be changed. From package 1.7.0 every application you connect gets [a key and a bucket of its own](#a-key-and-a-bucket-of-their-own).
+A managed SeaweedFS service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `seaweedfs` package. From package 1.6.0 it is also backed up, and its access keys can be changed. From package 1.7.0 every application you connect gets [a key and a bucket of its own](#a-key-and-a-bucket-of-their-own). From package 1.8.0 [SeaweedFS's own settings](#change-its-settings) can be changed.
 
 A resize, an upgrade and a key change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its objects.
 
-Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and also through the CLI for a [resize](/reference/cli/services#ankra-services-reconfigure) and a [key change](/reference/cli/services#ankra-services-rotate-credential). In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, upgrades it and changes its access keys, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its keys changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
+Each is available through the API, over [MCP](/platform/mcp-tools) and in Ask Ankra, which asks you to approve each confirmation, and also through the CLI for a [resize](/reference/cli/services#ankra-services-reconfigure), a [settings change](/reference/cli/services#ankra-services-settings) from 0.135.0 and a [key change](/reference/cli/services#ankra-services-rotate-credential). In the web app, open **Managed services**, choose the service under **My services** and open **Settings** in its menu: it resizes the service, changes its settings, upgrades it and changes its access keys, each through the same review. It has no button for rolling back yet. A service's `capabilities` say what it can do: `resize` lists the settings it can change, `storage_grow` whether its storage grows, and `upgrade`, `rollback` and `rotation` say whether it can be upgraded, rolled back and have its keys changed. `backups` says whether its package version backs it up; whether this service is backed up is what its setup or upgrade review decided.
 
 SeaweedFS runs as one server on one volume, so each of these changes stops it and starts it once. Connecting and disconnecting an application does not. Every application using the object storage loses it, reads and writes, usually for under a minute.
 
@@ -79,9 +79,60 @@ Storage grows only when the volume's StorageClass allows volume expansion; the r
 
 ---
 
+## Change its settings
+
+From package `seaweedfs` 1.8.0, three settings of SeaweedFS itself can be changed on a running service. A service on an older version has none to change until you [upgrade it](#upgrade-the-service), and the upgrade leaves each at the value it ran with.
+
+| Setting | Values | Default | What it changes |
+|---------|--------|---------|-----------------|
+| `cors_allowed_origins` | `*`, or up to 20 addresses with commas between them | `*` | The sites whose pages may read and write objects with a script from a browser, such as `https://app.example.com`. `*` allows every site. |
+| `garbage_percent` | 10 to 90 | 30 | How much of one of SeaweedFS's volumes deleted objects may take up, in percent, before it gives the space back. |
+| `compaction_mbps` | 5 to 1000 MB per second | 50 | How fast SeaweedFS moves data while it gives that space back. Higher finishes sooner and leaves less of the disk's speed to your applications. |
+
+Every change stops the one server and starts it once, as a resize does. The review says what each change does before you confirm it.
+
+**Name your sites in `cors_allowed_origins` when browsers upload to the storage directly.** Write each address as the browser sends it: in lower case, with `https://` or `http://`, and no path. Add the port only when it is not the usual one, as in `http://localhost:3000`. The browser then stops a script on any other site from reading or writing objects. A bucket with CORS rules of its own follows those instead. A page still needs an access key or a signed link whatever the setting says, and servers and command line tools are not affected.
+
+<Tabs>
+  <Tab title="Web app">
+    Open **Managed services**, choose the service under **My services** and open **Settings** in its menu. **SeaweedFS settings** lists each setting with the value it has, its default and what it does. Choose the new values and select **Review the change**. A new size you have chosen goes into the same review, and the service restarts once for both.
+  </Tab>
+  <Tab title="API">
+    `GET /org/service-admission/instances/<instance-id>/settings` lists the settings with the values each takes. [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the ones to change in `settings`, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) as for a resize:
+
+    ```bash
+    curl https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/settings \
+      -H "Authorization: Bearer <your-token>"
+
+    curl -X POST https://platform.ankra.app/api/v1/org/service-admission/instances/<instance-id>/reconfigurations \
+      -H "Authorization: Bearer <your-token>" \
+      -H "Content-Type: application/json" \
+      -d '{"expected_generation": <generation>, "settings": {"cors_allowed_origins": "https://app.example.com"}}'
+    ```
+
+    `null` returns a setting to its default, and one you leave out keeps its value. Add `parameters` to resize in the same review. The plan's `settings` lists each one that moves with its old and new value.
+  </Tab>
+  <Tab title="MCP">
+    `get_service_settings` lists the settings. `prepare_service_reconfiguration` with the service's `instance_id`, the `expected_generation` you read and the `settings` to change returns the review, and `confirm_service_reconfiguration` applies it.
+  </Tab>
+  <Tab title="CLI">
+    From CLI 0.135.0, [`ankra services settings`](/reference/cli/services#ankra-services-settings) lists each setting with its value, its default and what it takes, and [`ankra services reconfigure`](/reference/cli/services#ankra-services-reconfigure) changes them:
+
+    ```bash
+    ankra services settings <service>
+
+    ankra services reconfigure <service> --setting cors_allowed_origins=https://app.example.com
+    ```
+
+    It shows the review and asks before it changes anything. `--reset-setting cors_allowed_origins` returns the setting to its default, and `--size` resizes in the same review.
+  </Tab>
+</Tabs>
+
+---
+
 ## Upgrade the service
 
-An upgrade moves the service to a newer version of the `seaweedfs` package. Package 1.7.0 runs SeaweedFS 4.59; 1.6.0 and earlier run 4.48. From 1.6.0 the image is pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+An upgrade moves the service to a newer version of the `seaweedfs` package. Packages 1.7.0 and 1.8.0 run SeaweedFS 4.59; 1.6.0 and earlier run 4.48. From 1.6.0 the image is pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
 
 How far an upgrade may move SeaweedFS:
 
