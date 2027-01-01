@@ -11,12 +11,15 @@ Set up, inspect and retire managed services: PostgreSQL, Valkey, OpenSearch,
 VictoriaMetrics, VictoriaLogs and the other engines in the service catalogue,
 run on your own cluster as reviewed, health-checked platform services.
 
-A service is set up in three steps:
+To set up a service for an application:
 
 1. Pick a package from the catalogue:   ankra services packages list
 2. Bind the application namespace that
    will use the service:                 ankra services consumers bind `--application` &lt;a&gt; `--cluster` &lt;c&gt; `--namespace` &lt;ns&gt;
 3. Review and confirm the setup:         ankra services setup &lt;name&gt; `--package` postgresql `--cluster` &lt;c&gt; `--consumer` &lt;id&gt;
+
+In customer mode you can skip step 2 and leave out `--consumer` in step 3.
+Connect an application later with 'ankra services connect'.
 
 Declaring where a cluster is ('ankra services policy set') is optional: do it
 when services must keep data within a data boundary.
@@ -249,16 +252,29 @@ of its running pods reads the connection, otherwise at its next deploy.
 'ankra services get &lt;service&gt;' shows its pickup.
 
 Which credential the application connects with is printed when it is
-connected. On a PostgreSQL service that can carry one, Ankra gives the
-application a database role of its own: it acts as the database owner in the
-shared database, so the application reads and writes the same tables, and
-disconnecting the application stops the role logging in and removes it.
-Otherwise the application gets the service's owner credential, shared by
-every application on it, which disconnecting one application cannot revoke.
-`--credential` owner asks for the shared owner credential instead, and
-`--credential` shared_role asks for a role and is refused, with the reason,
-where the service cannot carry one. An application that is already connected
-keeps the credential it has.
+connected. Where the service can carry one, Ankra gives the application a
+login of its own, and disconnecting the application switches it off and
+removes it. On PostgreSQL that is a database role that acts as the database
+owner in the shared database, so the application reads and writes the same
+tables; on NATS it is a user. Otherwise the application gets the credential
+the service's other applications use too, which disconnecting one application
+cannot revoke. On a PostgreSQL service, `--credential` owner asks for the
+shared owner credential instead, and `--credential` shared_role asks for a role
+and is refused, with the reason, where the service cannot carry one. An
+application that is already connected keeps the credential it has.
+
+On a NATS service on package 1.4.0 or later there are two choices instead of
+`--credential`. `--account` own gives the application an account of its own, whose
+subjects and streams no other application reaches; shared, the default, is the
+account all the service's other applications are in. `--manages-streams=false`
+lets the application create streams and use them, but not update, delete or
+purge one, delete a message, or delete or reset a consumer, and a client that
+tries times out. Connecting an application again changes the choices you name
+and keeps the others: it moves from an account of its own into shared, where
+the streams it had stay behind, but not the other way. A cluster that deploys
+through Argo CD, or whose Ankra agent is older than 2.1.1166, cannot give an
+application a user of its own, so a connect that names a choice is refused
+there.
 
 Connecting is refused while the service is still being installed, while it is
 being retired, and when the service changed after this command read it: run
@@ -279,6 +295,8 @@ ankra services connect <service> [flags]
 ankra services consumers bind --application storefront --cluster prod --namespace storefront
 ankra services connect orders-db --consumer 0b7c4d19-5f6a-4b8c-9d0e-1f2a3b4c5d6f
 ankra services connect orders-db --consumer 0b7c4d19-5f6a-4b8c-9d0e-1f2a3b4c5d6f --credential owner
+ankra services connect events --consumer 0b7c4d19-5f6a-4b8c-9d0e-1f2a3b4c5d6f --account own
+ankra services connect events --consumer 0b7c4d19-5f6a-4b8c-9d0e-1f2a3b4c5d6f --manages-streams=false
 ankra services connect orders-db --cluster prod --consumer 0b7c4d19-5f6a-4b8c-9d0e-1f2a3b4c5d6f -o json
 ```
 
@@ -286,9 +304,11 @@ ankra services connect orders-db --cluster prod --consumer 0b7c4d19-5f6a-4b8c-9d
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--account` |   | NATS on package 1.4.0 or later: the account the application's user is in, shared (with the service's other applications, the default) or own |
 | `--cluster` |   | The cluster the service runs on, when its name is not unique (name or id) |
 | `--consumer` |   | Consumer binding id of the application's namespace ('ankra services consumers bind') |
 | `--credential` |   | The credential the application connects with: owner (the service's shared owner credential) or shared_role (a database role of its own); left out, Ankra chooses |
+| `--manages-streams` | `true` | NATS on package 1.4.0 or later: whether the application may update, delete and purge streams (false restricts it); left out, an application that is already connected keeps what it has |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 
 ## ankra services consumers
@@ -721,13 +741,17 @@ Variables         the variables the application stops receiving (DATABASE_URL,
                   ...) and, when another service of the same kind is
                   connected, who gives the conventional names from now on
 Credential        what happens to the credential the application connects
-                  with, which depends on the connection. A database role
-                  of its own (PostgreSQL): Ankra stops it logging in and
-                  removes it, and no rotation is needed. A credential it
-                  shares with the service's other applications: it is not
-                  revoked, the application keeps the password it has, and
-                  the review says what that cannot guarantee and how to
-                  make sure it can no longer authenticate.
+                  with, which depends on the connection. A login of its
+                  own (a database role on PostgreSQL, a user on NATS):
+                  Ankra switches it off and removes it, and no rotation is
+                  needed for that login. An application connected before
+                  it had one, such as to a NATS service that was upgraded
+                  since, may still hold the shared password, and the
+                  review says so. A credential it shares with the
+                  service's other applications: it is not revoked, the
+                  application keeps the password it has, and the review
+                  says what that cannot guarantee and how to make sure it
+                  can no longer authenticate.
                   'ankra services get <service>' shows which credential
                   each application uses
 Secret            the connection Secret in the application's namespace,
@@ -838,6 +862,11 @@ A phase not listed here comes from a newer platform and is shown as sent.
 
 The connection names the Secret and its keys only. Credential values are never
 shown here; they stay in the cluster.
+
+A service with a web application of its own, such as OneUptime, shows its
+address under Web page, and the Secret with the login it was set up with. Both
+come from the reviewed setup, so they are listed before the service is ready. A
+password changed in the application is not written back to that Secret.
 
 Day 2 lists what Ankra serves for the service after setup:
 
@@ -1300,15 +1329,10 @@ ankra services postgresql-parameters orders-db -o json
 Change a running managed service: its size settings, the server parameters
 of a PostgreSQL service, or both in one review.
 
-`--size` changes a size setting, by the name the service's package gives it:
-
-```text
-PostgreSQL  instances, tier (0 Standard, 1 Production), storage_gib,
-            memory_mib, cpu_millicores
-Valkey      replicas, memory_mib, cpu_millicores
-```
-
-'ankra services get &lt;service&gt;' lists, on its Day 2 line, the settings a
+`--size` changes a size setting, by the name the service's package gives it,
+such as memory_mib, cpu_millicores, storage_gib, retention_days, replicas
+(Valkey) or instances and tier (PostgreSQL; tier 0 is Standard, 1 Production).
+'ankra services get &lt;service&gt;' lists, on its Day 2 line, every setting a
 resize of that service may change. Storage only grows.
 
 `--postgresql-parameter` sets a PostgreSQL server parameter, written as
@@ -1361,7 +1385,8 @@ ankra services reconfigure orders-db --size memory_mib=2048 --size instances=3
 ankra services reconfigure orders-db --postgresql-parameter work_mem=16MB --review-only
 ankra services reconfigure orders-db --postgresql-parameter shared_buffers=512MB --postgresql-parameter max_connections=200 --yes
 ankra services reconfigure orders-db --reset-postgresql-parameter random_page_cost
-ankra services resize cache --size replicas=3 --cluster prod -o json --yes
+ankra services resize cache --size replicas=2 --cluster prod -o json --yes
+ankra services resize metrics --size retention_days=90 --size storage_gib=50
 ```
 
 **Flags**
@@ -1373,7 +1398,7 @@ ankra services resize cache --size replicas=3 --cluster prod -o json --yes
 | `--postgresql-parameter` | `[]` | A PostgreSQL server parameter to set, as name=value (work_mem=16MB); repeat for more |
 | `--reset-postgresql-parameter` | `[]` | A PostgreSQL server parameter to stop setting, so its default applies again; repeat for more |
 | `--review-only` | `false` | Prepare and show the reconfiguration review, but do not confirm it |
-| `--size` | `[]` | A size setting to change, as name=value (instances, tier, storage_gib, memory_mib, cpu_millicores, replicas); repeat for more |
+| `--size` | `[]` | A size setting to change, as name=value (memory_mib=2048); 'ankra services get' lists the ones the service has; repeat for more |
 | `-y`, `--yes` | `false` | Confirm the reviewed reconfiguration without asking |
 
 ## ankra services retirements
@@ -1635,9 +1660,10 @@ it to be at most 36 characters and not a system namespace (default, kube-*,
 ankra*, cert-manager, ...); the platform refuses any other name when the
 review is prepared, before anything is stored.
 
-Every setup needs at least one consumer (`--consumer`, from 'ankra services
-consumers bind'), except a service created from another one with `--from`. The
-region and data boundary default to the cluster's placement policy. Parameters
+In customer mode (the default), leave out `--consumer` to start without an
+application. Use 'ankra services connect' to add one later. Existing mode
+needs at least one `--consumer` from 'ankra services consumers bind'.
+The region and data boundary default to the cluster's placement policy. Parameters
 (`--param`) default to the package's defaults; 'ankra services packages get
 &lt;package&gt;' lists them with their bounds.
 
@@ -1669,6 +1695,10 @@ it, because the platform does not choose between them. A service created with
 backups, so there `--backup-vault` is accepted only when it names that vault.
 The review names the vault before anything is set up.
 
+A service with a web application of its own, such as OneUptime, is published on
+the internet under the cluster's public domain. The review names the address
+before anything is set up.
+
 Confirming starts the deployment; it is not proof that the service is ready.
 Follow it with 'ankra services get &lt;name&gt;'.
 
@@ -1679,6 +1709,7 @@ ankra services setup <name> [flags]
 **Examples**
 
 ```bash
+ankra services setup orders-db --package postgresql --cluster prod
 ankra services setup orders-db --package postgresql --cluster prod --consumer 0b7c4d19-5f6a-4b8c-9d0e-1f2a3b4c5d6f
 ankra services setup orders-db --package postgresql@1.11.0 --consumer <id> --param storage_gib=20 --param instances=3
 ankra services setup orders-db --package postgresql --consumer <id> --review-only
