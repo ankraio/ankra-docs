@@ -131,11 +131,22 @@ Two folds at the bottom explain the page. **Issues that are in no plan** points 
 
 - **A one-line verdict** at the top, for example "Nothing needs you. The last scan found no open issues."
 - **Four numbers**: **Issues found**, **Known to be used by attackers**, **Fixes ready** (waiting for your review) and **Last scan** (**Up to date**, **Out of date**, **Scanner status unknown** when Ankra cannot confirm the scans are current, or **Never** for a cluster with no scanner; see [Whether scans are current](#whether-scans-are-current)). The first two count each issue once on the cluster, however many occurrences it has there, as the cluster's row in **Security → Coverage** does.
+- **Newest severe vulnerabilities**: what the cluster's open notification about new severe CVEs names, each with where it runs, whether a fix exists and a button to its page. Shown only while that notification is open. See [New severe CVEs on a cluster](#new-severe-cves-on-a-cluster).
 - **Needs you**: every fix Ankra prepared for the cluster. Each row says what kind of change it is (**Add-on upgrade**, **Image rebuild** or **Fix plan**), whether it also changes other clusters, and has the button that opens its review. Add-on security updates for this cluster are listed here too. A fix with a published version that Ankra cannot apply is listed under **fixes you apply yourself**, with **See details** and **Ask Ankra where it is set**. Issues in images that came with a k3s cluster have their own section directly below **Needs you**. When the scanner stopped reporting, **The vulnerability scanner stopped reporting** offers **Check the scanner add-on** and **Ask Ankra why**.
 - **Where the issues are**: one row per Stack with its **Open occurrences** by severity (one for each container an issue is in), **Used by attackers**, **Containers scanned** and **Containers with SBOM**. **Containers scanned** says how many of the Stack's containers have a current report on the image they run, such as **All** or **3 of 5**; a container without one is unknown, not clean. Open a Stack to see its add-ons, pods and images. Pods outside any Stack are counted below the table with **See them by namespace**.
 - **Look deeper**: links into the organisation's **Security**, focused on this cluster: every vulnerability on the cluster, issues by namespace and pod, the risks your team accepted, and fixes in progress.
 
 Nothing on this page runs until you approve it: each row opens the review of its fix, and closing the review brings you back here. Fix pull requests are the one thing Ankra can start on its own, as an application's **Keep it safe** setting allows (see [What counts as fixed](#how-fixes-work)).
+
+### New severe CVEs on a cluster
+
+When a scan finds a critical or high CVE the cluster did not have before, or a CVE there is newly listed by CISA as used by attackers, Ankra raises one notification for the cluster. The most serious CVEs get a line each: how severe it is, the workloads that have it, the package, and the version that fixes it or that no fix is published yet.
+
+- **In Slack or Microsoft Teams**, the button says how many there are, for example **Review 2 CVEs**, and opens the notification.
+- **The notification** lists up to eight of them, the most serious first, with a link to the rest. When a later scan finds more, the same notification counts the new ones in its title and keeps listing those still open from before, marked **Found by an earlier scan**. Each has one button: **See how to fix it** when a fix is published, **Decide what to do** when none is. Its page opens on that cluster with the fix first, and **Back to the notification** returns you to the list.
+- **The cluster's Security page** lists the same ones under **Newest severe vulnerabilities**.
+- **It closes by itself** once every workload that had one of its CVEs has been scanned without it, or has been gone for a day (a week for build jobs). Until then, a CVE the newest scan does not find reads **Not found on *your cluster* right now**. A CVE whose risk you accept, or that is rated lower than high and is not used by attackers, no longer holds it open. A channel that got the notification is told when it closes. Acknowledging an issue does not close it, and it stays open while the cluster's scans are not current.
+- **It opens again** if one of those CVEs comes back, for example after a rollback, and the title says so: **1 severe CVE open again**.
 
 ### Whether scans are current
 
@@ -202,6 +213,27 @@ The baseline adds no policy engine: the API server itself evaluates the namespac
 
 The portal has no switch for the policy mode. Use `ankra security policy-mode audit|enforce --cluster my-cluster` (both directions ask first; `--yes` skips the question), and read the posture with `ankra security violations --cluster my-cluster`. From chat or the MCP server the tools are `set_cluster_security_policy_mode` and `get_cluster_policy_violations`.
 
+Both read through the cluster's agent, and the mode they carry is `audit` or `enforce`, or none where the cluster stores neither a pod-security manifest nor `kyverno-policies` values. Through the API, `GET /api/v1/org/clusters/imported/{cluster_id}/security/policy-mode` answers from the database alone, so it answers for a cluster that is offline and tells `off` from `audit`: `policy_mode` is `enforce` when the stored baseline enforces, `off` when no policy engine (the `kyverno` or `kyverno-policies` add-on) is installed, whether `off` retired it or something else removed it, `audit` otherwise, and `null` for a cluster that carries no security baseline and never set a mode. `requested_mode` is the mode the last switch asked for, and `policy_engine_installed` says whether such an add-on is installed and not being removed. It needs `security.read`; the reference page is [Get one imported cluster's stored security policy mode](/api-reference/security/get-one-imported-clusters-stored-security-policy-mode). The CLI and the MCP tools have no read of the stored mode.
+
+#### Check node agents before enforcement
+
+Run `ankra security violations --cluster my-cluster` while the baseline is in Audit. Check the platform posture, the age of the resource cache and how many workloads were evaluated. An empty list cannot establish that all workloads were checked. If the results are incomplete or stale, keep the baseline in Audit until you can verify coverage.
+
+A node exporter, log shipper or backup node agent may need host access that the baseline forbids. A running pod can keep working until Kubernetes tries to replace it.
+
+Check which namespace each agent actually uses and who can deploy there. An exception affects **every workload in the namespace**. Keep application workloads out of it and restrict who can write there. If you cannot isolate the agent, keep the baseline in Audit while you review the finding.
+
+- **When applying the profile**, set `pod_security_exempt_namespaces` to the complete comma-separated list. Start with the exemptions you need to keep and add only the dedicated namespaces you have approved. The input replaces the list. A single `-` clears the optional entries.
+- **For an existing baseline**, review the `ankra-pod-security` ConfigMap in the baseline Stack. Its `data.exempt_namespaces` holds the list. Change the list in the Stack's source in Git, review the diff and let Ankra reconcile it. Keep the profile input in sync if you reapply the profile. Changing the policy mode alone preserves the stored list.
+
+The agent restores only labels it managed. A stricter label you set, a separate admission policy or a cluster-wide default can still block a pod. On [Talos](/guides/talos-clusters), review the machine configuration as well.
+
+Before switching to Enforce, check the namespace labels and review any remaining violations. After the change, check `ankra cluster get events` and `ankra cluster get pods` on the selected cluster when an agent pod is next created. A refused pod can leave a gap in metrics, logs or file-system backups even when the Stack is installed.
+
+#### Who can change them
+
+Installing the baseline and setting the policy mode need `security.triage` or `security.manage`. A role on the organisation reaches every cluster, whichever project you have selected. A role assigned in one project, or a token pinned to one, reaches that project's clusters, and any other cluster answers `Cluster not found`. From chat and the MCP server both need the permission on the organisation, and over MCP the cluster has to be in the project the token acts in.
+
 ## How fixes work
 
 Ankra prepares a fix wherever it can run one, and lists it on the Overview and on the cluster's Security page. A fix that opens pull requests in an application's repository is also listed under **What needs you** on that application's [**Security** view](/platform/application-page#security), with **Review fix**. Every fix opens a review with **The exact change**, **Rollout and proof** (the risk, how to undo it, and what proves it worked) and, once it has started, **What happened so far**. Nothing you start here runs until you approve it.
@@ -250,7 +282,7 @@ Ankra reads your clusters again before it runs anything you approve. If one read
 
 **Security fixes for add-ons**, under **Sign-in and security** in your organisation's settings, says who upgrades an add-on when a newer chart fixes a vulnerability in it. It has two rows: **Production**, which also covers every cluster nobody has confirmed is not production, and **Not production**. Each row is **You run it**, **Together**, where every organisation starts, or **Ankra runs it**.
 
-Only an organisation owner or admin can choose **Ankra runs it**. Choosing it opens a step under the row that asks why, in one line, and nothing is saved until the line is given. The audit log keeps the reason with your name. On **Production** the same step also names the clusters the change covers. Lowering a row, or changing the limits Ankra keeps to where it runs it, saves at once without asking why. No add-on is upgraded on its own at any level yet: see [What Ankra would have done](#what-ankra-would-have-done).
+Only an organisation owner or admin can choose **Ankra runs it**. Choosing it opens a step under the row that asks why, in one line, and nothing is saved until the line is given. The audit log keeps the reason with your name. On **Production** the same step also names the clusters the change covers. Lowering a row, or changing the limits Ankra keeps to where it runs it, saves at once without asking why. No add-on is upgraded on its own at any level yet: see [What Ankra would have done](#what-ankra-would-have-done). If production must stay approval only, leave **Production** at **Together** or **You run it**: see [AI guardrails by environment](/security/environment-guardrails).
 
 From Ankra's chat in Slack or Microsoft Teams, or from the MCP server, `get_addon_fix_setting`, `list_addon_fix_holds` and `list_addon_fix_trial` read the setting, its holds and the trial, and `set_addon_fix_setting`, `set_addon_fix_cluster_override`, `remove_addon_fix_cluster_override`, `hold_addon_fixes` and `remove_addon_fix_hold` change them. `set_addon_fix_setting` changes only the fields it names. In Slack and Microsoft Teams, a person confirms each change on its card before anything changes, and choosing **Ankra runs it** that way takes an organisation owner or admin and a reason, as in the settings. The chat in the web app can read the setting, its holds and the trial, but cannot change them: use the settings page there. Over the MCP server the tools never let Ankra run fixes on its own: raising a row to **Ankra runs it**, loosening its limits while a row is at it, and removing a hold or a cluster's level that leaves Ankra running it are refused there. Make those changes in the web app, with the Ankra CLI or the API, or on their card in Slack or Microsoft Teams, as above.
 
@@ -264,7 +296,7 @@ Ankra checks each add-on upgrade it offers, on each cluster the add-on runs on, 
 
 | Check | What Ankra reads |
 |---|---|
-| **Version** | Whether the chart moves to a new major version, or a 0.x chart to a new minor, and whether the app it runs does. An upgrade that moves the app to a new minor version is not cleared by the chart's release notes alone, which rarely say what the new app release changes: Ankra also reads the app's own GitHub release notes for every release between the two, from the app's repository among those the chart lists: the one whose release tags carry both app versions. A repository of charts is never read as the app's |
+| **Version** | Whether the chart moves to a new major version, or a 0.x chart to a new minor, and whether the app it runs does. An upgrade that moves the app to a new minor version is not cleared by the chart's release notes alone, which rarely say what the new app release changes: Ankra also reads the app's own GitHub release notes for every release between the two, from the app's repository among those the chart lists: the one whose release tags carry both app versions. A repository of charts is never read as the app's. For an upgrade that moves the app by a patch, Ankra reads those notes too, and a line in them that stops an upgrade stops this one. A patch whose notes Ankra could not read can still read **Clear**, and its reason says the notes were not read |
 | **Kubernetes** | The new release's Kubernetes requirement against the cluster's version, and components built for one Kubernetes minor, such as the cluster autoscaler |
 | **Your settings** | Every setting you set on the add-on, against the new release's defaults and its values schema |
 | **Changes on the cluster** | Both releases rendered with your settings and compared object by object, for a change Kubernetes refuses on an existing object or an object the new release no longer has |
@@ -332,6 +364,14 @@ Only an enforced `Content-Security-Policy` header passes its check: `Content-Sec
 
 ## Open issues and decisions
 
+Open **Security → Vulnerabilities**. The list covers **All clusters** until you choose one under **Filters**, where **Cluster** finds any cluster by typing its name. **Filters** also narrows the list by **Severity**, **Next step**, **Used by attackers (CISA KEV)** and, on **Open**, **Hide acknowledged**. Beside **Filters** are the order, **Priority** until you change it, and **By advisory** or **By package**. On a narrow screen the order is inside **Filters**. **Focus on a resource** is at the top of the page. Select **Scan coverage** and choose **Needs attention** to find missing or overdue reports, or choose a cluster there to filter the list by it. A missing scan leaves the number of issues unknown.
+
+Select **Open issues** to see the last 30 days. The chart counts occurrences, so an issue in ten containers contributes ten occurrences. Pick a point or use the arrow keys to see the total, critical and high occurrences, and how many clusters reported that day. A gap means no cluster reported. Choose **Daily values** for exact counts by date.
+
+Each issue is one advisory in one package. **By advisory** groups matching packages from the same scanner before dividing the list into pages. The first package under the selected sort supplies the title and severity. Choose **Compare** to switch between packages. For more than five matches, follow the search link to see them all. **By package** lists each issue separately. **Export CSV** includes all matching issues, one per package, across pages.
+
+To start with issues attackers have used and a scanner can suggest a fix for, select **Review** under **Known exploited** when fixes are available. Open a title and choose **Affected** to see where that package runs. **Review fix** shows the installed and fixed versions that the scanner reported. Copy the brief for the selected package to share with its owner. If there are several pages of observations, the copy covers the current page.
+
 The tabs of **Security → Vulnerabilities** sort issues by what was decided about them. They overlap: an acknowledged issue is also in **Open**, and an issue accepted in some containers is also in **Open** where other containers have it undecided.
 
 | Tab | Means |
@@ -349,7 +389,7 @@ Resolved occurrences are kept as the record of when each issue went away. After 
 
 ### Review an installed Helm release
 
-Under **Clusters → *your cluster* → Security**, open **Vulnerability reports for installed Helm releases** and choose the release by name and namespace. The Kubernetes release detail also links to its report. Releases installed by your own Helm pipeline can be investigated here.
+Under **Clusters → *your cluster* → Security**, open **Vulnerability reports for installed Helm releases** and choose the release by name and namespace. The Kubernetes release detail also links to its report. Releases installed by your own Helm pipeline can be investigated here. **Managed by** names what installs each release, and **Outside Ankra** opens the release [among those Ankra does not manage](/guides/namespaces-to-a-stack#see-a-whole-cluster-in-the-portal).
 
 **Deployment** shows the chart version, application version, and Helm revision when the cluster supplies them. Expand **Release history** to see when each revision was deployed. Several revisions can deploy the same chart version. **Chart advisories** shows catalogue evidence when it matches the installed release and chart version.
 
@@ -369,11 +409,11 @@ Choose an image to see its reported advisories, affected packages, installed ver
 2. Choose **View pods and image vulnerabilities** on an image. The pod list matches its exact digest in that namespace. The image findings below the list cover scans of that exact digest on the clusters of the project shown, or on every cluster of the organisation under **All projects** or with projects off.
 3. Select a **pod** to see its containers together, or select a **container** to go straight to its advisories, affected packages, installed versions and available fixes. Use **All containers** to include the pod's other containers. From a finding, the **All vulnerabilities in** link returns to the container.
 
-You can also start at **Resources**. Open a namespace and expand the container count beside a pod to see its images. A tag can identify several builds over time. Following a digest pins the investigation to one build. A missing or stale container scan is shown separately from a scan that found no active vulnerabilities.
+You can also start at **Resources**. With one cluster in focus, the line under its stacks counts what no stack holds, and **See what runs outside Ankra** opens the cluster's **Outside Ankra** page. Open a namespace and expand the container count beside a pod to see its images. A tag can identify several builds over time. Following a digest pins the investigation to one build. A missing or stale container scan is shown separately from a scan that found no active vulnerabilities.
 
 ### Acknowledge or accept the risk
 
-Open a finding from **Security → Vulnerabilities**. Its page leads with what you can do about it. Where no fix is published, it says **No fix is published yet.** and offers **Acknowledge** and **Accept the risk**; elsewhere they are under **Not fixing it now?**
+Open a finding from **Security → Vulnerabilities** and choose **Open full issue**. Its page leads with what you can do about it. Where no fix is published, it says **No fix is published yet.** and offers **Acknowledge** and **Accept the risk**; elsewhere they are under **Not fixing it now?**
 
 - **Acknowledge** (`security.triage`) records that your team has seen it. The issue stays open and stays counted.
 - **Accept the risk** (`security.manage`) takes it off the open count until a **Review date**, from tomorrow and never more than a year out. An issue used by attackers warns: "Attackers use this issue somewhere. Accepting takes it off the open count without fixing it."
@@ -417,7 +457,7 @@ The join happens on the platform, using the CVE ids already in your scanners' re
 
 ## Advisory pages
 
-Every finding with a CVE id links to an Ankra advisory page (**Read the advisory** on a finding, **About this CVE** in the Vulnerabilities list) at `/next/security/advisories/<cve-id>`. The platform reads the public record itself, from NVD and OSV, and shows it under two headings:
+Every finding with a CVE id links to an Ankra advisory page (**Read the advisory** on a finding, the CVE id in the Vulnerabilities list) at `/next/security/advisories/<cve-id>`. The platform reads the public record itself, from NVD and OSV, and shows it under two headings:
 
 - **Where it is in your organisation**: one issue for each package that carries the CVE, with the workloads and clusters it runs on and whether a fixed version exists.
 - **What the advisory says**: the description, CISA's entry when the CVE is listed, the severity, the affected and fixed versions, and the references. **Dates, scoring vector and sources** folds the detail.
