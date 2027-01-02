@@ -273,13 +273,15 @@ The notifier posts to &lt;platform&gt;/webhooks/alerts/&lt;credential-id&gt; wit
 token as a Bearer Authorization header (or an X-Ankra-Alert-Token header).
 The token is minted by create and shown that once; it cannot be read back.
 A rebind moves the pin or the scope on the existing credential, so the
-notifier keeps delivering; a delete revokes the credential.
+notifier keeps delivering. A rotate replaces the token and keeps the
+credential, with its alerts and their settings. A delete revokes it.
 
 ```bash
 ankra alerts ingest-credentials create --name hel1-alertmanager --cluster prod-hel1 --token-file ./ingest-token
 ankra alerts ingest-credentials list
 ankra alerts ingest-credentials rebind <credential-id> --cluster prod-hel1
 ankra alerts ingest-credentials rebind <credential-id> --unpin --scope platform
+ankra alerts ingest-credentials rotate <credential-id> --token-file ./new-ingest-token
 ankra alerts ingest-credentials delete <credential-id>
 ```
 
@@ -400,6 +402,40 @@ ankra alerts ingest-credentials rebind <credential-id> [flags]
 | `--cluster` |   | cluster name to pin the credential to |
 | `--scope` |   | credential scope: cluster, platform or mixed |
 | `--unpin` | `false` | clear the cluster pin |
+
+## ankra alerts ingest-credentials rotate
+
+Replace the token of an ingest credential, when it leaked or on a schedule.
+The credential, its webhook URL, its alerts and their settings stay, so the
+notifier only needs the new token.
+
+The old token keeps being accepted for an overlap, so no alert is lost while
+you update the notifier. `--overlap-hours` sets how long, from 0 (refused at
+once) to 168; the platform default is 24 hours. Rotating again during an
+overlap keeps every old token until the newest overlap ends at the latest, so
+a shorter one is how you end a leaked token sooner.
+
+The new token is shown this once and cannot be read back. `--token-file` writes
+it to a new file with mode 0600 and leaves it out of the output, -o json
+included. The file must not exist yet.
+
+```bash
+ankra alerts ingest-credentials rotate <credential-id>
+ankra alerts ingest-credentials rotate <credential-id> --token-file ./new-ingest-token
+ankra alerts ingest-credentials rotate <credential-id> --overlap-hours 0 --token-file ./new-ingest-token -o json
+```
+
+```bash
+ankra alerts ingest-credentials rotate <credential-id> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--overlap-hours` | `24` | hours the old token keeps being accepted, 0 to 168 |
+| `--token-file` |   | write the new token to this new file (mode 0600) instead of printing it |
 
 ## ankra alerts routes
 
@@ -605,13 +641,14 @@ ankra alerts routes update <route-id> [flags]
 Manage the organisation's alert definitions: the rules Ankra evaluates
 against your clusters and opens incidents from.
 
-Reading needs alerts.read. Creating, editing and deleting a definition needs
-alerts.manage; muting one (disable) and re-enabling it needs alerts.write,
-the same as acknowledging or snoozing a firing.
+Reading needs alerts.read. Creating, editing, deleting and sending a test of
+a definition needs alerts.manage; muting one (disable) and re-enabling it
+needs alerts.write, the same as acknowledging or snoozing a firing.
 
 ```bash
 ankra alerts rules list --enabled
 ankra alerts rules create -f alert.yaml
+ankra alerts rules test <alert-id>
 ankra alerts rules disable <alert-id>
 ankra alerts rules delete <alert-id> --yes
 ```
@@ -751,6 +788,51 @@ ankra alerts rules list [flags]
 | `--search` |   | Only definitions whose name contains this text |
 | `--severity` |   | Only definitions with a rule of this severity |
 
+## ankra alerts rules test
+
+Send a test notification of one alert to every place the alert sends to,
+and report what each place answered.
+
+These are real messages: they arrive in the channels and at the receivers
+the alert is linked to, marked as a test. The command asks first; pass `--yes`
+to skip the question in a script. Nothing about the alert changes, and no
+firing is opened.
+
+Each place gets one line. "accepted" means the place took the message (an
+HTTP answer from 200 to 299): it does not show that a person saw it. A place
+that is switched off is not sent the test and is listed as such. When a
+place did not accept the test, or the alert has no place to send to, the
+command exits non-zero so CI can gate on it; the lines are still printed
+(or emitted with -o json).
+
+The test is requested once and may take up to two minutes: the places are
+sent to one after the other. If the platform's answer does not come, the
+command says the test may or may not have been sent, never that it was not.
+
+Sending a test needs alerts.manage.
+
+`--last` sends nothing: it reads the last test of the alert that Ankra has on
+record, with when it was sent, who sent it and what each place answered.
+It exits zero whether or not a test is on record, and needs alerts.read.
+
+```bash
+ankra alerts rules test <alert-id>
+ankra alerts rules test <alert-id> --yes -o json
+ankra alerts rules test <alert-id> --last
+```
+
+```bash
+ankra alerts rules test <alert-id> [flags]
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--last` | `false` | Send nothing: read the last test of the alert on record |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `-y`, `--yes` | `false` | Skip the confirmation prompt |
+
 ## ankra alerts rules update
 
 Change an alert definition. The file names only the members to change
@@ -770,6 +852,102 @@ ankra alerts rules update <alert-id> -f <file> [flags]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-f`, `--file` |   | YAML or JSON file with the members to change (- reads stdin) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra alerts stop-setting
+
+Choose what happens to an alert's ticket once the alert stops firing: it
+closes after the alert has been quiet for a while, or it stays open for a
+person to look into.
+
+The setting holds for the whole organisation, for every cluster with an
+environment label, or for one cluster. The closest one applies: a cluster's
+own, then its environment's, then the organisation's, then Ankra's default.
+
+**Examples**
+
+```bash
+ankra alerts stop-setting get
+ankra alerts stop-setting set --on-stop close --quiet-minutes 30
+ankra alerts stop-setting set --environment production --on-stop keep-open
+ankra alerts stop-setting unset --cluster staging
+```
+
+## ankra alerts stop-setting get
+
+Show what happens to an alert's ticket once the alert stops firing: the
+organisation's setting and every environment and cluster with its own, or with
+`--cluster` what applies to that cluster and where it comes from.
+
+```bash
+ankra alerts stop-setting get [flags]
+```
+
+**Examples**
+
+```bash
+ankra alerts stop-setting get
+ankra alerts stop-setting get --cluster production -o json
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--cluster` |   | What applies to one cluster (name or id) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+
+## ankra alerts stop-setting set
+
+Set what happens to an alert's ticket once the alert stops firing. Without
+`--environment` or `--cluster` it is the organisation's setting, which applies to
+every cluster that has nothing closer. It needs the alerts.manage permission.
+
+```bash
+ankra alerts stop-setting set [flags]
+```
+
+**Examples**
+
+```bash
+ankra alerts stop-setting set --on-stop close --quiet-minutes 30
+ankra alerts stop-setting set --environment production --on-stop keep-open
+ankra alerts stop-setting set --cluster staging --on-stop close --quiet-minutes 5
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--cluster` |   | One cluster (name or id) |
+| `--environment` |   | Every cluster with this environment label |
+| `--on-stop` |   | close, or keep-open (required) |
+| `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
+| `--quiet-minutes` | `0` | With close: how long the alert must stay quiet before its ticket closes (5 to 1440) |
+
+## ankra alerts stop-setting unset
+
+Take an environment's or a cluster's own setting away, so the next one that
+applies is used. The organisation's setting cannot be taken away; set it to
+what you want instead.
+
+```bash
+ankra alerts stop-setting unset [flags]
+```
+
+**Examples**
+
+```bash
+ankra alerts stop-setting unset --environment production
+ankra alerts stop-setting unset --cluster staging
+```
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--cluster` |   | One cluster (name or id) |
+| `--environment` |   | Every cluster with this environment label |
 | `-o`, `--output` |   | Output format: json or yaml (default: human-readable) |
 
 ## ankra alerts triggers
