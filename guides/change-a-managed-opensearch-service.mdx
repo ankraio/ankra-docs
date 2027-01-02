@@ -1,9 +1,9 @@
 ---
 title: Change a Managed OpenSearch Service
-description: Resize a running managed OpenSearch service or grow its storage, change its settings, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, and change its passwords.
+description: Resize a running managed OpenSearch service, take it from one node to three or grow its storage, change its settings, upgrade it, roll back an upgrade whose roll failed, back it up and restore it, and change its passwords.
 ---
 
-A managed OpenSearch service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `opensearch` package. From package 1.5.0 its passwords can be changed and your applications connect as `app`, a user they share, instead of as the administrator. With a configured backup vault, a 1.5.0 service can also be backed up. From package 1.6.0 [OpenSearch's own settings](#change-its-settings) can be changed.
+A managed OpenSearch service that Ankra runs in your cluster can be given other CPU and memory, more storage, and a newer version of the `opensearch` package. From package 1.5.0 its passwords can be changed and your applications connect as `app`, a user they share, instead of as the administrator. With a configured backup vault, a 1.5.0 service can also be backed up. From package 1.6.0 [OpenSearch's own settings](#change-its-settings) can be changed. From package 1.7.0 it can run on [three nodes](/reference/managed-services#three-nodes).
 
 A resize, an upgrade and a password change each take two steps. Preparing one stores a review that says what will happen to the running service, and changes nothing. Confirming the review by its digest, within 10 minutes, makes the change. The service keeps its name, its connections and its indices.
 
@@ -29,15 +29,19 @@ A resize changes any of these settings and keeps the others. The ranges are the 
 
 | Setting | What it can become |
 |---------|--------------------|
-| `storage_gib` | Larger than now, up to 1000. Storage never shrinks. The size it has now is accepted too when its volume or its StatefulSet has less: see [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service) |
+| `replicas` | 3, for a service with one node, from package 1.7.0. A service with three nodes cannot go back to one |
+| `tier` | 0 (Standard) or 1 (Production), from package 1.7.0. The Production tier needs `replicas` 3, three Kubernetes nodes that can run them, and backups |
+| `storage_gib` | Larger than now, up to 1000. Storage never shrinks. The size it has now is accepted too when a volume or its StatefulSet has less: see [When the volume has less storage than the service](#when-the-volume-has-less-storage-than-the-service) |
 | `memory_mib` | 1024 to 32768. Half of it is the Java heap |
 | `cpu_millicores` | 500 to 8000. OpenSearch does not start on less, so 500 is the least for a service on an earlier package too |
 
 What happens to the running service:
 
-- **CPU or memory.** The single OpenSearch node restarts once with the new settings. Searches and writes fail until it has started again and recovered its indices, which can take several minutes. More CPU or memory needs that much free on one node of your cluster that can attach the volume, and from package 1.5.0 another 64 MiB and 50 millicores for the container that takes the backups. When no node has it, OpenSearch is down while Ankra waits for the new pod, about 10 minutes, and the resize's deployment fails. With the [deployment behaviour](/concepts/addon-settings#deployment-behaviour) of the service's add-on left at its defaults, OpenSearch then starts again on its earlier size. Ankra does not hold the change for OpenSearch: it tries the deployment again by itself, with longer and longer pauses, and OpenSearch is down during each try until you change the size back or a node with room joins. After a resize that also grew the storage, OpenSearch starts again on its earlier size too and its volume keeps the new one, but Kubernetes refuses every later deployment of the service: nothing goes down, and nothing is deployed. Change the size again to one a node has room for, and ask in the same review for the `storage_gib` the service has now.
+- **One node to three.** OpenSearch adds two nodes beside the one it has. Once all three have joined, it moves indices between them and makes the replicas your indices ask for, and searches and writes go on meanwhile. The node you had restarts only when the same review also changes something else, such as the tier or the memory, and then once the replicas are made. When a new node finds no room, it waits for some and no index moves: the service goes on with its one node. The deployment is then shown as failed after about 20 minutes, but it is not undone, and the growth goes on by itself once there is room. Take a restore point afterwards: one taken while the service had one node [cannot be restored](#backups) onto three.
+- **CPU, memory or the tier, with three nodes.** The nodes restart one at a time, and the next one waits until the one before has its indices back. Searches and writes go on from the others. Those to an index without a replica wait while the node that holds it restarts. When no Kubernetes node has room for the new size, one node is down while the other two go on, until the deployment fails after about 20 minutes and the earlier size comes back.
+- **CPU or memory, with one node.** The OpenSearch node restarts once with the new settings. Searches and writes fail until it has started again and recovered its indices, which can take several minutes. More CPU or memory needs that much free on one node of your cluster that can attach the volume, and from package 1.5.0 another 64 MiB (96 from 1.7.0) and 50 millicores for the container that takes the backups. When no node has it, OpenSearch is down while Ankra waits for the new pod, about 10 minutes, or 20 from package 1.7.0, and the resize's deployment fails. With the [deployment behaviour](/concepts/addon-settings#deployment-behaviour) of the service's add-on left at its defaults, OpenSearch then starts again on its earlier size. Ankra does not hold the change for OpenSearch: it tries the deployment again by itself, with longer and longer pauses, and OpenSearch is down during each try until you change the size back or a node with room joins. After a resize that also grew the storage, OpenSearch starts again on its earlier size too and its volume keeps the new one, but Kubernetes refuses every later deployment of the service: nothing goes down, and nothing is deployed. Change the size again to one a node has room for, and ask in the same review for the `storage_gib` the service has now.
 - **Less memory.** The Java heap shrinks with it. Searches and writes that need more than it has free are refused, and a service whose indices do not fit in it stops and starts over and over until the memory is raised again. Before package 1.5.0, running out of memory also leaves a file as large as the heap on the volume.
-- **More storage.** Ankra grows the service's volume to the new size, without a restart where the StorageClass expands volumes online; where it expands them only offline, OpenSearch keeps running on the old size and the volume grows the next time it restarts. It then removes the service's StatefulSet with its pod kept running, and the StatefulSet deployed again with the larger size takes the same pod over without restarting it. In the few seconds between, a pod that stops is not started again.
+- **More storage.** Ankra grows each node's volume to the new size, without a restart where the StorageClass expands volumes online; where it expands them only offline, OpenSearch keeps running on the old size and the volume grows the next time it restarts. It then removes the service's StatefulSet with its pod kept running, and the StatefulSet deployed again with the larger size takes the same pod over without restarting it. In the few seconds between, a pod that stops is not started again.
 
 A volume that is 95% full makes OpenSearch stop writing to its indices, and every write is refused while searches still answer. Growing the storage is the way out: OpenSearch writes to the stopped indices again within a few minutes when less than 90% of the new size is used. Above that they stay stopped until you delete indices or grow the storage further.
 
@@ -97,7 +101,7 @@ From package `opensearch` 1.6.0, six settings of OpenSearch itself can be change
 | `max_clause_count` | 256 to 65536 | 1024 | How many clauses one query may have, such as the values in a long list of filters. |
 | `max_request_mib` | 1 to 1024 MiB | 100 | The largest request OpenSearch takes, a bulk write among them. At most a quarter of the service's memory. |
 
-Every change restarts the single OpenSearch node once, as a change of CPU or memory does. The review says what each change does before you confirm it.
+Every change restarts each OpenSearch node once, as a change of CPU or memory does. The review says what each change does before you confirm it.
 
 **Set `destructive_requires_name` to `true` to keep a pattern from deleting your indices.** A script or a tool that deletes old indices by a pattern then stops working, and has to name them.
 
@@ -107,7 +111,7 @@ A review that asks for a `max_request_mib` the Java heap cannot hold is refused.
 
 <Tabs>
   <Tab title="Web app">
-    Open **Managed services**, choose the service under **My services** and open **Settings** in its menu. **OpenSearch settings** lists each setting with the value it has, its default and what it does. Choose the new values and select **Review the change**. A new size you have chosen goes into the same review, and the service restarts once for both.
+    Open **Managed services**, choose the service under **My services** and open **Settings** in its menu. **OpenSearch settings** lists each setting with the value it has, its default and what it does. Choose the new values and select **Review the change**. A new size you have chosen goes into the same review, and each node restarts once for both.
   </Tab>
   <Tab title="API">
     `GET /org/service-admission/instances/<instance-id>/settings` lists the settings with the values each takes. [Prepare a managed-service reconfiguration review](/api-reference/services/prepare-a-managed-service-reconfiguration-review) with the ones to change in `settings`, then [confirm it by its digest](/api-reference/services/confirm-a-managed-service-reconfiguration-by-its-digest) as for a resize:
@@ -144,7 +148,7 @@ A review that asks for a `max_request_mib` the Java heap cannot hold is refused.
 
 ## Upgrade the service
 
-An upgrade moves the service to a newer version of the `opensearch` package. Packages 1.5.0 and 1.6.0 run OpenSearch 3.9.0, the release version 1.4.0 ran, from an image pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+An upgrade moves the service to a newer version of the `opensearch` package. Packages 1.5.0 to 1.7.0 run OpenSearch 3.9.0, the release version 1.4.0 ran, from an image pinned by its digest. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
 
 How far an upgrade may move OpenSearch:
 
@@ -152,7 +156,9 @@ How far an upgrade may move OpenSearch:
 - **A newer release**, a patch release included, is forward-only, because OpenSearch refuses to start on data a newer release wrote. It is prepared and confirmed only while the service has a complete restore point younger than 24 hours, and once OpenSearch ran the new version it is not rolled back. The restore point brings the indices back as they were before the upgrade; the service stays on the new version.
 - **Another major version** is refused in place.
 
-The review shows the package version, profile version and OpenSearch image the service moves from and to, the changelog between them, what happens to the running node, the applications connected, and the stack's backup policy. The node restarts once: the REST API is down until the new one has started and recovered its indices, which can take several minutes. No backup is taken first.
+A service with three nodes cannot be moved back to a package before 1.7.0, which runs one node.
+
+The review shows the package version, profile version and OpenSearch image the service moves from and to, the changelog between them, what happens to the running node, the applications connected, and the stack's backup policy. With one node, it restarts once: the REST API is down until the new one has started and recovered its indices, which can take several minutes. Three nodes restart one at a time, as in a resize. No backup is taken first.
 
 ### What changes from 1.4.0 to 1.5.0
 
@@ -201,8 +207,10 @@ An OpenSearch service set up from package 1.5.0 or later, in an organisation wit
 
 Before each copy, OpenSearch takes a snapshot of every index, closed and hidden ones and data streams included, and of the cluster's settings. The restore point carries that snapshot. If OpenSearch does not answer, or does not finish the snapshot, the restore point fails and its log says why.
 
+With [three nodes](/reference/managed-services#three-nodes), every restore point holds the volumes of all three, and a backup needs all three to be in the cluster: while one is away it fails, and the next backup works once the node is back. Searches and writes go on during a backup. A restore point taken while the service had one node is refused once it has three, because it holds nothing for the other two.
+
 <Warning>
-  The snapshot is a copy of the indices on the service's own volume while the backup runs, so the volume needs their size free, and a tenth of its own size besides. Set `storage_gib` to at least two and a half times the data you expect. When there is no room, nothing is written and the restore point fails, saying how much it needs. Delete indices to make room, or [grow the service's storage](#resize-the-service).
+  The snapshot is a copy of the indices on the service's own volumes while the backup runs, so each volume needs room for the indices on it once more, and a tenth of its own size besides. Set `storage_gib` to at least two and a half times the data you expect. When there is no room, nothing is written and the restore point fails, saying how much it needs. Delete indices to make room, or [grow the service's storage](#resize-the-service).
 </Warning>
 
 Take a restore point now with `ankra cluster stacks restore-points create <service> --cluster <cluster> --wait`, and restore one over the running service with `ankra cluster stacks restore-points restore <service> <restore-point-id> --cluster <cluster>`: Ankra first takes a safety restore point of the service as it is, then OpenSearch stops, its volume is replaced by the copy, and OpenSearch starts and restores the snapshot. The service answers nobody until every index is back, so no application sees a half-restored cluster. The safety restore point needs OpenSearch to answer and room for its snapshot, so the restore is refused when either is missing; ask [support](/platform/support) when it cannot be brought back. Every document written since the restore point is lost; you confirm the restore by typing the service's name, and `--yes` skips that in a script. `--force` is needed only when the service's volumes are no longer the ones the restore point carries.

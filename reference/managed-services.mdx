@@ -22,7 +22,7 @@ A new service is set up at the newest version of its package unless you name ano
 | `postgresql` | 1.13.0 | 1.9.0 |
 | `valkey` | 1.7.0 | 1.7.0 |
 | `nats` | 1.6.0 | 1.6.0 |
-| `opensearch` | 1.6.0 | 1.5.0 |
+| `opensearch` | 1.7.0 | 1.5.0 |
 | `seaweedfs` | 1.8.0 | 1.6.0 |
 | `victoria-logs` | 1.4.0 | 1.3.0 |
 | `victoria-metrics` | 1.4.0 | 1.3.0 |
@@ -156,13 +156,34 @@ These are measured on a small cluster, and no confirmed message was lost in any 
 
 ## OpenSearch
 
-Package `opensearch` 1.6.0: OpenSearch 3.9.0, as a single node with the security plugin on, from an image pinned by its digest. From 1.5.0 it is backed up, its passwords can be changed, and applications connect as the user `app` instead of the administrator. `cpu_millicores`, `memory_mib` and a larger `storage_gib` can be changed on a running service: see [Change a Managed OpenSearch Service](/guides/change-a-managed-opensearch-service). From package 1.6.0, so can [six settings of OpenSearch itself](/guides/change-a-managed-opensearch-service#change-its-settings), such as whether a pattern may delete indices. Beside the size below, the service asks for 50 millicores and 64 MiB for the container that takes its backups and sets its passwords.
+Package `opensearch` 1.7.0: OpenSearch 3.9.0 on one node or [three](#three-nodes), with the security plugin on, from an image pinned by its digest. From 1.5.0 it is backed up, its passwords can be changed, and applications connect as the user `app` instead of the administrator. `cpu_millicores`, `memory_mib`, a larger `storage_gib` and, from package 1.7.0, `replicas` and `tier` can be changed on a running service: see [Change a Managed OpenSearch Service](/guides/change-a-managed-opensearch-service). From package 1.6.0, so can [six settings of OpenSearch itself](/guides/change-a-managed-opensearch-service#change-its-settings), such as whether a pattern may delete indices. Beside the size below, each node asks for 50 millicores and 96 MiB (64 before package 1.7.0) for the container that takes the backups and sets the passwords.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
-| `storage_gib` | 5 to 1000 GiB | 20 | Size of the data volume. OpenSearch stops accepting writes when it is 95% full. It can grow on a running service, never shrink. A backup needs room for a second copy of the indices while it runs, so give it at least two and a half times the data you expect. |
-| `memory_mib` | 1024 to 32768 MiB | 2048 | Memory for the node. Half of it is the JVM heap; the rest is left to the operating system's file cache, which OpenSearch depends on. |
-| `cpu_millicores` | 500 to 8000 | 500 | CPU for the node. |
+| `replicas` | 1 or 3 | 1 | Number of OpenSearch nodes, from package 1.7.0. With 3, an index that has a replica goes on when a node stops: see [Three nodes](#three-nodes). A running service can go from 1 to 3, not back. 2 is refused, because losing either one would stop the service. |
+| `tier` | 0 or 1 | 0 | Where the nodes run, from package 1.7.0. 0 is Standard: each one prefers a Kubernetes node of its own and shares one when the cluster has no other. 1 is Production: each one requires a Kubernetes node of its own and prefers a zone of its own. |
+| `storage_gib` | 5 to 1000 GiB | 20 | Size of each node's volume. OpenSearch stops accepting writes when it is 95% full. It can grow on a running service, never shrink. A backup needs room for a second copy of the indices while it runs, so give it at least two and a half times the data you expect. |
+| `memory_mib` | 1024 to 32768 MiB | 2048 | Memory for each node. Half of it is the JVM heap; the rest is left to the operating system's file cache, which OpenSearch depends on. |
+| `cpu_millicores` | 500 to 8000 | 500 | CPU for each node. |
+
+### Three nodes
+
+From package 1.7.0 a service can run three OpenSearch nodes behind the same address, and a service with one node [can grow to three](/guides/change-a-managed-opensearch-service#resize-the-service) while it is in use. **What keeps an index available is its replica.** OpenSearch gives an index one replica unless the application says otherwise, and such an index goes on when a node stops. An index created with `number_of_replicas` 0 lives on one node and waits while that node is away. Ankra does not change the settings of your indices: set `number_of_replicas` to 1 on the ones you want to keep available.
+
+| What happens | Writes to an index with a replica pause for about | An index with no replica, when it is on that node |
+|---|---|---|
+| A change restarts the nodes one at a time | 5 seconds at most, for each node | Until that node is back, about 3 minutes |
+| A node crashes | 6 seconds | Until that node is back |
+| The Kubernetes node under it is lost | 19 seconds | Until that node, or its volume on another node, is back |
+| A node hangs | 10 to 24 seconds | Until that node is back |
+| All three stop at once | 3 minutes | The same |
+
+These are measured on a small cluster with half a CPU for each node, and no confirmed write was lost in any of them. Searches pause for less. What to know before you choose:
+
+- **Send a write again when it fails.** While another node takes over, a write is refused or times out. A client that waits for the answer and sends again loses nothing.
+- **Going to three is one way.** The indices on a node that goes would go with it, so a service of three nodes cannot go back to one.
+- **Three nodes take three times the room**, and each keeps a volume of `storage_gib`. On a [playground](/get-started/playground) they count towards its quota.
+- **The Production tier** needs `replicas` 3, three Kubernetes nodes that can run them, and backups. It is refused on a playground, and for the same reasons as [PostgreSQL's](#postgresql).
 
 ## SeaweedFS
 
@@ -264,7 +285,7 @@ Ankra decides a service's [health](/concepts/managed-services#health) from these
 | PostgreSQL | CloudNativePG pods labelled `cnpg.io/cluster=postgresql`: the primary Ready, `instances` pods Ready, and one `Bound` volume claim per instance | `postgresql-rw` | `postgresql-app` |
 | Valkey | StatefulSet `valkey`, `1 + replicas` ready. From package 1.7.0 with `replicas` above 0, also StatefulSet `valkey-sentinel` and Deployment `valkey-haproxy` | `valkey-primary`, before package 1.7.0 `valkey` | `valkey-credentials` |
 | NATS | StatefulSet `nats`, `replicas` ready | `nats` | `nats-credentials` |
-| OpenSearch | StatefulSet `opensearch`, 1 ready | `opensearch` | `opensearch-credentials` |
+| OpenSearch | StatefulSet `opensearch`, `replicas` ready, 1 before package 1.7.0 | `opensearch` | `opensearch-credentials` |
 | SeaweedFS | Deployment `seaweedfs-all-in-one`, 1 available | `seaweedfs-all-in-one` | `seaweedfs-s3-secret` |
 | VictoriaLogs | StatefulSet `victoria-logs`, 1 ready | `victoria-logs` | `victoria-logs-credentials` |
 | VictoriaMetrics | StatefulSet `victoria-metrics`, 1 ready | `victoria-metrics` | `victoria-metrics-credentials` |
