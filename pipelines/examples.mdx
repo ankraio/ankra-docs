@@ -8,7 +8,7 @@ import { CliVersion } from "/snippets/cli-version.jsx";
 
 Each example is a complete file. Copy one, change the names, and validate it before you commit:
 
-<CliVersion since="0.27.0" />
+<CliVersion since="0.15.0" note="The validate --changed-file check further down needs v0.27.0." />
 
 ```bash
 ankra pipeline validate .ankra/pipeline.yaml
@@ -449,7 +449,7 @@ ankra pipeline schedules create --repository <repository-id> --cron "0 2 * * 1-5
 ankra pipeline schedules list --repository <repository-id>
 ```
 
-Use `--application my-app` instead of `--repository` when the repository backs an application. The schedule is listed with its cron and `--timezone` (UTC unless you set one).
+Use `--application my-app` instead of `--repository` when the repository backs an application. The schedule is listed with its cron and `--timezone` (UTC unless you set one). The list also names each `on.schedule` entry that no schedule starts, with the command that creates it.
 
 Dispatch it by hand:
 
@@ -457,9 +457,24 @@ Dispatch it by hand:
 ankra pipeline run --input environment=production --wait
 ```
 
+A second press of the same dispatch joins the run while it is still queued. A dispatch with other inputs starts a run of its own.
+
 - `stages` on the schedule names exactly what the nightly runs, `checkout` included. A re-run of a red nightly repeats the nightly, not the whole pipeline.
 - Cron fields are numeric only (`1-5`, not `MON-FRI`).
+- Two schedules that fire on the same commit start a run each, also when they fire in the same minute. A schedule that fires again while its own run has not started joins that run. In a [concurrency group](/guides/pipeline-reference#a-concurrency-policy-per-event) with `cancel_in_progress: true`, the later run cancels the earlier one. To let every schedule finish, write `cancel_in_progress: "${{ event.kind != 'schedule' }}"` and leave `cancel_queued` off for every run of the group: the later run then waits, and no newer run replaces it while it waits.
 - `on_failure` stages run after the main stages, and only when one of them failed. Here it keeps the Playwright traces of a red night. A failed run already raises `pipeline_run_failed`, which your [notification rules](/guides/notification-routing) send to Slack or Teams.
+
+### When a scheduled run fails
+
+A scheduled run has no pusher, so Ankra emails the one person who looks after the schedule. That is the first of these who is still a member and can work on the repository: whoever last changed the schedule, whoever created it, whoever last approved the repository's pipeline, then the organisation's earliest owner or admin. Nobody else is emailed, and a member with read-only access is never chosen.
+
+- **The first failure** sends an email that says what failed and why, since when, and how many runs in a row. It links to the run and, when the run needs an organisation variable this organisation does not have, to **Add** that variable with its name filled in.
+- **While it keeps failing**, a reminder comes once a newer run has failed: after 3 days, then 7, then every 30.
+- **When it works again**, one short note says so.
+
+The email never quotes a secret or the run's log. A schedule that was already failing when these emails started gets one first email, not one per earlier failure, provided its last failure is less than 8 days old.
+
+Turn these emails off with **Failed scheduled runs** under **What you are told about** at `/next/account/notifications`, or with the link at the bottom of any of them. Turning off email altogether stops them too.
 
 ## A tagged release
 
@@ -469,7 +484,7 @@ A push of a `v*` tag builds, scans and gates, then publishes with a moving `late
 apiVersion: ankra.io/v1
 kind: Pipeline
 metadata:
-  name: "agent"
+  name: "my-service"
 on:
   push:
     branches: ["main"]
@@ -511,25 +526,38 @@ Each extra tag is a manifest re-tag of the one gate-approved digest. No layer is
 
 ## Tests on each CPU architecture
 
-One stage per architecture, each placed by `runs_on` on matching nodes of your CI cluster.
+One stage per architecture, each placed by `runs_on.arch` on matching nodes of your CI cluster. Your CI cluster needs nodes of each architecture, and every image the stages run must be published for both.
 
-```yaml
-- name: "test-amd64"
-  kind: "run"
-  image: "golang:1.26"
-  needs: ["checkout"]
-  runs_on:
-    node_selector:
-      kubernetes.io/arch: "amd64"
-  run: "go test ./..."
-- name: "test-arm64"
-  kind: "run"
-  image: "golang:1.26"
-  needs: ["checkout"]
-  runs_on:
-    node_selector:
-      kubernetes.io/arch: "arm64"
-  run: "go test ./..."
+The two stages read one checkout but run on different nodes, so the run needs a workspace for each step. With the default shared workspace, every step of a run is held to the node the run's workspace is on, and the stage of the other architecture could never be scheduled. Turn step workspaces on for the CI cluster (the checkout travels between steps through your organisation's ready backup vault, or the Ankra-managed default vault when it has none):
+
+<CliVersion since="0.55.0" command="cluster agent ci set --step-workspaces" />
+
+```bash
+ankra cluster agent ci set --step-workspaces on --cluster <ci-cluster>
 ```
 
-`runs_on` is a protected section, and the organisation's pipeline policy decides which node selectors a pipeline may ask for. Your CI cluster needs nodes of each architecture.
+Then declare `per_step` in the pipeline:
+
+```yaml
+workspace:
+  mode: "per_step"
+stages:
+  - name: "checkout"
+    kind: "checkout"
+  - name: "test-amd64"
+    kind: "run"
+    image: "golang:1.26"
+    needs: ["checkout"]
+    runs_on:
+      arch: "amd64"
+    run: "go test ./..."
+  - name: "test-arm64"
+    kind: "run"
+    image: "golang:1.26"
+    needs: ["checkout"]
+    runs_on:
+      arch: "arm64"
+    run: "go test ./..."
+```
+
+`runs_on.arch` is not protected, so a pull request may add these stages. A run that cannot get step workspaces runs on the shared workspace, and its stage of the other architecture is held to the run's node and never scheduled: it waits out its time budget rather than failing within two minutes. See [CPU architecture](/guides/ankra-pipelines#cpu-architecture) for building images per architecture.

@@ -90,6 +90,23 @@ flowchart LR
 - **A restricted fork run and a tag run get no shared cache at all.** Every declared path starts empty, and the step records `caches are not shared with fork runs` or `caches are not shared with tag runs`.
 - **Scopes are per repository.** One repository never restores another's cache. A cache archive is not tied to a cluster, so a run restores it on whichever cluster it runs. On an older agent, a cache volume is per cluster as well.
 
+### Read only what the default branch saved
+
+When the default branch holds nothing under a key, a pull request restores what an earlier pull request saved there. Some content must not come from another branch, such as recorded test answers a pull request is compared with. Give that cache a `read_scope`:
+
+```yaml
+cache:
+  - key: "recordings-v1"
+    paths: [".recordings"]
+    fallback: "none"
+    read_scope: "default_branch"
+```
+
+- A run on the default branch restores and saves it as usual.
+- On the default branch, Ankra never uses another run's result in place of its step, so the cache gets filled. A publish stage that needs the step is built in full instead of [promoted](/pipelines/fast-ci#build-once-promote-on-merge).
+- Any other run restores only what the default branch saved. When there is nothing, the path starts empty. The run does not save the cache.
+- `default_branch` is the only value, and the cache must also declare `fallback: "none"`. Otherwise Ankra refuses the pipeline file.
+
 `cache` is a [protected section](/pipelines/how-it-works#logic-is-open-authority-is-closed). A pull request can rewrite its scripts, but it cannot change which earlier output is restored into the workspace until the change reaches the default branch and an administrator approves it.
 
 ## Writing good keys
@@ -220,19 +237,36 @@ Every step records one result for all its caches, and one entry per cache. `ankr
 
 ```bash
 ankra pipeline get <run-id>                    # CACHE column per step
-ankra pipeline get <run-id> --step test        # one row per cache: outcome, bytes, time, saved
+ankra pipeline get <run-id> --step test        # one row per cache: outcome, bytes, time, saved; rate and save time from 0.105.0
 ```
+
+### What the caches cost each step
+
+<CliVersion since="0.105.0" />
+
+When the agent reported times, `ankra pipeline get <run-id>` also prints a **Cache time per step** section: per step, how many caches hit, were restored, missed or failed, the total restore time with the download rate, and the total save time.
+
+```text
+Cache time per step:
+  build (attempt 1): 2 hit, 1 miss; restore 14.2s (212.0 MiB, 14.9 MiB/s), save 6.8s
+```
+
+The same numbers are in the run API: every entry of a step's `caches` carries `duration_ms` (restore), `bytes` (downloaded) and `save_duration_ms` (packing and uploading the archive, whether or not the vault accepted it; `0` when no save ran or the agent predates reporting it). A restore that takes long for few bytes points at the path to the vault, not at the cache.
 
 | `cache_result` | Meaning |
 | --- | --- |
 | `hit` | Every declared cache was restored, by its exact key or a `restore_keys` prefix |
 | `partial` | Some caches were restored and others were not |
-| `miss` | Nothing was stored yet for any declared cache. Normal on a first run or a new key |
+| `miss` | No declared cache was restored: nothing was stored yet in the vault the run saves to. On a cluster whose agent supports it, also an archive that could not be downloaded or would not start to unpack, when nothing was unpacked. Normal on a first run, a new key, or the first run after your pipelines move to another vault |
 | `restore_failed` | No cache was restored and at least one restore failed. The step ran cold because something broke |
 | `disabled` | No cache was shared with the step, for example a fork run, or `fallback: none` on an older agent |
 | `unknown` | Nothing was reported. Never read it as a miss |
 
-A failed restore never fails the step. The step starts cold and logs a line starting `[ankra] cache` that says why: the key could not be computed (`key_unresolvable`), the archive did not download or unpack, or the restore pod was not scheduled or timed out.
+A cache or workspace archive is downloaded in parts when its vault supports that. From agent 2.1.1477, a part that is cut short is asked for again by itself, up to five times while the restore still has time.
+
+From agent 2.1.1406, a cache whose key has a stored entry ends the step before it starts when its restore runs out of time or loses its download to the connection (the vault answers 408, 429 or a 5xx, or the connection drops). The step fails as Ankra's, `agent_infra`, naming the cache, and Ankra runs it again: a build cache that does not arrive would otherwise spend the step's budget compiling cold, and that failure read as yours. From agent 2.1.1456, the restores of one step have ten minutes together (seven before). With [step placement](/pipelines/where-pipelines-run#move-a-waiting-step-to-another-cluster) `on`, the retry after a restore that ran out of time goes to another cluster of the CI pool that has room. Every other failed restore starts the step cold and logs a line starting `[ankra] cache` that says why: the key could not be computed (`key_unresolvable`), the archive did not download or unpack, or the restore pod was not scheduled. When nothing had been unpacked yet and the download was not lost to the connection, a cluster whose agent supports it counts the cache as a `miss` and saves it afterwards, as the next paragraph explains.
+
+On a cluster whose agent supports it, a restore that fails before anything is unpacked, for example because the vault no longer holds the archive, counts as a `miss`: the step saves the cache when it succeeds, so the next run is warm again, and Ankra stops offering an archive its vault confirms is gone. An older agent reports it as `restore_failed` and does not save that cache. A restore that breaks after unpacking began is `restore_failed`, and that cache is not saved, because its directory may hold part of an archive. Archives are only offered from the vault the run saves to, so after your pipelines move to another vault each cache misses once and then refills there.
 
 ## See what is cached
 
@@ -280,6 +314,7 @@ Under the list, the tab names the newest run on the default branch that ran with
 | because no run had saved them before | No run of any branch had the cache |
 | because no run on the default branch had saved them before | Only runs outside the default branch had it, and the default branch never reads [their copy](#trust-scopes-a-branch-can-never-poison-main) |
 | because restoring them failed | The restore broke and the step started cold |
+| after they were cleared | Someone [cleared the cache](#clear-a-cache) after the last default-branch run that had it |
 | The records do not show why | Ankra does not guess. Old runs are removed, and a reason can go with them |
 
 When the caches of one run were cold for different reasons, each cache is listed with its own.
@@ -296,6 +331,18 @@ cache:
 ```
 
 A `name` is a label of up to 60 characters on one line, and it wins over the name Ankra knows for the path. No run reads it. It is the one part of a `cache` entry that is not protected, so adding or changing it needs no approval. A cache with no name is shown by its key.
+
+### Clear a cache
+
+A cache that went bad, or filled up with things no run needs, can start fresh. Press **Clear** on its row and confirm. Clear takes out one trust scope's copy at that path, every row of it on every cluster: the default branch's, or the one other branches share. The other copy is kept.
+
+From then on no run restores it, and the next run fills it again and takes longer. The old volume is deleted about a day later, so a step still using it is not cut off. Until then the old volume and the new one both take storage. The row then says what was cleared, or that nothing was left to clear.
+
+Clear needs `pipelines.operate`, the permission that re-runs and cancels a run. Without it the tab shows no **Clear**.
+
+## Caches on the node
+
+Where the vault is far from the CI cluster, the download is the slow part of a restore. A cluster whose agent sizes a node cache to each node can keep a copy of each archive on the node's own disk so the next restore there skips it: see [Cache archives on the node](/guides/ankra-pipelines#cache-archives-on-the-node). It is off by default, the cluster's CI settings say whether its agent can do it (`supports_node_local_cache`), and each cache's report says whether it was served from the node (`source: node_local`).
 
 ## Limits and retention
 
@@ -317,6 +364,25 @@ A `build` stage needs no `cache:` block. Every image build imports and exports a
 - `build.cache_to` in your pipeline is used only when no organisation cache could be resolved.
 
 To get the most from it, order your Dockerfile so what changes least comes first: copy the lock file and install dependencies before you copy the source.
+
+### See what the layer cache saved
+
+Every image build records three values on its step, next to `image_digest`:
+
+| Output | Meaning |
+|---|---|
+| `build_seconds` | How long the builder ran, source fetch excluded. |
+| `build_layers_total` | How many Dockerfile instructions the build resolved. |
+| `build_layers_cached` | How many of them the layer cache answered without running. |
+
+The step's log ends the build with one line, for example `[build] 11 of 14 instructions came from the layer cache; the builder ran 74 s.`, also when the build fails. A build whose Dockerfile has no instruction reports `build_seconds` only.
+
+```sh
+ankra pipeline get <run> --repository <repository-id> -o json \
+  | jq '.steps[] | select(.kind == "build") | .outputs | {build_seconds, build_layers_total, build_layers_cached}'
+```
+
+A cold build reports `build_layers_cached` of 0. If a repository's builds stay at 0 after the first run of its default branch, check that the run may push (a restricted fork run neither reads nor writes the cache) and that the Dockerfile copies the lock file before the source.
 
 ## Set a cache once for every stage
 
