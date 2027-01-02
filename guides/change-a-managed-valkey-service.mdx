@@ -5,7 +5,7 @@ description: Resize a running Valkey service or grow its storage, change its set
 
 A managed Valkey service that Ankra runs in your cluster can change after setup in five ways:
 
-- **Resize** it: more or fewer read replicas, more storage, other CPU, or more memory.
+- **Resize** it: more or fewer copies, the Standard or Production tier, more storage, other CPU, or more memory.
 - **Change its settings**, such as what happens when its memory is full, from package 1.6.0.
 - **Upgrade** it to a newer version of its package.
 - **Roll back** an upgrade whose roll failed, to the version the service ran before.
@@ -34,7 +34,8 @@ A resize changes any of these settings and keeps the others. The ranges are the 
 
 | Setting | What it can become |
 |---------|--------------------|
-| `replicas` | 0 to 2 read replicas beside the primary |
+| `replicas` | 0 to 2 copies beside the one that takes the writes. From package 1.7.0, a service with several copies cannot go back to one |
+| `tier` | 0 (Standard) or 1 (Production), from package 1.7.0. The Production tier needs `replicas` 2 and three nodes that can run them. A service upgraded from an earlier package cannot change it |
 | `storage_gib` | Larger than now, up to 100. Storage never shrinks. The size it has now is accepted too when its volumes or its StatefulSet have less: see [When the volumes have less storage than the service](#when-the-volumes-have-less-storage-than-the-service) |
 | `memory_mib` | Larger than now, up to 16384. Memory never shrinks, except to take back a larger size that never reached the pods: see [When a resize was not deployed](#when-a-resize-was-not-deployed) |
 | `cpu_millicores` | 50 to 4000 |
@@ -44,10 +45,12 @@ Storage grows only when the volumes' StorageClass allows volume expansion; the r
 What happens to the running cache depends on what changes, and the review says it in its `effects`:
 
 - **More storage.** Ankra grows every pod's volume to the new size, without a restart where the StorageClass expands volumes online. It then removes the service's StatefulSet with its pods kept running, and the StatefulSet deployed again with the larger size takes the same pods over without restarting them. In the few seconds between, a pod that stops is not started again. A replica you add later starts with the new size.
-- **More replicas.** Valkey adds them one at a time, and the primary keeps serving reads and writes. Each new replica copies the whole dataset from the primary after it starts, and the read-replicas address `valkey-read` sends it reads before that copy has finished, so reads there can miss keys that exist until it has. Reads through the primary address `valkey` do not.
-- **Fewer replicas.** Valkey removes the highest-numbered first, and the primary keeps serving. A removed replica's volume stays in the service's namespace until the service is deleted.
-- **CPU or memory.** Valkey restarts each pod with the new values, the replicas first (any the same review adds start before) and the primary last. The replicas keep serving reads; writes are refused while the primary restarts and reloads its snapshot, which takes longer the larger the dataset. A service left with no replica refuses every connection until its primary is back.
+- **More copies.** Valkey adds them one at a time, and each copies the whole dataset before it serves anything. The copy the service had restarts last, once the new ones are in step, and writes wait until another has taken over, usually for less than ten seconds. From then on [another copy takes over by itself](/reference/managed-services#several-copies) when one stops. When a new copy finds no room, or the copying takes longer than about 10 minutes, the deployment is shown as failed but it is not undone: the service goes on with the copies it has, and the others join by themselves. With `replicas` 2, do not restart the copy you had until another has joined, because it would then refuse writes until one does.
+- **Three copies to two.** Valkey removes the highest-numbered one and restarts the others one at a time. The removed copy's volume stays in the service's namespace until the service is deleted.
+- **CPU or memory.** Valkey restarts each pod with the new values, one at a time. With several copies, another one takes the writes before the one that has them stops: writes pause for about a second, and each connection closes once. With one copy, the service refuses every connection until its pod is back and has loaded its snapshot, which takes longer the larger the dataset.
 - **Memory.** The cache holds up to 60% of the new memory before it evicts the least recently used keys. When that is more than a snapshot on the service's volume can hold, the review says so: Valkey refuses writes while its last snapshot failed. Grow the storage in the same review to avoid it.
+
+On a package before 1.7.0, `replicas` adds read replicas that do not take over: writes are refused while the primary restarts or is down. [Upgrade the service](#upgrade-the-service) first.
 
 On a playground, the review is refused when the resized service would not fit the playground's quota, as at setup.
 
@@ -103,6 +106,8 @@ When no node has room for the new CPU or memory, the resize's deployment fails a
 So a review compares with what the pods run with. When that is not the size the service has in Ankra, `plan.runs_with` says what it is, and `effects` says whether the change restarts them. To take the resize back, ask for the size they run with: Ankra records it without restarting them. To get a larger size after all, ask for one a node has room for.
 
 A smaller `memory_mib` is accepted this way only after the deployment of the larger one has failed. While that deployment is still to come or running, the review is refused; try again once it has ended.
+
+When the larger `memory_mib` came in the same change as the service's first extra copies, its failed deployment is not undone: the copy you had runs on, and needs a node with the larger size free when it restarts next. If no node has that, take the memory back soon. Ankra accepts less memory for at most 20 hours after the change, and only until a copy has started with the larger size. It no longer accepts it once the cluster has been stopped.
 
 ### When the volumes have less storage than the service
 
@@ -175,11 +180,11 @@ Every change restarts each pod once, the primary last, as a change of CPU or mem
 
 ## Upgrade the service
 
-An upgrade moves the service to a newer version of its own package. Package 1.5.0 is the first that [backs the service up](/guides/back-up-and-restore-a-managed-valkey-service) and whose credential can be rotated, so a service on 1.4.0 or earlier upgrades to it first. Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
+An upgrade moves the service to a newer version of its own package. Package 1.5.0 is the first that [backs the service up](/guides/back-up-and-restore-a-managed-valkey-service) and whose credential can be rotated, and 1.7.0 the first whose copies take over from each other: see [The move to 1.7.0](#the-move-to-1-7-0). Name the version as `target_version_id`, or leave it out to move to the newest version your organisation can use. [List visible package versions](/api-reference/services/list-visible-package-versions) lists the versions with their ids.
 
 The review shows the package version and Valkey version the service moves from and to, the changelog between them, the disruption, the applications connected and, when the new version is the first to back the service up, what is decided about its backups. The service keeps its name, data, credentials, connections and size.
 
-- **Each pod restarts once onto the new Valkey image**, the read replicas first and the primary last. While the primary restarts and reloads its data, writes are refused and reads go on from the replicas. A service with no replica refuses every connection until its pod is back.
+- **Each pod restarts once onto the new Valkey image**, one at a time. With several copies on package 1.7.0 or later, another one takes the writes before the one that has them stops. A service with one copy refuses every connection until its pod is back.
 - **A newer Valkey minor version cannot be rolled back.** It may save its data in a format the older version cannot read, so the review of such an upgrade is refused unless the service has a complete restore point less than 24 hours old. [Take one](/guides/back-up-and-restore-a-managed-valkey-service) first.
 - **An upgrade is refused unless the service is serving.** [Rolling back an upgrade whose roll failed](#roll-back-an-upgrade-whose-roll-failed) is the exception. An upgrade is also refused while a resize or retirement review of the service is open.
 
@@ -217,6 +222,16 @@ The review shows the package version and Valkey version the service moves from a
   </Tab>
 </Tabs>
 
+### The move to 1.7.0
+
+From 1.7.0 the service's address is `valkey-primary` and not `valkey`, so that it always reaches the copy that takes the writes.
+
+- **A service with one copy** upgrades with its applications connected. They keep working at `valkey`, which goes on reaching the one copy. Before you add copies, each application needs the new address: disconnect it from the service, connect it again and deploy it. A review that adds copies too early is refused and names the applications that still have the old one.
+- **A service with read replicas** cannot upgrade while an application is connected, because `valkey` would reach every copy and only one takes writes. Set `replicas` to 0, upgrade, give each application the new address as above, and add the copies back.
+- **Public access** turned on before the upgrade keeps working with one copy. To change it or to add copies, turn it off and on again. A service with read replicas needs it turned off before the upgrade.
+- **Anything you connected by hand** to `valkey` must use `valkey-primary` before you add copies. Ankra cannot see it.
+- **A rollback to 1.6.0 or earlier** is refused while an application has the new address. Disconnect it first.
+
 ---
 
 ## Roll back an upgrade whose roll failed
@@ -231,7 +246,7 @@ A rollback moves back the package version and the Valkey image, and the pods res
 
 Rotating changes the password of `app`, the user applications connect with, which the service keeps in the Secret `valkey-credentials`. Ankra generates the new password in the cluster and never sees, stores or logs it. The administrator's password, which no application is given, does not change. The service needs package 1.5.0 or later. A review is refused while the service is being deployed, and after a deployment of it failed.
 
-Valkey's pods restart one at a time onto the new password, the read replicas first and the primary last. Until the primary has restarted it accepts only the old password, so an application that deploys during the restart is refused by it until the restart has finished. A service with no replica, the default, refuses every connection until its one pod is back.
+Valkey's pods restart one at a time onto the new password. Until the copy that takes the writes has restarted, or another has taken over from it, it accepts only the old password, so an application that deploys during the restart is refused until then. A service with one copy, the default, refuses every connection until its pod is back.
 
 Every application connected with the credential is affected, and the review names each one. Its connections close when Valkey restarts, and it cannot connect again until its next deploy, which copies the new password into its connection. There is no period in which both passwords work, so deploy each application once the pods are back.
 
