@@ -113,12 +113,14 @@ All of these run on pushes to `main`, pull requests into `main` and manual runs.
         run: |
           case "$(corepack yarn --version)" in
             1.*) corepack yarn install --frozen-lockfile ;;
-            *) corepack yarn install --immutable ;;
+            *)
+              mkdir -p /workspace/.ankra-node-cache/tmp
+              TMPDIR=/workspace/.ankra-node-cache/tmp corepack yarn install --immutable ;;
           esac
           corepack yarn test
     ```
 
-    The `case` picks the install flag your Yarn version accepts: Yarn 1 takes `--frozen-lockfile`, and Yarn 2 and later take `--immutable`.
+    The `case` picks the install flag your Yarn version accepts: Yarn 1 takes `--frozen-lockfile`, and Yarn 2 and later take `--immutable`. Yarn 2 and later also unpack every package in the temporary directory. `/tmp` is too small for most web projects, so the install uses one in the workspace.
   </Tab>
   <Tab title="Python (pip)">
     ```yaml
@@ -302,6 +304,8 @@ Every step gets 500m of CPU, 1Gi of memory and 30 minutes unless the stage asks 
       npm test
 ```
 
+A step and the services beside it run on one node, so together they must fit in what a node of your cluster has free: read it with `ankra cluster get nodes` and `ankra cluster top`. A step that asks for more than any node has fails with `never_schedulable`.
+
 `resources` and `timeout` are protected settings, so they apply once an administrator approves them. One step can ask for up to 8 CPU cores, 32Gi of memory and 6 hours.
 
 ## Test against a Postgres database
@@ -325,7 +329,6 @@ services:
   postgres:
     image: "postgres:17"
     env:
-      PGDATA: "/var/lib/postgresql/data/pgdata"
       POSTGRES_USER: "app"
       POSTGRES_PASSWORD: "ci-only-password"
       POSTGRES_DB: "app_test"
@@ -366,11 +369,19 @@ stages:
       pytest
 ```
 
-Three details matter, and each one fails in a confusing way when it is missing:
+Two details matter, and each one fails in a confusing way when it is missing:
 
-- **Use a Debian-based Postgres image** such as `postgres:17`, not an Alpine one. The sidecar also runs as a non-root user, and the Debian image's entrypoint is the one that can initialise a database that way.
-- **Set `PGDATA` to a subdirectory.** The image's own data directory belongs to another user, and Postgres cannot take it over, so the sidecar would restart in a loop and the step would never start.
+- **Use a stock Postgres image** such as `postgres:17`, `pgvector/pgvector`, `postgis/postgis` or `timescale/timescaledb`. The sidecar runs as a non-root user, so Ankra gives these images a data directory of their own: see [Database services](#database-services).
 - **Install before you switch to `services`.** The `services` tier has no internet access, so a package install in the test stage fails. Install in an earlier stage on `egress-https` and reuse what it left in `/workspace`.
+
+### Database services
+
+A service runs as uid 65532, never as root, and a database image's own data directory belongs to the image's user. So the stock `postgres` (with `pgvector`, `postgis` and `timescaledb`), `mariadb` and `mongo` images each get an empty volume of up to 10Gi at their data directory, in their own sidecar only:
+
+- **postgres:** `/var/lib/postgresql/data`, and `PGDATA=/var/lib/postgresql/data/pgdata` when you set no `PGDATA`. A `PGDATA` you set inside that directory keeps the volume. A `PGDATA` anywhere else gets no volume. Before PostgreSQL 18, `PGDATA=/var/lib/postgresql/data` itself does not start, so use a directory inside it.
+- **mariadb:** `/var/lib/mysql`. **mongo:** `/data/db` and `/data/configdb`.
+
+A database that writes more than 10Gi has its pod evicted, and the step fails naming the service. A service that crashes before it is ready fails the step at once, with its last log lines. `mysql`, `redis` and `rabbitmq` start as they are.
 
 The `ready` probe holds the test step until Postgres accepts connections. The password here is for this throwaway database only - use a pipeline secret (below) for anything real. `services`, the `services` network tier, `cache` and `resources` are protected, so approve the pipeline before you rely on them.
 
@@ -436,6 +447,8 @@ stages:
 ```
 
 A secret arrives as a **file**, `/run/agent-secrets/<name>`, not as an environment variable. Ankra never writes it into the pipeline or a log; if the step prints it, the agent replaces an exact copy of 8 characters or more with `[redacted]`, so do not print it encoded. `from` is `org_variable` for an organisation variable, `app_env_secret` for the linked application's environment secret, or `registry` for a registry login. Only the stages that list a secret can read it, and pull requests from forks get none.
+
+When your organisation uses [projects](/concepts/projects), a pipeline can use what its own repository's project holds and what the whole organisation shares. A step that names another project's variable, registry or registry login, or deploys to another project's Pages site, does not run, and its message says which one it was.
 
 `secrets` is a protected setting. Merge the declaration to the default branch and approve it before the first run that needs it - a pull request that adds a secret runs without it until then.
 
