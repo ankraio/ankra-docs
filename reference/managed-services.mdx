@@ -3,7 +3,7 @@ title: Managed Service Settings
 description: Every setting of the Ankra managed services, with its range, default and unit, and what it changes in the running service - and what Ankra checks for each service's health and readiness.
 ---
 
-You choose these settings when you [set up a service](/guides/set-up-a-managed-service). Each one is a whole number within its range, and a field left empty takes the default. A running PostgreSQL service can be [resized](/guides/change-a-managed-postgresql-service#resize-the-service), and its [PostgreSQL parameters changed](/guides/change-a-managed-postgresql-service#change-postgresql-parameters), with the API, MCP, Ask Ankra and the CLI from 0.109.0; a [Valkey](/guides/change-a-managed-valkey-service) service's replicas, CPU, memory and storage, a [NATS](/guides/change-a-managed-nats-service) service's CPU, memory and storage, and a [VictoriaMetrics](/guides/change-a-managed-victoriametrics-service) service's retention, CPU, memory and storage can be resized the same way. The other services keep the settings they were set up with, so size them for what you need from the start. Each section below describes the newest version of its package, which a new setup installs unless another version is named, and lists that version's settings.
+You choose these settings when you [set up a service](/guides/set-up-a-managed-service). Each one is a whole number within its range, and a field left empty takes the default. A running PostgreSQL service can be [resized](/guides/change-a-managed-postgresql-service#resize-the-service), and its [PostgreSQL parameters changed](/guides/change-a-managed-postgresql-service#change-postgresql-parameters), with the API, MCP, Ask Ankra and the CLI from 0.109.0; a [Valkey](/guides/change-a-managed-valkey-service) service's replicas, CPU, memory and storage, a [NATS](/guides/change-a-managed-nats-service) service's tier, CPU, memory and storage, and a [VictoriaMetrics](/guides/change-a-managed-victoriametrics-service) service's retention, CPU, memory and storage can be resized the same way. The other services keep the settings they were set up with, so size them for what you need from the start. Each section below describes the newest version of its package, which a new setup installs unless another version is named, and lists that version's settings.
 
 Three rules hold for every service:
 
@@ -20,8 +20,8 @@ A new service is set up at the newest version of its package unless you name ano
 | Package | Newest version | Oldest version for a new service |
 |---------|----------------|----------------------------------|
 | `postgresql` | 1.13.0 | 1.9.0 |
-| `valkey` | 1.6.0 | 1.4.0 |
-| `nats` | 1.5.0 | 1.4.0 |
+| `valkey` | 1.7.0 | 1.7.0 |
+| `nats` | 1.6.0 | 1.6.0 |
 | `opensearch` | 1.6.0 | 1.5.0 |
 | `seaweedfs` | 1.8.0 | 1.6.0 |
 | `victoria-logs` | 1.4.0 | 1.3.0 |
@@ -91,29 +91,68 @@ The two disk rules read the kubelet's volume statistics (`kubelet_volume_stats_a
 
 ## Valkey
 
-Package `valkey` 1.6.0: Valkey 9.1.5. From 1.5.0 the service is backed up daily, and each restore point carries every pod's snapshot volume. [Back Up and Restore a Managed Valkey Service](/guides/back-up-and-restore-a-managed-valkey-service) says which vault, and what a service rolled back to an earlier version keeps.
+Package `valkey` 1.7.0: Valkey 9.1.5. From 1.5.0 the service is backed up daily, and each restore point carries every pod's snapshot volume. [Back Up and Restore a Managed Valkey Service](/guides/back-up-and-restore-a-managed-valkey-service) says which vault, and what a service rolled back to an earlier version keeps.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
-| `replicas` | 0 to 2 | 0 | Read-only replicas of the primary, served through the read-replicas address. 0 is a single primary. Replicas add read capacity and a warm copy of the data, but they do not take over writes while the primary is down. |
+| `replicas` | 0 to 2 | 0 | Copies beside the one that takes the writes. 0 is a single copy. With 1 or 2, another copy takes over by itself when that one stops: see [Several copies](#several-copies). Every copy serves reads through the read-replicas address. |
+| `tier` | 0 or 1 | 0 | Where the copies run. 0 is Standard: each copy prefers a node of its own and shares one when the cluster has no other. 1 is Production: each copy requires a node of its own and prefers a zone of its own. |
 | `memory_mib` | 128 to 16384 MiB | 256 | Memory for each pod. The cache holds at most 60% of it, then evicts the least recently used keys. |
 | `storage_gib` | 1 to 100 GiB | 2 | Size of each pod's snapshot volume. It needs to hold one snapshot of the data, which is at most 60% of `memory_mib`. Snapshots let a restarted pod come back with its data. |
 | `cpu_millicores` | 50 to 4000 | 100 | CPU for each pod. |
 
-`replicas`, `cpu_millicores`, a larger `storage_gib` and a larger `memory_mib` can be changed on a running service: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service). From package 1.6.0, so can [five settings of Valkey itself](/guides/change-a-managed-valkey-service#change-its-settings), such as what happens when its memory is full.
+`replicas`, `tier`, `cpu_millicores`, a larger `storage_gib` and a larger `memory_mib` can be changed on a running service: see [Change a Managed Valkey Service](/guides/change-a-managed-valkey-service). From package 1.6.0, so can [five settings of Valkey itself](/guides/change-a-managed-valkey-service#change-its-settings), such as what happens when its memory is full.
+
+### Several copies
+
+From package 1.7.0, a service with `replicas` 1 or 2 keeps working when the copy that takes the writes stops. Another copy takes over, and your applications keep the one address they were given, `valkey-primary`. Your client needs no support for Valkey Sentinel. It does need to reconnect, because the connections open at that moment close.
+
+| What happens, with three copies | Writes pause for about |
+|---|---|
+| A change restarts the copies one at a time | 1 second |
+| The copy that takes the writes crashes or hangs | 7 to 8 seconds |
+| The node under it is lost | 8 to 10 seconds |
+| Every copy stops at once | 2 minutes, most of it attaching the volumes again |
+
+These are measured on a small cluster, with no confirmed write lost in the first three. What to know before you choose:
+
+- **Use three copies for data you want to keep.** With `replicas` 2, writes are refused when no other copy has kept up in the last 5 seconds, so a copy that is cut off from the others cannot go on accepting writes that would be lost. With `replicas` 1 that check is off, because one stopped copy would stop every write.
+- **The last moment of writes can still be lost.** The copies follow each other asynchronously, and each saves a snapshot, not every write. If all of them crash at the same moment, the service goes back to its last snapshot.
+- **Several copies take more room.** Beside the copies run three small pods that decide which copy takes the writes, and two that pass connections on to it. Each of those two may use up to 1 GiB of memory. On a [playground](/get-started/playground) they count towards its quota.
+- **The Production tier** needs `replicas` 2, three nodes that can run them, and backups. It is refused on a playground, and for the same reasons as [PostgreSQL's](#postgresql).
 
 ## NATS
 
-Package `nats` 1.5.0: NATS 2.15.3 with JetStream, from an image pinned by its digest, backed up daily into your backup vault, with a [user of its own](/guides/change-a-managed-nats-service#users-of-their-own) for every application connected to it: by default in the account `shared`, where the applications exchange messages and manage streams, without server, account or cluster administration, or in an account of its own. Package 1.3.0 gave every application the shared user `app`, and 1.2.0 ran NATS 2.15.0 and is not backed up.
+Package `nats` 1.6.0: NATS 2.15.3 with JetStream, from an image pinned by its digest, backed up daily into your backup vault, with a [user of its own](/guides/change-a-managed-nats-service#users-of-their-own) for every application connected to it: by default in the account `shared`, where the applications exchange messages and manage streams, without server, account or cluster administration, or in an account of its own. Package 1.3.0 gave every application the shared user `app`, and 1.2.0 ran NATS 2.15.0 and is not backed up.
 
 | Setting | Range | Default | What it changes |
 |---------|-------|---------|-----------------|
-| `replicas` | 1 | 1 | Number of servers. This version runs a single server. |
-| `storage_gib` | 1 to 1000 GiB | 10 | Size of the JetStream volume. Streams may use up to 90% of it. |
-| `memory_mib` | 128 to 16384 MiB | 256 | Memory for the server. Its Go runtime is told to stay under 80% of it. |
-| `cpu_millicores` | 50 to 4000 | 100 | CPU for the server. |
+| `replicas` | 1 or 3 | 1 | Number of servers, chosen once: it cannot change after setup. With 3, a stream with three replicas goes on when one server stops: see [Three servers](#three-servers). 2 is refused, because losing either one would stop every stream kept on both. |
+| `tier` | 0 or 1 | 0 | Where the servers run. 0 is Standard: each server prefers a node of its own and shares one when the cluster has no other. 1 is Production: each server requires a node of its own and prefers a zone of its own. |
+| `storage_gib` | 1 to 1000 GiB | 10 | Size of each server's JetStream volume. Streams may use up to 90% of it. |
+| `memory_mib` | 128 to 16384 MiB | 256 | Memory for each server. Its Go runtime is told to stay under 80% of it. |
+| `cpu_millicores` | 50 to 4000 | 100 | CPU for each server. |
 
-`cpu_millicores`, a larger `memory_mib` and a larger `storage_gib` can be changed on a running service, the service can be upgraded to a newer package version, and its password can be changed: see [Change a Managed NATS Service](/guides/change-a-managed-nats-service). From package 1.5.0, so can [six settings of NATS itself](/guides/change-a-managed-nats-service#change-its-settings), such as when it writes messages to the disk. `replicas` cannot change.
+`cpu_millicores`, a larger `memory_mib`, a larger `storage_gib` and, with three servers, `tier` can be changed on a running service, the service can be upgraded to a newer package version, and its password can be changed: see [Change a Managed NATS Service](/guides/change-a-managed-nats-service). From package 1.5.0, so can [six settings of NATS itself](/guides/change-a-managed-nats-service#change-its-settings), such as when it writes messages to the disk. `replicas` cannot change.
+
+### Three servers
+
+From package 1.6.0 a new service can run three servers in one cluster, behind the same address. **Ask for three replicas on every stream you want to keep available.** NATS gives a stream one replica unless the application asks for more, and a stream with one replica lives on one server and waits while that server is away. Set `Replicas: 3` where your application creates the stream, or raise a stream you have with `nats stream edit <stream> --replicas=3`, as a user that manages streams.
+
+| What happens | A stream with three replicas pauses for about | A stream with one replica, when it is on that server |
+|---|---|---|
+| A change restarts the servers one at a time | Less than 1 second | Until that server is back, a few seconds |
+| The server that leads the stream crashes or hangs | 4 to 7 seconds | Until that server is back |
+| The node under it is lost | 8 seconds | Until that node, or its volume on another node, is back |
+| Every server stops at once | 11 seconds after a crash, 50 when their pods have to be created again | The same |
+
+These are measured on a small cluster, and no confirmed message was lost in any of them. What to know before you choose:
+
+- **The number is chosen once.** NATS cannot turn one server into three and keep its streams. To move from one to three, set up a new service with `replicas` 3 and move the applications and their streams to it, for example with `nats stream backup` and `nats stream restore`.
+- **Publish with a retry.** While another server takes over, a publish is refused or times out. A client that waits for the confirmation and sends again loses nothing.
+- **An existing consumer keeps its own number of replicas.** A durable consumer takes the stream's number unless the application set another.
+- **Three servers take three times the room**, and each keeps its own volume of `storage_gib`. On a [playground](/get-started/playground) they count towards its quota.
+- **The Production tier** needs `replicas` 3, three nodes that can run them, and backups. It is refused on a playground, and for the same reasons as [PostgreSQL's](#postgresql).
 
 ## OpenSearch
 
@@ -223,7 +262,7 @@ Ankra decides a service's [health](/concepts/managed-services#health) from these
 | Service | Workload, ready against the plan | Kubernetes Service | Secret, with every key [the connection lists](/guides/connect-to-a-managed-service#addresses-and-secrets) |
 |---------|----------------------------------|--------------------|------------------------------|
 | PostgreSQL | CloudNativePG pods labelled `cnpg.io/cluster=postgresql`: the primary Ready, `instances` pods Ready, and one `Bound` volume claim per instance | `postgresql-rw` | `postgresql-app` |
-| Valkey | StatefulSet `valkey`, `1 + replicas` ready | `valkey` | `valkey-credentials` |
+| Valkey | StatefulSet `valkey`, `1 + replicas` ready. From package 1.7.0 with `replicas` above 0, also StatefulSet `valkey-sentinel` and Deployment `valkey-haproxy` | `valkey-primary`, before package 1.7.0 `valkey` | `valkey-credentials` |
 | NATS | StatefulSet `nats`, `replicas` ready | `nats` | `nats-credentials` |
 | OpenSearch | StatefulSet `opensearch`, 1 ready | `opensearch` | `opensearch-credentials` |
 | SeaweedFS | Deployment `seaweedfs-all-in-one`, 1 available | `seaweedfs-all-in-one` | `seaweedfs-s3-secret` |
