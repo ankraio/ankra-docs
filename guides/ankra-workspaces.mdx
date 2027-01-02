@@ -123,7 +123,7 @@ Without a profile, the workspace uses the image of the repository's pipeline. A 
         {
           "name": "postgres",
           "image": "postgres:17",
-          "env": { "POSTGRES_HOST_AUTH_METHOD": "trust", "PGDATA": "/tmp/pgdata" },
+          "env": { "POSTGRES_HOST_AUTH_METHOD": "trust" },
           "ports": [5432],
           "ready": { "tcp": "5432" }
         }
@@ -144,8 +144,10 @@ Without a profile, the workspace uses the image of the repository's pipeline. A 
 
 - **`tools`** are downloaded once, checked against their `sha256` and put first on the `PATH` of every command. A `.tar.gz` or `.tgz` URL is unpacked; anything else is the executable itself.
 - **`setup`** runs once per workspace, before the first command, in the checkout.
-- **Services and commands run as uid 65534.** An image that writes where only its own user may, such as postgres, needs pointing at a writable directory (`PGDATA` above).
+- **Services and commands run as uid 65534.** The stock postgres, mariadb and mongo images get a data volume of up to 10Gi, as in a pipeline ([Database services](/guides/ankra-ci-starter-pipelines#database-services)). Another image that writes where only its own user may needs pointing at a writable directory.
 - **`resources.memory` is the limit for every command in the workspace together.** Heavy commands queue for a share of it, so several agents can run at once without the kernel killing the pod. If a command still runs it out of memory, `ankra exec` says so and names the limit to raise.
+- **The queue goes by arrival, and short commands may pass long ones.** A `go` command without `./...`, such as `go test ./internal/orders`, or a JavaScript tool given one test file, goes ahead of long ones that have waited less than an hour. Everything else is long: whole modules, `make`, lints, `pnpm test` and shell scripts. A shell script waits its turn like the tools it runs.
+- **`/tmp` is on the workspace's volume.** What a command writes there stays when it ends, and is removed when the workspace restarts. When the volume fills up, files unused for a day go first, and all of it may go before a command is refused for want of room. Use `$TMPDIR` for files that should go with the command.
 - The image must match one of the organisation's allowed CI image prefixes.
 
 Store the profiles with the CLI or the API; both need `workspaces.manage`. The file replaces every profile the repository has, so start from what `get` prints:
@@ -174,7 +176,7 @@ A dependency bump, from a security fix or from Ankra AI, runs the lockfile's pac
 |---|---|---|
 | `ankra exec` exits `196`, or a routed command quietly runs on your laptop | The checkout cannot use a workspace: not logged in, the `origin` repository is not connected in the selected organisation, or you lack `workspaces.use` | `ankra login`, `ankra org current`, `ankra exec --check`; connect the repository |
 | `still provisioning: Waiting for a node ...` | The CI pool is adding a node for your workspace | Wait; the first workspace on a fresh node takes a few minutes |
-| `[devbox] got a run slot after Ns` | Other heavy commands were using the workspace's memory; yours waited its turn | Nothing; raise `resources.memory` if waits are long and frequent |
+| `[devbox] all N run slots are busy; waiting (Ns, M ahead in the queue)`, then `[devbox] got a run slot after Ns` | Other heavy commands are using the workspace's memory; yours waits its turn | Nothing; raise `resources.memory` if waits are long and frequent |
 | `The command ran out of memory: ...`, exit `1` | The workspace's main container reached its memory limit and was OOM-killed, which ended every run in it; the message names the limit and the profile | Raise `resources.memory` in that profile; the workspace is replaced at the new size |
 | A test passes locally but fails only in the workspace | The image or tools differ from your machine | Pin the same tool versions in the profile's `tools` |
 
