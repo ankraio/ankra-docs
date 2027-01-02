@@ -70,6 +70,37 @@ ankra cluster node-group delete <cluster> workers-large
 - **Autoscaling and first-boot scripts.** Set a group's autoscaling range with `ankra cluster node-group autoscaling set` - see [Cluster Autoscaling](/guides/cluster-autoscaling). OVHcloud groups can carry a cloud-init document - see [Node Group Cloud-init User Data](/guides/node-group-user-data).
 - **A stopped cluster.** Adding or changing a node group on a stopped cluster brings its infrastructure back first, so the cluster comes online. Use **Start cluster** when you want the full saved topology back.
 
+### Move a group to larger servers without powering them off
+
+On most providers, changing a group's instance type powers each server off. When the group is the cluster's only worker, everything on it stops for 5 to 10 minutes. Ankra can replace the servers instead:
+
+1. It adds one server of the new type for each server of the group.
+2. When every new one is in service, it drains the old ones and deletes them with their disks.
+
+A workload with one copy restarts once as it moves. If a new server does not come up, or a workload cannot be moved, the old server stays. You pay for both sets until the old ones are gone, and the new servers have new names and addresses.
+
+Ask Ankra AI to "move the `default` group to `<instance-type>` by replacing its servers", or call the API:
+
+```bash
+curl -X PUT "https://platform.ankra.app/api/v1/clusters/<provider>/<cluster-id>/node-groups/default/instance-type" \
+  -H "Authorization: Bearer $ANKRA_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"instance_type": "<instance-type>", "replace_nodes": true}'
+```
+
+Ankra refuses it, and changes nothing, when:
+
+- a volume keeps its data on a server's own disk, because that data would be deleted with the server;
+- a pod asks for one of the servers by name;
+- the new type has another processor architecture;
+- the group autoscales. Turn autoscaling off first, and on again when the old servers are gone;
+- the cluster is stopped. Change the type without `replace_nodes` there;
+- the cluster's network has no room for the old and the new servers at the same time;
+- the cluster's pods or volumes could not be read just now. Try again in a few minutes;
+- one of the group's servers never joined the cluster. Remove that server from the group first.
+
+Files that a pod keeps in a directory of the server itself (`hostPath`), without a volume, are deleted with the server. Ankra AI names those pods and asks first. The API names them in the `notice` of its answer, so copy the files before you call it.
+
 ### Legacy worker scaling
 
 Clusters also keep a single default worker pool that predates node groups. `ankra cluster scale <cluster> <count>` sets its size, and `ankra cluster <provider> workers <cluster>` shows it. Prefer node groups for anything new.
@@ -390,12 +421,15 @@ With stacked etcd, the one upgrade that moves an older cluster onto the etcd Ank
 
 ### How the control plane rides out a slow disk
 
-A kubeadm cluster Ankra creates gives etcd and kube-apiserver more time before a slow write to the control plane's disk counts as a failure, so a stall of a few seconds no longer starts an etcd election or restarts kube-apiserver:
+A kubeadm cluster Ankra creates gives its control plane more time before a slow write to the control plane's disk counts as a failure, so a stall of a few seconds no longer starts an etcd election or restarts a control plane component:
 
 - **etcd**, with the default stacked topology, runs with `--heartbeat-interval=500` and `--election-timeout=5000` instead of kubeadm's 100 and 1000 milliseconds. A member waits at least 5 seconds without hearing from the leader before it calls an election.
 - **kube-apiserver** runs with `--etcd-healthcheck-timeout=10s` and `--etcd-readycheck-timeout=10s` instead of 2 seconds. Its liveness check, which the kubelet restarts it on, waits up to 10 seconds for etcd to answer.
+- **kube-controller-manager** and **kube-scheduler** run with `--leader-elect-lease-duration=45s`, `--leader-elect-renew-deadline=30s` and `--leader-elect-retry-period=5s` instead of 15, 10 and 2 seconds. Each restarts when it cannot renew its leader lease, now after 30 seconds without a renewal instead of 10.
 
-The cost is slower failover: when the control plane that holds the etcd leader fails without shutting down cleanly, the other members elect a new leader after 5 to 10 seconds instead of 1 to 2. Clusters created before 20 December 2026, and some created early that day, keep kubeadm's values until Ankra moves them, one control plane at a time; ask support to have yours moved. Ankra moves only clusters with stacked etcd: an older cluster with `external` etcd keeps kube-apiserver's 2 second timeouts. When a cluster's `kubeadm-config` already sets any of these flags to a value of its own, the move changes none of the four, and the cluster keeps its own values.
+The cost is slower failover: when the control plane that holds the etcd leader fails without shutting down cleanly, the other members elect a new leader after 5 to 10 seconds instead of 1 to 2. When the control plane that runs the active controller manager or scheduler fails, another takes over after up to about 45 seconds instead of 15. The controller manager also waits that long when its leader restarts, as in an upgrade. Running pods are not affected; new pods and rollouts wait.
+
+Clusters created before 20 December 2026, and some created early that day, keep kubeadm's values until Ankra moves them, one control plane at a time; ask support to have yours moved. The controller manager's and scheduler's lease times came on 2 January 2027, so a cluster created before that, or early that day, keeps kubeadm's for those two until it is moved. Ankra moves only clusters with stacked etcd: an older cluster with `external` etcd keeps kube-apiserver's 2 second timeouts. When a cluster's `kubeadm-config` already sets any of these flags to a value of its own, the move changes none of them, and the cluster keeps its own values.
 
 ## Next steps
 
